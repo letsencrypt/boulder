@@ -191,7 +191,7 @@ services:
           - boulder-vitess
 
   bseaweedfs:
-    image: chrislusf/seaweedfs:4.47
+    image: chrislusf/seaweedfs:4.56
     # Sunlight connects to its S3 backend as `<bucket>.<host>`. That means
     # SeaweedFS needs to know its `<host>` name so it can parse the Host header
     # to extract the bucket name.
@@ -219,7 +219,7 @@ services:
   # setting, so this applies it once SeaweedFS is up. Objects live under
   # /buckets/, so this covers every bucket.
   bseaweedfs-configure:
-    image: chrislusf/seaweedfs:4.47
+    image: chrislusf/seaweedfs:4.56
     command: shell fs.configure -locationPrefix=/buckets/ -fsync -apply
     environment:
       SHELL_MASTER: boulder-seaweedfs:9333
