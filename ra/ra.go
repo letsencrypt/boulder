@@ -48,6 +48,8 @@ import (
 	"github.com/letsencrypt/boulder/ratelimits"
 	"github.com/letsencrypt/boulder/revocation"
 	sapb "github.com/letsencrypt/boulder/sa/proto"
+	"github.com/letsencrypt/boulder/trees/mtx509"
+	"github.com/letsencrypt/boulder/trees/proof"
 	"github.com/letsencrypt/boulder/va"
 	vapb "github.com/letsencrypt/boulder/va/proto"
 
@@ -1816,12 +1818,12 @@ func (ra *RegistrationAuthorityImpl) RevokeCertByApplicant(ctx context.Context, 
 		ra.log.AuditInfo("Revocation request", logEvent)
 	}()
 
-	metadata, err := ra.SA.GetSerialMetadata(ctx, &sapb.Serial{Serial: serialString})
+	issuedRegID, err := ra.getIssuedRegID(ctx, cert)
 	if err != nil {
 		return nil, err
 	}
 
-	if req.RegID == metadata.RegistrationID {
+	if req.RegID == issuedRegID {
 		// The requester is the original subscriber. They can revoke for any reason.
 		logEvent.Method = "subscriber"
 	} else {
@@ -1873,16 +1875,50 @@ func (ra *RegistrationAuthorityImpl) RevokeCertByApplicant(ctx context.Context, 
 		return nil, err
 	}
 
-	// Asynchronously request to revoke authorizations for identifiers from this
-	// revoked certificate which are held by the RegID from cert metadata,
-	// confirmed above to be different than requester ID.
 	if requestAuthzRevocation {
+		// Asynchronously revoke authorizations for identifiers from this
+		// certificate which are held by the RegID from cert metadata.
 		ra.drainWG.Go(func() {
-			ra.revokeAuthorizations(ctx, cert, metadata.RegistrationID)
+			ra.revokeAuthorizations(ctx, cert, issuedRegID)
 		})
 	}
 
 	return &emptypb.Empty{}, nil
+}
+
+func (ra *RegistrationAuthorityImpl) getIssuedRegID(ctx context.Context, cert *x509.Certificate) (int64, error) {
+	if !bytes.Equal(cert.RawSignatureAlgorithm, proof.SigAlgEncoded()) {
+		metadata, err := ra.SA.GetSerialMetadata(ctx, &sapb.Serial{Serial: core.SerialToString(cert.SerialNumber)})
+		if err != nil {
+			return 0, err
+		}
+		return metadata.RegistrationID, nil
+	}
+
+	if ra.mtcb == nil {
+		return 0, fmt.Errorf("revoking MTC: MTCB backend unavailable")
+	}
+
+	if !cert.SerialNumber.IsUint64() {
+		return 0, fmt.Errorf("MTC certificate had invalid serial number")
+	}
+	serialUint64 := cert.SerialNumber.Uint64()
+	logNumber, _, err := core.DecodeMTCSerial(serialUint64)
+	if err != nil {
+		return 0, fmt.Errorf("decoding MTC serial: %s", err)
+	}
+	mtcaID, err := mtx509.MTCAID(cert.Issuer)
+	if err != nil {
+		return 0, fmt.Errorf("getting issuer MTCAID: %s", err)
+	}
+	metadata, err := ra.mtcb.GetMetadata(ctx, &mtcbpb.MetadataRequest{
+		MtcSerialNumber: serialUint64,
+		MtcLogID:        fmt.Sprintf("%s.0.%d", mtcaID, logNumber),
+	})
+	if err != nil {
+		return 0, err
+	}
+	return metadata.RegistrationID, nil
 }
 
 // crlShard extracts the CRL shard from a certificate's CRLDistributionPoint.

@@ -65,6 +65,7 @@ import (
 	"github.com/letsencrypt/boulder/test"
 	isa "github.com/letsencrypt/boulder/test/inmem/sa"
 	"github.com/letsencrypt/boulder/test/vars"
+	"github.com/letsencrypt/boulder/trees/proof"
 	"github.com/letsencrypt/boulder/va"
 	vapb "github.com/letsencrypt/boulder/va/proto"
 )
@@ -3994,6 +3995,175 @@ func TestRevokeCertByApplicant_Controller(t *testing.T) {
 	})
 	test.AssertNotError(t, err, "should have succeeded")
 	test.AssertEquals(t, mockSA.revoked[core.SerialToString(cert.SerialNumber)].RevokedReason, int64(revocation.CessationOfOperation))
+}
+
+// mockMTCBGetMetadata is a mock mtcbpb.MTCBClient that knows about a single
+// entry, identified by log ID and serial, and reports that RegistrationID 456
+// issued it. For any other request it returns an error.
+type mockMTCBGetMetadata struct {
+	mtcbpb.MTCBClient
+	knownLogID  string
+	knownSerial uint64
+}
+
+func (mtcb *mockMTCBGetMetadata) GetMetadata(_ context.Context, req *mtcbpb.MetadataRequest, _ ...grpc.CallOption) (*mtcbpb.Metadata, error) {
+	if req.MtcLogID != mtcb.knownLogID || req.MtcSerialNumber != mtcb.knownSerial {
+		return nil, fmt.Errorf("unknown MTC entry %d in log %q", req.MtcSerialNumber, req.MtcLogID)
+	}
+	return &mtcbpb.Metadata{RegistrationID: 456}, nil
+}
+
+func TestGetIssuedRegID(t *testing.T) {
+	t.Parallel()
+
+	knownSerial := big.NewInt(0).SetBytes([]byte{0x7f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17})
+	mockSA := newMockSARevocation(&x509.Certificate{SerialNumber: knownSerial})
+
+	// The mockSA doesn't know this serial and will error.
+	unknownSerial := big.NewInt(0).SetBytes([]byte{0x7f, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
+
+	// Log number 3, index 56.
+	knownMTCSerial := big.NewInt(3<<48 | 56)
+	mockMTCB := &mockMTCBGetMetadata{knownLogID: "44947.4.1.0.3", knownSerial: knownMTCSerial.Uint64()}
+
+	// The mockMTCB doesn't know this serial and will error. Log number 3, index 57.
+	unknownMTCSerial := big.NewInt(3<<48 | 57)
+
+	// Build an MTC Issuer field. encoding/asn1 doesn't support RELATIVE-OID as
+	// of Go 1.27, so we hardcode an encoding of 44947.4.1.
+	mtcIssuer := pkix.Name{
+		Names: []pkix.AttributeTypeAndValue{
+			{
+				Type: asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 25, 3}, // id-rdna-trustAnchorID
+				Value: asn1.RawValue{
+					Tag:       13,
+					Bytes:     []byte{0x82, 0xdf, 0x13, 0x04, 0x01},
+					FullBytes: []byte{0x0d, 0x05, 0x82, 0xdf, 0x13, 0x04, 0x01},
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		name string
+		cert *x509.Certificate
+
+		wantRegID int64
+		wantErr   bool
+	}{
+		{
+			name:      "non-MTC cert, found in SA",
+			cert:      &x509.Certificate{SerialNumber: knownSerial},
+			wantRegID: 1,
+		},
+		{
+			// The name and serial look like an MTC, but the signature algorithm isn't
+			// the MTC one. This should go to the SA, which doesn't know the serial,
+			// rather than the MTCB, which does.
+			name: "non-MTC cert with MTC-shaped serial and issuer",
+			cert: &x509.Certificate{
+				SerialNumber: knownMTCSerial,
+				Issuer:       mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name:    "non-MTC cert, SA error",
+			cert:    &x509.Certificate{SerialNumber: unknownSerial},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, found in MTCB",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          knownMTCSerial,
+				Issuer:                mtcIssuer,
+			},
+			wantRegID: 456,
+		},
+		{
+			name: "MTC cert, MTCB error",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          unknownMTCSerial,
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, serial too large for uint64",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          big.NewInt(0).Lsh(big.NewInt(1), 64),
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, negative serial",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          big.NewInt(-1),
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, zero log number in serial",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          big.NewInt(56),
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, no trust anchor ID in issuer",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          knownMTCSerial,
+				Issuer:                pkix.Name{CommonName: "Not an MTCA"},
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ra := &RegistrationAuthorityImpl{SA: mockSA, mtcb: mockMTCB}
+
+			regID, err := ra.getIssuedRegID(t.Context(), tc.cert)
+
+			if tc.wantErr && err == nil {
+				t.Fatalf("getIssuedRegID(): got %d, want error", regID)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("getIssuedRegID(): got %q, want nil error", err)
+			}
+			if regID != tc.wantRegID {
+				t.Errorf("getIssuedRegID(): got %d, want %d", regID, tc.wantRegID)
+			}
+		})
+	}
+
+	// An RA with no MTCB backend should return an error for an MTC cert, even
+	// one the MTCB would know about.
+	t.Run("MTC cert, no MTCB backend", func(t *testing.T) {
+		t.Parallel()
+
+		ra := &RegistrationAuthorityImpl{SA: mockSA}
+
+		regID, err := ra.getIssuedRegID(t.Context(), &x509.Certificate{
+			RawSignatureAlgorithm: proof.SigAlgEncoded(),
+			SerialNumber:          knownMTCSerial,
+			Issuer:                mtcIssuer,
+		})
+		if err == nil {
+			t.Fatalf("getIssuedRegID(): got %d, want error", regID)
+		}
+	})
 }
 
 // mockSARecordAuthzRevocation is a mock sapb.StorageAuthorityClient that simply

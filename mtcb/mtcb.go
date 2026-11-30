@@ -40,6 +40,7 @@ import (
 // checkpoints without a database.
 type checkpointDB interface {
 	GetSubtree(ctx context.Context, mtcLogID string, id int64) (*treedb.SubtreeModel, error)
+	GetSerialMetadata(ctx context.Context, mtcLogID string, mtcSerialNumber uint64) (*treedb.SerialMetadataModel, error)
 }
 
 type mtcb struct {
@@ -369,4 +370,18 @@ func (m *mtcb) readCheckpoint(ctx context.Context, logID *issuancelog.ID) (*chec
 
 func (m *mtcb) GetLandmarkRelative(ctx context.Context, req *mtcbpb.LandmarkRelativeRequest) (*mtcbpb.LandmarkRelativeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetLandmarkRelative not implemented")
+}
+
+func (m *mtcb) GetMetadata(ctx context.Context, req *mtcbpb.MetadataRequest) (*mtcbpb.Metadata, error) {
+	if core.IsAnyNilOrZero(req.MtcLogID, req.MtcSerialNumber) {
+		return nil, errors.New("incomplete gRPC request")
+	}
+
+	meta, err := m.checkpoints.GetSerialMetadata(ctx, req.MtcLogID, req.MtcSerialNumber)
+	if err != nil {
+		return nil, err
+	}
+	return &mtcbpb.Metadata{
+		RegistrationID: meta.RegistrationID,
+	}, nil
 }

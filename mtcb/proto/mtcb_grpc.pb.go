@@ -22,6 +22,7 @@ const (
 	MTCB_StandaloneReady_FullMethodName     = "/mtcb.MTCB/StandaloneReady"
 	MTCB_GetStandalone_FullMethodName       = "/mtcb.MTCB/GetStandalone"
 	MTCB_GetLandmarkRelative_FullMethodName = "/mtcb.MTCB/GetLandmarkRelative"
+	MTCB_GetMetadata_FullMethodName         = "/mtcb.MTCB/GetMetadata"
 )
 
 // MTCBClient is the client API for MTCB service.
@@ -37,6 +38,8 @@ type MTCBClient interface {
 	GetStandalone(ctx context.Context, in *StandaloneRequest, opts ...grpc.CallOption) (*StandaloneResponse, error)
 	// GetLandmarkRelative returns a landmark-relative certificate.
 	GetLandmarkRelative(ctx context.Context, in *LandmarkRelativeRequest, opts ...grpc.CallOption) (*LandmarkRelativeResponse, error)
+	// GetMetadata returns metadata about a given certificate.
+	GetMetadata(ctx context.Context, in *MetadataRequest, opts ...grpc.CallOption) (*Metadata, error)
 }
 
 type mTCBClient struct {
@@ -77,6 +80,16 @@ func (c *mTCBClient) GetLandmarkRelative(ctx context.Context, in *LandmarkRelati
 	return out, nil
 }
 
+func (c *mTCBClient) GetMetadata(ctx context.Context, in *MetadataRequest, opts ...grpc.CallOption) (*Metadata, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Metadata)
+	err := c.cc.Invoke(ctx, MTCB_GetMetadata_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MTCBServer is the server API for MTCB service.
 // All implementations must embed UnimplementedMTCBServer
 // for forward compatibility.
@@ -90,6 +103,8 @@ type MTCBServer interface {
 	GetStandalone(context.Context, *StandaloneRequest) (*StandaloneResponse, error)
 	// GetLandmarkRelative returns a landmark-relative certificate.
 	GetLandmarkRelative(context.Context, *LandmarkRelativeRequest) (*LandmarkRelativeResponse, error)
+	// GetMetadata returns metadata about a given certificate.
+	GetMetadata(context.Context, *MetadataRequest) (*Metadata, error)
 	mustEmbedUnimplementedMTCBServer()
 }
 
@@ -108,6 +123,9 @@ func (UnimplementedMTCBServer) GetStandalone(context.Context, *StandaloneRequest
 }
 func (UnimplementedMTCBServer) GetLandmarkRelative(context.Context, *LandmarkRelativeRequest) (*LandmarkRelativeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetLandmarkRelative not implemented")
+}
+func (UnimplementedMTCBServer) GetMetadata(context.Context, *MetadataRequest) (*Metadata, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetMetadata not implemented")
 }
 func (UnimplementedMTCBServer) mustEmbedUnimplementedMTCBServer() {}
 func (UnimplementedMTCBServer) testEmbeddedByValue()              {}
@@ -184,6 +202,24 @@ func _MTCB_GetLandmarkRelative_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MTCB_GetMetadata_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MetadataRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MTCBServer).GetMetadata(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MTCB_GetMetadata_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MTCBServer).GetMetadata(ctx, req.(*MetadataRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MTCB_ServiceDesc is the grpc.ServiceDesc for MTCB service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -202,6 +238,10 @@ var MTCB_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetLandmarkRelative",
 			Handler:    _MTCB_GetLandmarkRelative_Handler,
+		},
+		{
+			MethodName: "GetMetadata",
+			Handler:    _MTCB_GetMetadata_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
