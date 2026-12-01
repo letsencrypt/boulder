@@ -3,6 +3,7 @@ package wfe2
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
@@ -51,19 +52,31 @@ func sigAlgorithmForKey(key *jose.JSONWebKey) (jose.SignatureAlgorithm, error) {
 		case "P-521":
 			return jose.ES512, nil
 		}
+	case *mldsa.PublicKey:
+		switch k.Parameters() {
+		case mldsa.MLDSA44():
+			return jose.MLDSA44, nil
+		}
 	}
-	return "", berrors.BadPublicKeyError("JWK contains unsupported key type (expected RSA, or ECDSA P-256, P-384, or P-521)")
+	return "", berrors.BadPublicKeyError("JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, P-521, or ML-DSA-44)")
 }
 
 // getSupportedAlgs returns a sorted slice of joseSignatureAlgorithm's from a
 // map of boulder allowed signature algorithms. We use a function for this to
 // ensure that the source-of-truth slice can never be modified.
+//
+// Note that this list is a superset of what the RA's goodkey check enforces,
+// which may lead to slight confusion if someone gets a
+// BadSignatureAlgorithmError (e.g. for ML-DSA-87) that lists ML-DSA-44 as
+// supported, then gets a rejection for ML-DSA-44 because it's not yet enabled
+// at the RA.
 func getSupportedAlgs() []jose.SignatureAlgorithm {
 	return []jose.SignatureAlgorithm{
 		jose.RS256,
 		jose.ES256,
 		jose.ES384,
 		jose.ES512,
+		jose.MLDSA44,
 	}
 }
 
