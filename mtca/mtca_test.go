@@ -75,8 +75,6 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 
 	logger := blog.NewMock()
 
-	metrics := NewMTCAMetrics(prometheus.NewRegistry())
-
 	profile, err := issuance.NewProfile(issuance.ProfileConfig{
 		OmitCommonName:      true,
 		OmitKeyEncipherment: true,
@@ -111,7 +109,7 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 		newFakeDB(logID.String()),
 		fs3,
 		logger,
-		metrics,
+		prometheus.NewRegistry(),
 		clk)
 	if err != nil {
 		return nil, nil, err
@@ -1214,21 +1212,26 @@ func TestSequenceWithMetrics(t *testing.T) {
 	}
 
 	// without a cosignature, nothing should be ready, so most of the following
-	// assertions will be zero, and we should have incurred a timeout.
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "new_checkpoint", "result": "success"}, 0)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "new_checkpoint", "result": "failed"}, 0)
-	// we would have validated the latest checkpoint
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "latest_checkpoint", "result": "success"}, 2)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "latest_checkpoint", "result": "failed"}, 0)
+	// assertions will be zero.
+	//
+	// Every metric has an "issuer" label via MustCurryWith(). These tests
+	// target using this label in a handful of assertions to validate it, then
+	// saves space by its omission. In tests this should never mean over-select
+	// or over-count, for example, because each MTCA instance IS an issuer, so
+	// targeting loosely against metrics of a single instance could never access
+	// metrics from additional issuer(s). It could mean under-counting if the
+	// issuer value no longer matches any metrics.
+	//
 	// we tried to add to a full pool above
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueFailures, prometheus.Labels{"reason": "pool_full"}, 1)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.lastSeqSuccessTimestamp, prometheus.Labels{}, 0)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "pool_full failure"}, 1)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "success"}, 0)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.lastSeqSuccessTimestamp, prometheus.Labels{"issuer": mtca.logID.CAID().String()}, 0)
 	// we should have observed pending entries
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.pendingEntryPoolSize, prometheus.Labels{}, 9)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.pendingEntryPoolWait, prometheus.Labels{}, 0)
 	test.AssertHistogramBucketCount(t, mtca.metrics.sequenceBatchSize, prometheus.Labels{}, 9, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "success"}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "failed"}, 0)
+	// and we should have incurred a timeout
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "timeout"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceTxDuration, prometheus.Labels{}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDurations, prometheus.Labels{"result": "failed", "type": "checkpoint"}, 0)
@@ -1253,17 +1256,12 @@ func TestSequenceWithMetrics(t *testing.T) {
 
 	// and everything should be sequenced, increasing the tree size, with no increase in errors
 	// so assert success metric increases, while errors not increase
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "new_checkpoint", "result": "success"}, 1)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "new_checkpoint", "result": "failed"}, 0)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "latest_checkpoint", "result": "success"}, 3)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.checkpointValidations, prometheus.Labels{"stage": "latest_checkpoint", "result": "failed"}, 0)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueFailures, prometheus.Labels{"reason": "pool_full"}, 1)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "pool_full failure"}, 1)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "success"}, 9)
 	// successful sequencing should advance the timestamp
-	test.AssertMetricWithLabelsGreaterThan(t, mtca.metrics.lastSeqSuccessTimestamp, prometheus.Labels{}, 0)
+	test.AssertMetricWithLabelsGreaterThan(t, mtca.metrics.lastSeqSuccessTimestamp, prometheus.Labels{"issuer": mtca.logID.CAID().String()}, 0)
 	// pending entries should be back to zero
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.pendingEntryPoolSize, prometheus.Labels{}, 0)
-	// asserting bucket durations is fraught, but we should have increased total observations here
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.pendingEntryPoolWait, prometheus.Labels{}, 9)
 	// sequencing 9 entries should give us a batch size observation in the less-than-or-equal-to 10 bucket
 	test.AssertHistogramBucketCount(t, mtca.metrics.sequenceBatchSize, prometheus.Labels{}, 9, 1)
 	// total observations should have increased for success labels, or stayed zero for error labels for these histograms
