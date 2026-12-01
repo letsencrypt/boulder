@@ -2021,7 +2021,7 @@ func TestRevokeCertificate(t *testing.T) {
 	test.AssertNotError(t, err, "Couldn't add test cert")
 
 	status, err := sa.GetRevocationStatus(ctx, &sapb.Serial{Serial: serial})
-	test.AssertNotError(t, err, "GetCertificateStatus failed")
+	test.AssertNotError(t, err, "GetRevocationStatus failed")
 	test.AssertEquals(t, status.Status, core.RevocationStatusGood)
 
 	fc.Add(1 * time.Hour)
@@ -2039,7 +2039,7 @@ func TestRevokeCertificate(t *testing.T) {
 	test.AssertNotError(t, err, "RevokeCertificate with no OCSP response should succeed")
 
 	status, err = sa.GetRevocationStatus(ctx, &sapb.Serial{Serial: serial})
-	test.AssertNotError(t, err, "GetCertificateStatus failed")
+	test.AssertNotError(t, err, "GetRevocationStatus failed")
 	test.AssertEquals(t, status.Status, core.RevocationStatusRevoked)
 	test.AssertEquals(t, status.RevokedReason, reason)
 	test.AssertEquals(t, status.RevokedDate.AsTime(), now)
@@ -2049,8 +2049,12 @@ func TestRevokeCertificate(t *testing.T) {
 		Serial:   serial,
 		Date:     timestamppb.New(now),
 		Reason:   reason,
+		ShardIdx: 1,
 	})
 	test.AssertError(t, err, "RevokeCertificate should've failed when certificate already revoked")
+	if !errors.Is(err, berrors.AlreadyRevoked) {
+		t.Errorf("attempting to revoke already-revoked certificate: got %#v, want error wrapping AlreadyRevoked", err)
+	}
 }
 
 func TestUpdateRevokedCertificate(t *testing.T) {
@@ -2103,7 +2107,7 @@ func TestUpdateRevokedCertificate(t *testing.T) {
 
 	// Double check that setup worked.
 	status, err := sa.GetRevocationStatus(ctx, &sapb.Serial{Serial: serial})
-	test.AssertNotError(t, err, "GetCertificateStatus failed")
+	test.AssertNotError(t, err, "GetRevocationStatus failed")
 	test.AssertEquals(t, status.Status, core.RevocationStatusRevoked)
 	test.AssertEquals(t, status.RevokedReason, int64(revocation.CessationOfOperation))
 	fc.Add(1 * time.Hour)
@@ -3182,7 +3186,7 @@ func TestGetRevokedCertsByShard(t *testing.T) {
 	// Check that it worked.
 	status, err := sa.GetRevocationStatus(
 		ctx, &sapb.Serial{Serial: core.SerialToString(eeCert.SerialNumber)})
-	test.AssertNotError(t, err, "GetCertificateStatus failed")
+	test.AssertNotError(t, err, "GetRevocationStatus failed")
 	test.AssertEquals(t, status.Status, core.RevocationStatusGood)
 
 	// Here's a little helper func we'll use to call GetRevokedCertsByShard and count

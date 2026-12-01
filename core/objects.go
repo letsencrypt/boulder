@@ -74,7 +74,7 @@ const (
 	RevocationStatusRevoked int64 = 1
 )
 
-// DNSPrefix is attached to DNS names in DNS challenges
+// DNSPrefix is attached to DNS names in dns-01 and dns-account-01 challenges
 const DNSPrefix = "_acme-challenge"
 
 // DNSPersistPrefix is attached to DNS names in dns-persist-01 challenges.
