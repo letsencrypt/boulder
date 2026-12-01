@@ -54,7 +54,7 @@ func (s *subcommandRevokeCert) Desc() string {
 func (s *subcommandRevokeCert) Flags(flag *flag.FlagSet) {
 	// General flags relevant to all certificate input methods.
 	flag.UintVar(&s.parallelism, "parallelism", 10, "Number of concurrent workers to use while revoking certs")
-	flag.StringVar(&s.reasonStr, "reason", "unspecified", "Revocation reason (unspecified, keyCompromise, superseded, cessationOfOperation, or privilegeWithdrawn)")
+	flag.StringVar(&s.reasonStr, "reason", "", "Revocation reason (unspecified, keyCompromise, superseded, cessationOfOperation, or privilegeWithdrawn)")
 	flag.BoolVar(&s.skipBlock, "skip-block-key", false, "Skip blocking the key, if revoked for keyCompromise - use with extreme caution")
 	flag.BoolVar(&s.malformed, "malformed", false, "Indicates that the cert cannot be parsed - use with caution")
 	flag.Int64Var(&s.crlShard, "crl-shard", 0, "For malformed certs, the CRL shard the certificate belongs to")
@@ -74,15 +74,19 @@ func (s *subcommandRevokeCert) Run(ctx context.Context, a *admin) error {
 		return fmt.Errorf("got unacceptable parallelism %d", s.parallelism)
 	}
 
+	if s.reasonStr == "" {
+		return errors.New("revocation reason must be specified with -reason")
+	}
+
 	reasonCode, err := revocation.StringToReason(s.reasonStr)
 	if err != nil {
 		return fmt.Errorf("looking up revocation reason: %w", err)
 	}
 
-	if s.skipBlock && reasonCode == revocation.KeyCompromise {
+	if s.skipBlock && reasonCode != revocation.KeyCompromise {
 		// We would only add the SPKI hash of the pubkey to the blockedKeys table if
 		// the revocation reason is keyCompromise.
-		return errors.New("-skip-block-key only makes sense with -reason=1")
+		return errors.New("-skip-block-key only makes sense with -reason=keyCompromise")
 	}
 
 	if s.malformed && reasonCode == revocation.KeyCompromise {
@@ -116,7 +120,7 @@ func (s *subcommandRevokeCert) Run(ctx context.Context, a *admin) error {
 	case "-serials-file":
 		serials, err = a.serialsFromFile(ctx, s.serialsFile)
 	case "-private-key":
-		serials, err = a.serialsFromPrivateKey(ctx, s.privKey)
+		serials, err = a.serialsFromPrivateKeys(ctx, s.privKey)
 	case "-reg-id":
 		serials, err = a.serialsFromRegID(ctx, s.regID)
 	case "-cert-file":
@@ -202,6 +206,7 @@ func (a *admin) serialsFromFile(_ context.Context, filePath string) ([]string, e
 	if err != nil {
 		return nil, fmt.Errorf("opening serials file: %w", err)
 	}
+	defer file.Close()
 
 	var serials []string
 	scanner := bufio.NewScanner(file)
@@ -212,31 +217,38 @@ func (a *admin) serialsFromFile(_ context.Context, filePath string) ([]string, e
 		}
 		serials = append(serials, serial)
 	}
+	err = scanner.Err()
+	if err != nil {
+		return nil, fmt.Errorf("error while reading serials file: %w", err)
+	}
 
 	return serials, nil
 }
 
-func (a *admin) serialsFromPrivateKey(ctx context.Context, privkeyFile string) ([]string, error) {
-	spkiHash, err := a.spkiHashFromPrivateKey(privkeyFile)
+func (a *admin) serialsFromPrivateKeys(ctx context.Context, privkeyFile string) ([]string, error) {
+	spkiHashes, err := a.spkiHashesFromPrivateKeys(privkeyFile)
 	if err != nil {
 		return nil, err
 	}
 
-	stream, err := a.saroc.GetSerialsByKey(ctx, &sapb.SPKIHash{KeyHash: spkiHash})
-	if err != nil {
-		return nil, fmt.Errorf("setting up stream of serials from SA: %s", err)
-	}
-
 	var serials []string
-	for {
-		serial, err := stream.Recv()
+
+	for _, spkiHash := range spkiHashes {
+		stream, err := a.saroc.GetSerialsByKey(ctx, &sapb.SPKIHash{KeyHash: spkiHash})
 		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, fmt.Errorf("streaming serials from SA: %s", err)
+			return nil, fmt.Errorf("setting up stream of serials from SA: %s", err)
 		}
-		serials = append(serials, serial.Serial)
+
+		for {
+			serial, err := stream.Recv()
+			if err != nil {
+				if err == io.EOF {
+					break
+				}
+				return nil, fmt.Errorf("streaming serials from SA: %s", err)
+			}
+			serials = append(serials, serial.Serial)
+		}
 	}
 
 	return serials, nil
@@ -329,7 +341,7 @@ func (a *admin) revokeSerials(ctx context.Context, serials []string, reason revo
 				if err != nil {
 					errCount.Add(1)
 					if errors.Is(err, berrors.AlreadyRevoked) {
-						a.log.Errf("not revoking %q: already revoked", serial)
+						a.log.Warningf("not revoking %q: already revoked", serial)
 					} else {
 						a.log.Errf("failed to revoke %q: %s", serial, err)
 					}

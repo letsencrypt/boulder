@@ -1,0 +1,34 @@
+{
+	"mtPublisher": {
+		"db": {
+			"dbConnectFile": "test/secrets/mtpublisher_dburl",
+			"maxOpenConns": 10
+		},
+		"pollInterval": "1s",
+		"logID": {
+			"caID": "44947.4.1",
+			"logNumber": 3
+		},
+		"mtcaCertFile": "test/certs/webpki/mtca-1.cert.pem",
+		"cosigners": {
+			"jsonFile": "test/certs/sunlight/cosigners.json",
+			"pemFile": "test/certs/sunlight/cosigners.pem",
+			"realm": "PUBLICLY_TRUSTED"
+		},
+		"mirrorTimeout": "15s",
+		"s3": {
+			"s3endpoint": "http://boulder-seaweedfs:8333",
+			"s3bucket": "boulder-mtc-tiles",
+			"awsConfigFile": "test/config-next/mtca-s3-config.ini",
+			"awsCredsFile": "test/secrets/mtca-s3-creds.ini"
+		}
+	},
+	"syslog": {
+		"stdoutlevel": 6,
+		"sysloglevel": 6
+	},
+	"openTelemetry": {
+		"endpoint": "bjaeger:4317",
+		"sampleratio": 1
+	}
+}

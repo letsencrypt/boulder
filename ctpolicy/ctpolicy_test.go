@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jmhodges/clock"
@@ -95,18 +96,22 @@ func TestGetSCTs(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctp := New(tc.mock, tc.logs, nil, nil, 0, blog.NewMock(), metrics.NoopRegisterer)
-			ret, err := ctp.GetSCTs(tc.ctx, []byte{0}, time.Time{})
-			if tc.result != nil {
-				test.AssertDeepEquals(t, ret, tc.result)
-			} else if tc.expectErr != "" {
-				if !strings.Contains(err.Error(), tc.expectErr) {
-					t.Errorf("Error %q did not match expected %q", err, tc.expectErr)
+			synctest.Test(t, func(t *testing.T) {
+				mockLog := blog.NewMock()
+				defer mockLog.Close()
+				ctp := New(tc.mock, tc.logs, nil, nil, time.Second, mockLog, metrics.NoopRegisterer)
+				ret, err := ctp.GetSCTs(tc.ctx, []byte{0}, time.Time{})
+				if tc.result != nil {
+					test.AssertDeepEquals(t, ret, tc.result)
+				} else if tc.expectErr != "" {
+					if !strings.Contains(err.Error(), tc.expectErr) {
+						t.Errorf("Error %q did not match expected %q", err, tc.expectErr)
+					}
+					if tc.berrorType != nil {
+						test.AssertErrorIs(t, err, *tc.berrorType)
+					}
 				}
-				if tc.berrorType != nil {
-					test.AssertErrorIs(t, err, *tc.berrorType)
-				}
-			}
+			})
 		})
 	}
 }
@@ -120,6 +125,29 @@ func (mp *mockFailOnePub) SubmitToSingleCTWithResult(_ context.Context, req *pub
 		return nil, errors.New("BAD")
 	}
 	return &pubpb.Result{Sct: []byte{0}}, nil
+}
+
+func TestGetSCTsNoStaggerOnError(t *testing.T) {
+	// We shouldn't wait for the stagger (1h, here) because all the submissions should fail
+	synctest.Test(t, func(t *testing.T) {
+		mockLog := blog.NewMock()
+		defer mockLog.Close()
+		ctp := New(&mockFailPub{}, loglist.List{
+			{Name: "LogA1", Operator: "OperA", Url: "UrlA1", Key: []byte("KeyA1")},
+			{Name: "LogA2", Operator: "OperA", Url: "UrlA2", Key: []byte("KeyA2")},
+			{Name: "LogB1", Operator: "OperB", Url: "UrlB1", Key: []byte("KeyB1")},
+			{Name: "LogC1", Operator: "OperC", Url: "UrlC1", Key: []byte("KeyC1")},
+		}, nil, nil, time.Hour, mockLog, metrics.NoopRegisterer)
+
+		start := time.Now()
+		_, err := ctp.GetSCTs(context.Background(), []byte{0}, time.Time{})
+		elapsed := time.Since(start)
+
+		test.AssertError(t, err, "GetSCTs should have failed")
+		if elapsed > 5*time.Second {
+			t.Errorf("GetSCTs took %s with a 1h stagger, instead of failing quickly", elapsed)
+		}
+	})
 }
 
 func TestGetSCTsMetrics(t *testing.T) {
@@ -138,6 +166,7 @@ func TestGetSCTsFailMetrics(t *testing.T) {
 	// Ensure the proper metrics are incremented when GetSCTs fails.
 	ctp := New(&mockFailOnePub{badURL: "UrlA1"}, loglist.List{
 		{Name: "LogA1", Operator: "OperA", Url: "UrlA1", Key: []byte("KeyA1")},
+		{Name: "LogA2", Operator: "OperA", Url: "UrlA2", Key: []byte("KeyA2")},
 	}, nil, nil, 0, blog.NewMock(), metrics.NoopRegisterer)
 	_, err := ctp.GetSCTs(context.Background(), []byte{0}, time.Time{})
 	test.AssertError(t, err, "GetSCTs should have failed")
@@ -150,6 +179,7 @@ func TestGetSCTsFailMetrics(t *testing.T) {
 
 	ctp = New(&mockSlowPub{}, loglist.List{
 		{Name: "LogA1", Operator: "OperA", Url: "UrlA1", Key: []byte("KeyA1")},
+		{Name: "LogA2", Operator: "OperA", Url: "UrlA2", Key: []byte("KeyA2")},
 	}, nil, nil, 0, blog.NewMock(), metrics.NoopRegisterer)
 	_, err = ctp.GetSCTs(ctx, []byte{0}, time.Time{})
 	test.AssertError(t, err, "GetSCTs should have timed out")
@@ -193,50 +223,50 @@ func TestCompliantSet(t *testing.T) {
 		{
 			name: "only one result",
 			results: []result{
-				{log: loglist.Log{Operator: "A", Tiled: false}, sct: []byte("sct1")},
+				{log: loglist.Log{Operator: "A"}, sct: []byte("sct1")},
 			},
 			want: nil,
 		},
 		{
 			name: "only one good result",
 			results: []result{
-				{log: loglist.Log{Operator: "A", Tiled: false}, sct: []byte("sct1")},
-				{log: loglist.Log{Operator: "B", Tiled: false}, err: errors.New("oops")},
+				{log: loglist.Log{Operator: "A"}, sct: []byte("sct1")},
+				{log: loglist.Log{Operator: "B"}, err: errors.New("oops")},
 			},
 			want: nil,
 		},
 		{
 			name: "only one operator",
 			results: []result{
-				{log: loglist.Log{Operator: "A", Tiled: false}, sct: []byte("sct1")},
-				{log: loglist.Log{Operator: "A", Tiled: false}, sct: []byte("sct2")},
+				{log: loglist.Log{Operator: "A"}, sct: []byte("sct1")},
+				{log: loglist.Log{Operator: "A"}, sct: []byte("sct2")},
 			},
 			want: nil,
 		},
 		{
-			name: "all tiled",
+			name: "minimum set",
 			results: []result{
-				{log: loglist.Log{Operator: "A", Tiled: true}, sct: []byte("sct1")},
-				{log: loglist.Log{Operator: "B", Tiled: true}, sct: []byte("sct2")},
+				{log: loglist.Log{Operator: "A"}, sct: []byte("sct1")},
+				{log: loglist.Log{Operator: "B"}, sct: []byte("sct2")},
 			},
-			want: nil,
+			want: core.SCTDERs{[]byte("sct1"), []byte("sct2")},
 		},
 		{
 			name: "happy path",
 			results: []result{
-				{log: loglist.Log{Operator: "A", Tiled: false}, err: errors.New("oops")},
-				{log: loglist.Log{Operator: "A", Tiled: true}, sct: []byte("sct2")},
-				{log: loglist.Log{Operator: "A", Tiled: false}, sct: []byte("sct3")},
-				{log: loglist.Log{Operator: "B", Tiled: false}, err: errors.New("oops")},
-				{log: loglist.Log{Operator: "B", Tiled: true}, sct: []byte("sct4")},
-				{log: loglist.Log{Operator: "B", Tiled: false}, sct: []byte("sct6")},
-				{log: loglist.Log{Operator: "C", Tiled: false}, err: errors.New("oops")},
-				{log: loglist.Log{Operator: "C", Tiled: true}, sct: []byte("sct8")},
-				{log: loglist.Log{Operator: "C", Tiled: false}, sct: []byte("sct9")},
+				{log: loglist.Log{Operator: "A"}, err: errors.New("oops")},
+				{log: loglist.Log{Operator: "A"}, sct: []byte("sct2")},
+				{log: loglist.Log{Operator: "A"}, sct: []byte("sct3")},
+				{log: loglist.Log{Operator: "B"}, err: errors.New("oops")},
+				{log: loglist.Log{Operator: "B"}, sct: []byte("sct4")},
+				{log: loglist.Log{Operator: "B"}, sct: []byte("sct6")},
+				{log: loglist.Log{Operator: "C"}, err: errors.New("oops")},
+				{log: loglist.Log{Operator: "C"}, sct: []byte("sct8")},
+				{log: loglist.Log{Operator: "C"}, sct: []byte("sct9")},
 			},
-			// The second and sixth results should be picked, because first and fourth
-			// are skipped for being errors, and fifth is skipped for also being tiled.
-			want: core.SCTDERs{[]byte("sct2"), []byte("sct6")},
+			// The second and fifth results should be picked, because first and fourth
+			// are skipped for being errors.
+			want: core.SCTDERs{[]byte("sct2"), []byte("sct4")},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -32,6 +32,8 @@ guidelines for Boulder contributions.
   functionality in the patch, including error cases?
 * Are there new RPCs or config fields? Make sure the patch meets the
   Deployability rules below.
+* All review conversations must be resolved. This helps to ensure that review
+  feedback has been fully addressed. This is enforced by GitHub itself.
 
 # Merge Requirements
 
@@ -46,8 +48,24 @@ in production. It is the responsibility of the person merging the PR to make sur
 the required action has been performed before merging. Usually this will be confirmed
 in a comment or in the PR description.
 
-# Patch Guidelines
+When creating a pull request that has external dependencies, like another pull
+request being merged or deployed to production, or approval from SRE, the author
+should leave a review comment on the pull request (i.e. create a "conversation"
+by commenting on a specific file or line of a file) noting what the pull request
+is blocked on. The comment should include instructions to only resolve that
+conversation once the external conditions are met. Since our repository is
+configured to require all conversations be resolved before merging, this acts as
+a protection against early merges.
 
+# Style
+
+* We generally try to follow the [Google Go Style Guide][gostyle] for new and updated
+  code.
+* Newly added comments should be wrapped to 80 columns, with exceptions for URLs,
+  quotes from other documents, or other things that would be awkward to wrap.
+  When editing an existing comment, use discretion as to whether it needs to be
+  re-wrapped. Growing slightly above 80 columns is fine in the interests of
+  clear diffs.
 * Please include helpful comments. No need to gratuitously comment clear code,
   but make sure it's clear why things are being done. Include information in
   your pull request about what you're trying to accomplish with your patch.
@@ -62,6 +80,8 @@ in a comment or in the PR description.
   // TODO(#<num>): Pending hoverboard/time-machine interface.
   // TODO(@githubusername): Enable hoverboard kickflips once interface is stable.
   ```
+
+[gostyle]: https://google.github.io/styleguide/go/index
 
 # Squash merging
 
@@ -323,7 +343,7 @@ New migrations should be added at `./sa/db-next`:
 
 ```shell
 $ cd sa/db
-$ sql-migrate new -env="boulder_sa_test" AddWizards
+$ sql-migrate new -env="boulder_sa" AddWizards
 Created migration boulder_sa/20220906165519-AddWizards.sql
 ```
 

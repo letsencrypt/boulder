@@ -22,10 +22,14 @@ const (
 	// Declare our own Sources for use in zlint registry filtering.
 	LetsEncryptCPS lint.LintSource = "LECPS"
 	ChromeCTPolicy lint.LintSource = "ChromeCT"
+	CCADBPolicy    lint.LintSource = "CCADB"
 )
 
 var (
+	CPSV20Date           = time.Date(2017, time.April, 13, 0, 0, 0, 0, time.UTC)
 	CPSV33Date           = time.Date(2021, time.June, 8, 0, 0, 0, 0, time.UTC)
+	CPSV62Date           = time.Date(2026, time.August, 12, 0, 0, 0, 0, time.UTC)
+	CPSV63Date           = time.Date(2026, time.October, 29, 0, 0, 0, 0, time.UTC)
 	MozillaPolicy281Date = time.Date(2023, time.February, 15, 0, 0, 0, 0, time.UTC)
 )
 

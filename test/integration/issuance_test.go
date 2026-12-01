@@ -5,17 +5,28 @@ package integration
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eggsampler/acme/v3"
 
+	"github.com/letsencrypt/boulder/core"
 	"github.com/letsencrypt/boulder/test"
+	"github.com/letsencrypt/boulder/trees/checkpoint"
+	"github.com/letsencrypt/boulder/trees/cosignature"
+	"github.com/letsencrypt/boulder/trees/issuancelog"
 )
 
 // TestCommonNameInCSR ensures that CSRs which have a CN set result in certs
@@ -144,31 +155,194 @@ func TestIssuanceProfiles(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	test.AssertNotError(t, err, "creating random cert key")
 
-	// Create a set of identifiers to request.
-	idents := []acme.Identifier{
-		{Type: "dns", Value: random_domain()},
-	}
-
 	// Get one cert for each profile that we know the test server advertises.
-	res, err := authAndIssue(client, key, idents, true, "legacy")
+	res, err := authAndIssue(client, key, []acme.Identifier{{Type: "dns", Value: random_domain()}}, true, "legacy")
 	test.AssertNotError(t, err, "failed to issue under legacy profile")
 	test.AssertEquals(t, res.Order.Profile, "legacy")
 	legacy := res.certs[0]
 
-	res, err = authAndIssue(client, key, idents, true, "modern")
+	res, err = authAndIssue(client, key, []acme.Identifier{{Type: "dns", Value: random_domain()}}, true, "modern")
 	test.AssertNotError(t, err, "failed to issue under modern profile")
 	test.AssertEquals(t, res.Order.Profile, "modern")
 	modern := res.certs[0]
 
-	// Check that each profile worked as expected.
-	test.AssertEquals(t, legacy.Subject.CommonName, idents[0].Value)
-	test.AssertEquals(t, modern.Subject.CommonName, "")
+	res, err = authAndIssue(client, key, []acme.Identifier{{Type: "dns", Value: random_domain()}}, true, "shortlived")
+	test.AssertNotError(t, err, "failed to issue under shortlived profile")
+	test.AssertEquals(t, res.Order.Profile, "shortlived")
+	shortlived := res.certs[0]
 
-	test.AssertDeepEquals(t, legacy.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth})
+	// Check that each profile worked as expected.
+	test.Assert(t, len(legacy.Subject.CommonName) > 0, "legacy profile should have CN")
+	test.AssertEquals(t, modern.Subject.CommonName, "")
+	test.AssertEquals(t, shortlived.Subject.CommonName, "")
+
+	test.AssertDeepEquals(t, legacy.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 	test.AssertDeepEquals(t, modern.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	test.AssertDeepEquals(t, shortlived.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 
 	test.AssertEquals(t, len(legacy.SubjectKeyId), 20)
 	test.AssertEquals(t, len(modern.SubjectKeyId), 0)
+	test.AssertEquals(t, len(shortlived.SubjectKeyId), 0)
+
+	test.AssertEquals(t, legacy.NotAfter.Add(time.Second).Sub(legacy.NotBefore), 90*24*time.Hour)
+	test.AssertEquals(t, modern.NotAfter.Add(time.Second).Sub(modern.NotBefore), 45*24*time.Hour)
+	test.AssertEquals(t, shortlived.NotAfter.Add(time.Second).Sub(shortlived.NotBefore), 160*time.Hour)
+}
+
+// TestIssuanceMTC issues from an MTC profile.
+func TestIssuanceMTC(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("BOULDER_CONFIG_DIR") != "test/config-next" {
+		t.Skip("MTC issuance only available in config-next (due to orders table migrations in boulder_sa_next)")
+	}
+
+	client, err := makeClient()
+	if err != nil {
+		t.Fatalf("creating acme client: %s", err)
+	}
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating keypair: %s", err)
+	}
+
+	idents := []acme.Identifier{{Type: "dns", Value: random_domain()}}
+
+	ir, err := authAndIssue(client, key, idents, true, "mtcshortlived")
+	test.AssertNotError(t, err, "failed to issue test MTC")
+
+	// Ensure that the SANs are correct.
+	test.AssertSliceContains(t, ir.certs[0].DNSNames, idents[0].Value)
+}
+
+// TestMTCCheckpointMirrored issues a standalone certificate, then checks that
+// the mtca's served checkpoint includes the certificate's log entry and that
+// the mtpublisher publishes that checkpoint to both sunlight mirrors.
+func TestMTCCheckpointMirrored(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("BOULDER_CONFIG_DIR") != "test/config-next" {
+		t.Skip("MTC issuance only available in config-next (due to orders table migrations in boulder_sa_next)")
+	}
+
+	client, err := makeClient()
+	if err != nil {
+		t.Fatalf("creating acme client: %s", err)
+	}
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating keypair: %s", err)
+	}
+
+	ir, err := authAndIssue(client, key, []acme.Identifier{{Type: "dns", Value: random_domain()}}, true, "mtcshortlived")
+	if err != nil {
+		t.Fatalf("issuing test MTC: %s", err)
+	}
+
+	// The certificate's serial number holds the log number and the index of its
+	// log entry.
+	serial := ir.certs[0].SerialNumber
+	if !serial.IsUint64() {
+		t.Fatalf("certificate serial number %s is not an unsigned 64-bit integer", serial)
+	}
+	logNumber, entryIndex, err := core.DecodeMTCSerial(serial.Uint64())
+	if err != nil {
+		t.Fatalf("decoding certificate serial number %s: %s", serial, err)
+	}
+	logID, err := issuancelog.Config{CAID: "44947.4.1", LogNumber: logNumber}.Load()
+	if err != nil {
+		t.Fatalf("loading the issuance log ID: %s", err)
+	}
+
+	caCert, err := core.LoadCert("test/certs/webpki/mtca-1.cert.pem")
+	if err != nil {
+		t.Fatalf("loading the MTCA certificate: %s", err)
+	}
+	caPubKey, ok := caCert.PublicKey.(*mldsa.PublicKey)
+	if !ok {
+		t.Fatalf("MTCA certificate public key is %T, want *mldsa.PublicKey", caCert.PublicKey)
+	}
+	caVerifier, err := cosignature.NewVerifier(logID.CAID(), caPubKey)
+	if err != nil {
+		t.Fatalf("creating the MTCA verifier: %s", err)
+	}
+
+	// The mtcb builds a standalone certificate only once the served checkpoint
+	// includes the certificate's subtree, so the served checkpoint is read once,
+	// without polling.
+	servedURL := "http://boulder-seaweedfs:8333/boulder-mtc-tiles/" + logID.CheckpointPath()
+	served, servedNote, err := checkpoint.Open(fetchCheckpoint(t, servedURL), caVerifier)
+	if err != nil {
+		t.Fatalf("opening the served checkpoint at %s: %s", servedURL, err)
+	}
+	if len(servedNote.UnverifiedSigs) != 0 {
+		t.Errorf("served checkpoint at %s has %d signature lines by other keys, want only the MTCA's", servedURL, len(servedNote.UnverifiedSigs))
+	}
+	if served.Origin != logID.Origin() {
+		t.Fatalf("served checkpoint origin = %q, want %q", served.Origin, logID.Origin())
+	}
+	if served.Tree.N <= entryIndex {
+		t.Fatalf("served checkpoint tree size = %d, want more than the certificate's entry index %d", served.Tree.N, entryIndex)
+	}
+
+	monitoringPrefixes := []string{
+		"http://boulder-seaweedfs:8333/boulder-sunlight/mirror",
+		"http://boulder-seaweedfs:8333/boulder-sunlight2/mirror",
+	}
+	originHash := sha256.Sum256([]byte(logID.Origin()))
+	deadline := time.Now().Add(5 * time.Second)
+	for _, monitoringPrefix := range monitoringPrefixes {
+		mirrorURL := monitoringPrefix + "/" + hex.EncodeToString(originHash[:]) + "/checkpoint"
+		for {
+			var mirrorTreeSize int64
+			signedNote := fetchCheckpoint(t, mirrorURL)
+			if signedNote != nil {
+				// Only the note text is read. The signature lines on the
+				// mirror checkpoint are sunlight's to get right.
+				noteText, _, found := strings.Cut(string(signedNote), "\n\n")
+				if !found {
+					t.Fatalf("mirror checkpoint at %s has no signature lines: %q", mirrorURL, signedNote)
+				}
+				var mirrored *checkpoint.Checkpoint
+				mirrored, err = checkpoint.Unmarshal([]byte(noteText + "\n"))
+				if err != nil {
+					t.Fatalf("parsing the mirror checkpoint at %s: %s", mirrorURL, err)
+				}
+				mirrorTreeSize = mirrored.Tree.N
+			}
+			// Other tests issue MTCs concurrently, so the mirror checkpoint may
+			// already be past the served checkpoint read above.
+			if mirrorTreeSize >= served.Tree.N {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("mirror checkpoint at %s has tree size %d, want at least %d", mirrorURL, mirrorTreeSize, served.Tree.N)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+}
+
+// fetchCheckpoint fetches the checkpoint at url, a signed note. It returns nil
+// while the checkpoint does not exist yet.
+func fetchCheckpoint(t *testing.T, url string) []byte {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("fetching %s: %s", url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading %s: %s", url, err)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fetching %s: status %d", url, resp.StatusCode)
+	}
+	return body
 }
 
 // TestIPShortLived verifies that we will allow IP address identifiers only in
@@ -199,7 +373,7 @@ func TestIPShortLived(t *testing.T) {
 	if err == nil {
 		t.Error("issued for IP address identifier under legacy profile")
 	}
-	if !strings.Contains(err.Error(), "Profile \"legacy\" does not permit ip type identifiers") {
+	if !strings.Contains(err.Error(), "Profile \"legacy\" does not permit IP address identifiers") {
 		t.Fatalf("issuing under legacy profile failed for the wrong reason: %s", err)
 	}
 
@@ -207,7 +381,7 @@ func TestIPShortLived(t *testing.T) {
 	if err == nil {
 		t.Error("issued for IP address identifier under modern profile")
 	}
-	if !strings.Contains(err.Error(), "Profile \"modern\" does not permit ip type identifiers") {
+	if !strings.Contains(err.Error(), "Profile \"modern\" does not permit IP address identifiers") {
 		t.Fatalf("issuing under legacy profile failed for the wrong reason: %s", err)
 	}
 

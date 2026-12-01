@@ -47,7 +47,6 @@ type Log struct {
 	StartInclusive time.Time
 	EndExclusive   time.Time
 	State          loglist3.LogStatus
-	Tiled          bool
 	Type           string
 }
 
@@ -63,6 +62,12 @@ func usableForPurpose(s loglist3.LogStatus, p purpose) bool {
 		return s == loglist3.UsableLogStatus || s == loglist3.ReadOnlyLogStatus
 	}
 	return false
+}
+
+// isTestLog returns true if the log type is test is "test" or "monitoring_only".
+// The schema documents a third option, "prod", which does not currently appear in Google's lists.
+func isTestLog(log Log) bool {
+	return log.Type == "test" || log.Type == "monitoring_only"
 }
 
 // New returns a LogList of all operators and all logs parsed from the file at
@@ -95,7 +100,6 @@ func newHelper(file []byte) (List, error) {
 				Key:      log.Key,
 				Url:      log.URL,
 				State:    log.State.LogStatus(),
-				Tiled:    false,
 				Type:     log.Type,
 			}
 
@@ -115,7 +119,6 @@ func newHelper(file []byte) (List, error) {
 				Key:      log.Key,
 				Url:      log.SubmissionURL,
 				State:    log.State.LogStatus(),
-				Tiled:    true,
 				Type:     log.Type,
 			}
 
@@ -186,10 +189,13 @@ func (ll List) forPurpose(p purpose, submitToTestLogs bool) (List, error) {
 	// interprets this as "UndefinedLogStatus", which causes usableForPurpose()
 	// to return false. To account for this, we skip this check for test logs.
 	for _, log := range ll {
-		if log.Type == "test" && !submitToTestLogs {
+		// Only consider test logs if we are submitting to test logs:
+		if isTestLog(log) && !submitToTestLogs {
 			continue
 		}
-		if log.Type != "test" && !usableForPurpose(log.State, p) {
+		// Check the log is usable for a purpose.
+		// But test logs aren't ever marked Usable.
+		if !isTestLog(log) && !usableForPurpose(log.State, p) {
 			continue
 		}
 		res = append(res, log)
@@ -217,9 +223,9 @@ func (ll List) ForTime(expiry time.Time) List {
 	return res
 }
 
-// Permute returns a new log list containing the exact same logs, but in a
-// randomly-shuffled order.
-func (ll List) Permute() List {
+// Shuffle returns a new log list containing the exact same logs, but in a
+// nearly-randomly-shuffled order.
+func (ll List) Shuffle() List {
 	res := slices.Clone(ll)
 	rand.Shuffle(len(res), func(i int, j int) {
 		res[i], res[j] = res[j], res[i]

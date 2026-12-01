@@ -17,10 +17,12 @@ service RegistrationAuthority {
   rpc RevokeCertByKey(RevokeCertByKeyRequest) returns (google.protobuf.Empty) {}
   rpc AdministrativelyRevokeCertificate(AdministrativelyRevokeCertificateRequest) returns (google.protobuf.Empty) {}
   rpc NewOrder(NewOrderRequest) returns (core.Order) {}
+  rpc GetOrder(GetOrderRequest) returns (core.Order) {}
   rpc GetAuthorization(GetAuthorizationRequest) returns (core.Authorization) {}
   rpc FinalizeOrder(FinalizeOrderRequest) returns (core.Order) {}
   rpc UnpauseAccount(UnpauseAccountRequest) returns (UnpauseAccountResponse) {}
   rpc AddRateLimitOverride(AddRateLimitOverrideRequest) returns (AddRateLimitOverrideResponse) {}
+  rpc GetStandalone(StandaloneRequest) returns (StandaloneResponse) {}
 }
 
 service SCTProvider {
@@ -106,6 +108,11 @@ message NewOrderRequest {
   reserved 6; // previously isRenewal
 }
 
+message GetOrderRequest {
+  // Next unused field number: 2
+  int64 orderID = 1;
+}
+
 message GetAuthorizationRequest {
   int64 id = 1;
 }
@@ -129,7 +136,7 @@ message UnpauseAccountResponse {
   int64 count = 1;
 }
 
-message AddRateLimitOverrideRequest {
+message RateLimitOverride {
   int64 limitEnum      = 1;
   string bucketKey = 2;
   string comment    = 3;
@@ -138,7 +145,25 @@ message AddRateLimitOverrideRequest {
   int64 burst      = 6;
 }
 
+
+message AddRateLimitOverrideRequest {
+  RateLimitOverride override = 1;
+}
+
 message AddRateLimitOverrideResponse {
   bool inserted = 1;
   bool enabled = 2;
+  RateLimitOverride existing = 3;
+}
+
+message StandaloneRequest {
+  // Next unused field number: 4
+  string mtcLogID = 1;
+  uint64 mtcSerialNumber = 2;
+  int64 mtcSubtreeID = 3;
+}
+
+message StandaloneResponse {
+  // Next unused field number: 2
+  bytes certDER = 1;
 }

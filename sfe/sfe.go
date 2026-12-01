@@ -15,15 +15,14 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/jmhodges/clock"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/letsencrypt/boulder/core"
-	emailpb "github.com/letsencrypt/boulder/email/proto"
 	blog "github.com/letsencrypt/boulder/log"
 	"github.com/letsencrypt/boulder/metrics/measured_http"
 	rapb "github.com/letsencrypt/boulder/ra/proto"
 	rl "github.com/letsencrypt/boulder/ratelimits"
 	sapb "github.com/letsencrypt/boulder/sa/proto"
+	emailpb "github.com/letsencrypt/boulder/salesforce/email/proto"
 	"github.com/letsencrypt/boulder/sfe/zendesk"
 	"github.com/letsencrypt/boulder/unpause"
 )
@@ -38,7 +37,8 @@ const (
 	overridesCertificatesPerDomainPerAccount = overridesAPIPrefix + "/overrides/certificates-per-domain-per-account"
 	overridesValidateField                   = overridesAPIPrefix + "/overrides/validate-field"
 	overridesSubmitRequest                   = overridesAPIPrefix + "/overrides/submit-override-request"
-	overridesSubmitSuccess                   = overridesAPIPrefix + "/overrides/success"
+	overridesAutoApprovedSuccess             = overridesAPIPrefix + "/overrides/auto-approved-success"
+	overridesRequestSubmittedSuccess         = overridesAPIPrefix + "/overrides/request-submitted-success"
 )
 
 var (
@@ -72,6 +72,10 @@ type SelfServiceFrontEndImpl struct {
 
 	limiter    *rl.Limiter
 	txnBuilder *rl.TransactionBuilder
+
+	// autoApproveOverrides only affects specific tiers and limits, see
+	// cmd/sfe/main.go for details.
+	autoApproveOverrides bool
 }
 
 // NewSelfServiceFrontEndImpl constructs a web service for Boulder
@@ -87,6 +91,7 @@ func NewSelfServiceFrontEndImpl(
 	zendeskClient *zendesk.Client,
 	limiter *rl.Limiter,
 	txnBuilder *rl.TransactionBuilder,
+	autoApproveOverrides bool,
 ) (SelfServiceFrontEndImpl, error) {
 
 	// Parse the files once at startup to avoid each request causing the server
@@ -98,18 +103,19 @@ func NewSelfServiceFrontEndImpl(
 	}
 
 	sfe := SelfServiceFrontEndImpl{
-		log:            logger,
-		clk:            clk,
-		requestTimeout: requestTimeout,
-		ra:             rac,
-		sa:             sac,
-		ee:             eec,
-		unpauseHMACKey: unpauseHMACKey,
-		zendeskClient:  zendeskClient,
-		templatePages:  tmplPages,
-		cop:            http.NewCrossOriginProtection(),
-		limiter:        limiter,
-		txnBuilder:     txnBuilder,
+		log:                  logger,
+		clk:                  clk,
+		requestTimeout:       requestTimeout,
+		ra:                   rac,
+		sa:                   sac,
+		ee:                   eec,
+		unpauseHMACKey:       unpauseHMACKey,
+		zendeskClient:        zendeskClient,
+		templatePages:        tmplPages,
+		cop:                  http.NewCrossOriginProtection(),
+		limiter:              limiter,
+		txnBuilder:           txnBuilder,
+		autoApproveOverrides: autoApproveOverrides,
 	}
 
 	return sfe, nil
@@ -138,7 +144,7 @@ func (sfe *SelfServiceFrontEndImpl) handlePost(mux *http.ServeMux, path string, 
 // Handler returns an http.Handler that uses various functions for various
 // non-ACME-specified paths. Each endpoint should have a corresponding HTML
 // page that shares the same name as the endpoint.
-func (sfe *SelfServiceFrontEndImpl) Handler(stats prometheus.Registerer, oTelHTTPOptions ...otelhttp.Option) http.Handler {
+func (sfe *SelfServiceFrontEndImpl) Handler(stats prometheus.Registerer) http.Handler {
 	mux := http.NewServeMux()
 
 	sfs, _ := fs.Sub(staticFS, "static")
@@ -170,12 +176,13 @@ func (sfe *SelfServiceFrontEndImpl) Handler(stats prometheus.Registerer, oTelHTT
 		sfe.handleGet(mux, overridesCertificatesPerDomainPerAccount, sfe.makeOverrideRequestFormHandler(
 			certificatesPerDomainPerAccountForm, rl.CertificatesPerDomainPerAccount.String(), rl.CertificatesPerDomainPerAccount.String()),
 		)
-		sfe.handleGet(mux, overridesSubmitSuccess, http.HandlerFunc(sfe.overrideSuccessHandler))
+		sfe.handleGet(mux, overridesAutoApprovedSuccess, http.HandlerFunc(sfe.overrideAutoApprovedSuccessHandler))
+		sfe.handleGet(mux, overridesRequestSubmittedSuccess, http.HandlerFunc(sfe.overrideRequestSubmittedSuccessHandler))
 		sfe.handlePost(mux, overridesValidateField, http.HandlerFunc(sfe.validateOverrideFieldHandler))
 		sfe.handlePost(mux, overridesSubmitRequest, http.HandlerFunc(sfe.submitOverrideRequestHandler))
 	}
 
-	return measured_http.New(mux, sfe.clk, stats, oTelHTTPOptions...)
+	return measured_http.New(mux, sfe.clk, stats)
 }
 
 // renderTemplate takes the name of an HTML template and optional dynamicData

@@ -20,25 +20,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-logr/stdr"
 	"github.com/go-sql-driver/mysql"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/collectors/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus/push"
 	"github.com/redis/go-redis/v9"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/sdk/resource"
-	"go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.30.0"
 	"google.golang.org/grpc/grpclog"
 
+	"github.com/letsencrypt/validator/v10"
+
+	sblog "github.com/letsencrypt/boulder/blog"
 	"github.com/letsencrypt/boulder/config"
 	"github.com/letsencrypt/boulder/core"
 	blog "github.com/letsencrypt/boulder/log"
 	"github.com/letsencrypt/boulder/strictyaml"
-	"github.com/letsencrypt/validator/v10"
 )
 
 // Because we don't know when this init will be called with respect to
@@ -47,7 +44,7 @@ import (
 func init() {
 	for _, v := range os.Args {
 		if v == "--version" || v == "-version" {
-			fmt.Println(VersionString())
+			fmt.Printf("%+v", info())
 			os.Exit(0)
 		}
 	}
@@ -59,7 +56,7 @@ type mysqlLogger struct {
 }
 
 func (m mysqlLogger) Print(v ...any) {
-	m.AuditErrf("[mysql] %s", fmt.Sprint(v...))
+	m.Errf("[mysql] %s", fmt.Sprint(v...))
 }
 
 // grpcLogger implements the grpclog.LoggerV2 interface.
@@ -82,15 +79,15 @@ func (log grpcLogger) Fatalln(args ...any) {
 	os.Exit(1)
 }
 
-// Treat all gRPC error logs as potential audit events.
+// Pass through all Error level logs.
 func (log grpcLogger) Error(args ...any) {
-	log.Logger.AuditErr(fmt.Sprint(args...))
+	log.Logger.Errf("%s", fmt.Sprint(args...))
 }
 func (log grpcLogger) Errorf(format string, args ...any) {
-	log.Logger.AuditErrf(format, args...)
+	log.Logger.Errf(format, args...)
 }
 func (log grpcLogger) Errorln(args ...any) {
-	log.Logger.AuditErr(fmt.Sprintln(args...))
+	log.Logger.Errf("%s", fmt.Sprintln(args...))
 }
 
 // Pass through most Warnings, but filter out a few noisy ones.
@@ -136,7 +133,7 @@ type promLogger struct {
 }
 
 func (log promLogger) Println(args ...any) {
-	log.AuditErr(fmt.Sprint(args...))
+	log.Errf("%s", fmt.Sprint(args...))
 }
 
 type redisLogger struct {
@@ -158,19 +155,11 @@ func (lw logWriter) Write(p []byte) (n int, err error) {
 	return
 }
 
-// logOutput implements the log.Logger interface's Output method for use with logr
-type logOutput struct {
-	blog.Logger
-}
-
-func (l logOutput) Output(calldepth int, logline string) error {
-	l.Logger.Info(logline)
-	return nil
-}
-
-// StatsAndLogging sets up an AuditLogger, Prometheus Registerer, and
-// OpenTelemetry tracing.  It returns the Registerer and AuditLogger, along
-// with a graceful shutdown function to be deferred.
+// StatsAndLogging sets up an AuditLogger and Prometheus Registerer. It takes
+// an unused OpenTelemetryConfig for future implementation.
+//
+// Returns the Registerer and AuditLogger, along with a graceful shutdown
+// function to be deferred.
 //
 // It spawns off an HTTP server on the provided port to report the stats and
 // provide pprof profiling handlers.
@@ -180,12 +169,10 @@ func (l logOutput) Output(calldepth int, logline string) error {
 // is called, because gRPC's SetLogger doesn't use any locking.
 //
 // This function does not return an error, and will panic on problems.
-func StatsAndLogging(logConf SyslogConfig, otConf OpenTelemetryConfig, addr string) (prometheus.Registerer, blog.Logger, func(context.Context)) {
+func StatsAndLogging(logConf SyslogConfig, _ OpenTelemetryConfig, addr string) (*prometheus.Registry, blog.Logger, func(context.Context)) {
 	logger := NewLogger(logConf)
 
-	shutdown := NewOpenTelemetry(otConf, logger)
-
-	return newStatsRegistry(addr, logger), logger, shutdown
+	return newStatsRegistry(addr, logger), logger, func(context.Context) {}
 }
 
 // NewLogger creates a logger object with the provided settings, sets it as
@@ -229,6 +216,18 @@ func NewLogger(logConf SyslogConfig) blog.Logger {
 	return logger
 }
 
+// NewSlogger creates a structured logger object with the provided settings and
+// returns it. It does *not* (yet) do any of the other things that NewLogger
+// does, like set it as the backup logger for cmd.AuditPanic, plumb it into
+// third-party libraries like mysql and grpc, or use it for the heartbeat. It
+// is expected that it will grow those capabilities as we switch those features
+// to use the structured logger as well.
+func NewSlogger(logConf sblog.Config) sblog.Logger {
+	logger, err := sblog.New(logConf)
+	FailOnError(err, "While constructing logger")
+	return logger
+}
+
 func newVersionCollector() prometheus.Collector {
 	buildTime := core.Unspecified
 	if core.GetBuildTime() != core.Unspecified {
@@ -259,7 +258,7 @@ func newVersionCollector() prometheus.Collector {
 	)
 }
 
-func newStatsRegistry(addr string, logger blog.Logger) prometheus.Registerer {
+func newStatsRegistry(addr string, logger blog.Logger) *prometheus.Registry {
 	registry := prometheus.NewRegistry()
 
 	if addr == "" {
@@ -271,6 +270,7 @@ func newStatsRegistry(addr string, logger blog.Logger) prometheus.Registerer {
 	registry.MustRegister(collectors.NewProcessCollector(
 		collectors.ProcessCollectorOpts{}))
 	registry.MustRegister(newVersionCollector())
+	registry.MustRegister(version.NewCollector("boulder"))
 
 	mux := http.NewServeMux()
 	// Register the available pprof handlers. These are all registered on
@@ -279,7 +279,6 @@ func newStatsRegistry(addr string, logger blog.Logger) prometheus.Registerer {
 	mux.Handle("/debug/pprof/", http.HandlerFunc(pprof.Index))
 	mux.Handle("/debug/pprof/profile", http.HandlerFunc(pprof.Profile))
 	mux.Handle("/debug/pprof/symbol", http.HandlerFunc(pprof.Symbol))
-	mux.Handle("/debug/pprof/trace", http.HandlerFunc(pprof.Trace))
 	// These handlers are defined in runtime/pprof instead of net/http/pprof, and
 	// have to be accessed through net/http/pprof's Handler func.
 	mux.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
@@ -302,56 +301,9 @@ func newStatsRegistry(addr string, logger blog.Logger) prometheus.Registerer {
 	}
 	go func() {
 		err := server.ListenAndServe()
-		if err != nil {
-			logger.Errf("unable to boot debug server on %s: %v", addr, err)
-			os.Exit(1)
-		}
+		FailOnError(err, "Unable to boot debug server")
 	}()
 	return registry
-}
-
-// NewOpenTelemetry sets up our OpenTelemetry tracing
-// It returns a graceful shutdown function to be deferred.
-func NewOpenTelemetry(config OpenTelemetryConfig, logger blog.Logger) func(ctx context.Context) {
-	otel.SetLogger(stdr.New(logOutput{logger}))
-	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { logger.Errf("OpenTelemetry error: %v", err) }))
-
-	resources := resource.NewWithAttributes(
-		semconv.SchemaURL,
-		semconv.ServiceName(core.Command()),
-		semconv.ServiceVersion(core.GetBuildID()),
-		semconv.ProcessPID(os.Getpid()),
-	)
-
-	opts := []trace.TracerProviderOption{
-		trace.WithResource(resources),
-		// Use a ParentBased sampler to respect the sample decisions on incoming
-		// traces, and TraceIDRatioBased to randomly sample new traces.
-		trace.WithSampler(trace.ParentBased(trace.TraceIDRatioBased(config.SampleRatio))),
-	}
-
-	if config.Endpoint != "" {
-		exporter, err := otlptracegrpc.New(
-			context.Background(),
-			otlptracegrpc.WithInsecure(),
-			otlptracegrpc.WithEndpoint(config.Endpoint))
-		if err != nil {
-			FailOnError(err, "Could not create OpenTelemetry OTLP exporter")
-		}
-
-		opts = append(opts, trace.WithBatcher(exporter))
-	}
-
-	tracerProvider := trace.NewTracerProvider(opts...)
-	otel.SetTracerProvider(tracerProvider)
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
-
-	return func(ctx context.Context) {
-		err := tracerProvider.Shutdown(ctx)
-		if err != nil {
-			logger.Errf("Error while shutting down OpenTelemetry: %v", err)
-		}
-	}
 }
 
 // AuditPanic catches and logs panics, then exits with exit code 1.
@@ -360,6 +312,7 @@ func AuditPanic() {
 	err := recover()
 	// No panic, no problem
 	if err == nil {
+		blog.Get().AuditInfo("Process exiting normally", info())
 		return
 	}
 	// Get the global logger if it's initialized, or create a default one if not.
@@ -369,12 +322,14 @@ func AuditPanic() {
 	// For the special type `failure`, audit log the message and exit quietly
 	fail, ok := err.(failure)
 	if ok {
-		log.AuditErr(fail.msg)
+		log.AuditErr(fail.msg, nil, nil)
 	} else {
-		// For all other values passed to `panic`, log them and a stack trace
-		log.AuditErrf("Panic caused by err: %s", err)
-
-		log.AuditErrf("Stack Trace (Current goroutine) %s", debug.Stack())
+		// For all other values (which might not be an error) passed to `panic`, log
+		// them and a stack trace
+		log.AuditErr("Panic", nil, map[string]any{
+			"panic": fmt.Sprintf("%#v", err),
+			"stack": string(debug.Stack()),
+		})
 	}
 	// Because this function is deferred as early as possible, there's no further defers to run after this one
 	// So it is safe to os.Exit to set the exit code and exit without losing any defers we haven't executed.
@@ -501,7 +456,7 @@ func ValidateYAMLConfig(cv *ConfigValidator, in io.Reader) error {
 	// Register custom types for use with existing validation tags.
 	validate.RegisterCustomTypeFunc(config.DurationCustomTypeFunc, config.Duration{})
 
-	inBytes, err := io.ReadAll(in)
+	inBytes, err := io.ReadAll(core.ErrOnLimitReader(in, core.DefaultMaxRead))
 	if err != nil {
 		return err
 	}
@@ -527,9 +482,27 @@ func ValidateYAMLConfig(cv *ConfigValidator, in io.Reader) error {
 	return nil
 }
 
-// VersionString produces a friendly Application version string.
-func VersionString() string {
-	return fmt.Sprintf("Versions: %s=(%s %s) Golang=(%s) BuildHost=(%s)", core.Command(), core.GetBuildID(), core.GetBuildTime(), runtime.Version(), core.GetBuildHost())
+type buildInfo struct {
+	Command   string
+	BuildID   string
+	BuildTime string
+	GoVersion string
+	BuildHost string
+}
+
+// info produces build information about this binary
+func info() buildInfo {
+	return buildInfo{
+		Command:   core.Command(),
+		BuildID:   core.GetBuildID(),
+		BuildTime: core.GetBuildTime(),
+		GoVersion: runtime.Version(),
+		BuildHost: core.GetBuildHost(),
+	}
+}
+
+func LogStartup(logger blog.Logger) {
+	logger.AuditInfo("Process starting", info())
 }
 
 // CatchSignals blocks until a SIGTERM, SIGINT, or SIGHUP is received, then
@@ -554,4 +527,19 @@ func WaitForSignal() {
 	signal.Notify(sigChan, syscall.SIGINT)
 	signal.Notify(sigChan, syscall.SIGHUP)
 	<-sigChan
+}
+
+// PushMetrics pushes the provided Prometheus metrics to the provided
+// Pushgateway URL with the provided job name.
+func PushMetrics(jobname, pushgatewayURL string, gatherer prometheus.Gatherer, logger blog.Logger) error {
+	hostname, err := os.Hostname()
+	if err != nil {
+		logger.Warningf("error getting hostname: %s", err)
+		hostname = "unknown"
+	}
+	return push.New(pushgatewayURL, jobname).
+		Client(&http.Client{Timeout: 10 * time.Second}).
+		Gatherer(gatherer).
+		Grouping("instance", hostname).
+		Push()
 }

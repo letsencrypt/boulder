@@ -31,10 +31,16 @@ func TestConfigValidation(t *testing.T) {
 		switch cmdName {
 		case "boulder-ca":
 			fileNames = []string{"ca.json"}
+		case "boulder-mtca":
+			fileNames = []string{"mtca.json"}
+		case "boulder-mtcb":
+			fileNames = []string{"mtcb.json"}
 		case "boulder-observer":
 			fileNames = []string{"observer.yml"}
 		case "boulder-publisher":
 			fileNames = []string{"publisher.json"}
+		case "boulder-mtpublisher":
+			fileNames = []string{"mtpublisher.json"}
 		case "boulder-ra":
 			fileNames = []string{"ra.json"}
 		case "boulder-sa":
@@ -45,6 +51,8 @@ func TestConfigValidation(t *testing.T) {
 			fileNames = []string{
 				"remoteva-a.json",
 				"remoteva-b.json",
+				"remoteva-c.json",
+				"remoteva-d.json",
 			}
 		case "boulder-wfe2":
 			fileNames = []string{"wfe2.json"}

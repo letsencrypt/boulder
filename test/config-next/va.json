@@ -57,14 +57,23 @@
 				"hostOverride": "rva1.boulder",
 				"perspective": "cubist",
 				"rir": "ARIN"
+			},
+			{
+				"serverAddress": "rva1.service.consul:9500",
+				"timeout": "15s",
+				"hostOverride": "rva1.boulder",
+				"perspective": "impressionist",
+				"rir": "APNIC"
 			}
 		],
 		"accountURIPrefixes": [
 			"http://boulder.service.consul:4001/acme/acct/",
 			"http://boulder.service.consul:4000/acme/reg/"
 		],
+		"slowRemoteTimeout": "2s",
 		"features": {
-			"DNSAccount01Enabled": true
+			"DNSAccount01Enabled": true,
+			"DNSPersist01Enabled": true
 		}
 	},
 	"syslog": {

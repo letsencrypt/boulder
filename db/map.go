@@ -43,19 +43,15 @@ func (e ErrDatabaseOp) Unwrap() error {
 	return e.Err
 }
 
-// IsNoRows is a utility function for determining if an error wraps the go sql
-// package's ErrNoRows, which is returned when a Scan operation has no more
-// results to return, and as such is returned by many borp methods.
-func IsNoRows(err error) bool {
-	return errors.Is(err, sql.ErrNoRows)
-}
-
 // IsDuplicate is a utility function for determining if an error wrap MySQL's
 // Error 1062: Duplicate entry. This error is returned when inserting a row
 // would violate a unique key constraint.
 func IsDuplicate(err error) bool {
-	var dbErr *mysql.MySQLError
-	return errors.As(err, &dbErr) && dbErr.Number == 1062
+	dbErr, ok := errors.AsType[*mysql.MySQLError](err)
+	if ok && dbErr.Number == 1062 {
+		return true
+	}
+	return false
 }
 
 // WrappedMap wraps a *borp.DbMap such that its major functions wrap error
@@ -70,6 +66,21 @@ func NewWrappedMap(dbMap *borp.DbMap) *WrappedMap {
 
 func (m *WrappedMap) TableFor(t reflect.Type, checkPK bool) (*borp.TableMap, error) {
 	return m.dbMap.TableFor(t, checkPK)
+}
+
+// AddTableWithName has the same behavior as AddTable, but sets table.TableName to name.
+func (m *WrappedMap) AddTableWithName(i any, name string) *borp.TableMap {
+	return m.dbMap.AddTableWithName(i, name)
+}
+
+// AddTable registers the given interface type with borp. The table name will be
+// given the name of the TypeOf(i). You must call this function, or
+// AddTableWithName, for any struct type you wish to persist with the given WrappedMap.
+//
+// This operation is idempotent. If i's type is already mapped, the existing
+// *TableMap is returned.
+func (m *WrappedMap) AddTable(i any) *borp.TableMap {
+	return m.dbMap.AddTable(i)
 }
 
 func (m *WrappedMap) Get(ctx context.Context, holder any, keys ...any) (any, error) {
@@ -196,7 +207,7 @@ type WrappedExecutor struct {
 }
 
 func errForOp(operation string, err error, list []any) ErrDatabaseOp {
-	table := "unknown"
+	var table string
 	if len(list) > 0 {
 		table = fmt.Sprintf("%T", list[0])
 	}
@@ -212,13 +223,8 @@ func errForQuery(query, operation string, err error, list []any) ErrDatabaseOp {
 	table := tableFromQuery(query)
 	if table == "" && len(list) > 0 {
 		// If there's no table from the query but there was a list of holder types,
-		// use the type from the first element of the list and indicate we failed to
-		// extract a table from the query.
-		table = fmt.Sprintf("%T (unknown table)", list[0])
-	} else if table == "" {
-		// If there's no table from the query and no list of holders then all we can
-		// say is that the table is unknown.
-		table = "unknown table"
+		// use the type from the first element of the list.
+		table = fmt.Sprintf("%T", list[0])
 	}
 
 	return ErrDatabaseOp{

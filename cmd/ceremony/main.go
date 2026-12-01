@@ -5,10 +5,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -18,7 +17,7 @@ import (
 	"slices"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	zlintx509 "github.com/zmap/zcrypto/x509"
 	"github.com/zmap/zlint/v3"
@@ -46,8 +45,15 @@ type lintCert *x509.Certificate
 // template certificate signed by a given issuer and returns a *lintCert or an
 // error. The lint certificate is linted prior to being returned. The public key
 // from the just issued lint certificate is checked by the GoodKey package.
-func issueLintCertAndPerformLinting(tbs, issuer *x509.Certificate, subjectPubKey crypto.PublicKey, signer crypto.Signer, skipLints []string) (lintCert, error) {
-	bytes, err := linter.Check(tbs, subjectPubKey, issuer, signer, skipLints)
+// When cross-signing, existing is the pre-existing certificate of the CA being
+// cross-signed, allowing the CP/CPS profile lints to check correspondence with
+// it; it is nil otherwise.
+func issueLintCertAndPerformLinting(tbs, issuer *x509.Certificate, subjectPubKey crypto.PublicKey, signer crypto.Signer, existing *x509.Certificate, skipLints []string) (lintCert, error) {
+	lintConfig, err := linter.Config{}.WithExisting(existing)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create lint config: %w", err)
+	}
+	bytes, err := linter.Check(tbs, subjectPubKey, issuer, signer, lintConfig, skipLints)
 	if err != nil {
 		return nil, fmt.Errorf("certificate failed pre-issuance lint: %w", err)
 	}
@@ -66,8 +72,10 @@ func issueLintCertAndPerformLinting(tbs, issuer *x509.Certificate, subjectPubKey
 // postIssuanceLinting performs post-issuance linting on the raw bytes of a
 // given certificate with the same set of lints as
 // issueLintCertAndPerformLinting. The public key is also checked by the GoodKey
-// package.
-func postIssuanceLinting(fc *x509.Certificate, skipLints []string) error {
+// package. The issuer and existing certificates, when non-nil, are supplied to
+// the CP/CPS profile lints so that they can perform their correspondence
+// checks.
+func postIssuanceLinting(fc, issuer, existing *x509.Certificate, skipLints []string) error {
 	if fc == nil {
 		return fmt.Errorf("certificate was not provided")
 	}
@@ -77,9 +85,21 @@ func postIssuanceLinting(fc *x509.Certificate, skipLints []string) error {
 		// lint. This should be treated as ZLint rejecting the certificate
 		return fmt.Errorf("unable to parse certificate: %s", err)
 	}
+	lintConfig, err := linter.Config{}.WithIssuer(issuer)
+	if err != nil {
+		return fmt.Errorf("unable to create lint config: %s", err)
+	}
+	lintConfig, err = lintConfig.WithExisting(existing)
+	if err != nil {
+		return fmt.Errorf("unable to create lint config: %s", err)
+	}
 	registry, err := linter.NewRegistry(skipLints)
 	if err != nil {
 		return fmt.Errorf("unable to create zlint registry: %s", err)
+	}
+	registry, err = linter.ConfigureRegistry(registry, lintConfig)
+	if err != nil {
+		return fmt.Errorf("unable to configure zlint registry: %s", err)
 	}
 	lintRes := zlint.LintCertificateEx(parsed, registry)
 	err = linter.ProcessResultSet(lintRes)
@@ -95,36 +115,52 @@ func postIssuanceLinting(fc *x509.Certificate, skipLints []string) error {
 }
 
 type keyGenConfig struct {
-	Type         string `yaml:"type"`
-	RSAModLength int    `yaml:"rsa-mod-length"`
-	ECDSACurve   string `yaml:"ecdsa-curve"`
+	Type              string `yaml:"type"`
+	RSAModLength      int    `yaml:"rsa-mod-length"`
+	ECDSACurve        string `yaml:"ecdsa-curve"`
+	MLDSAParameterSet string `yaml:"mldsa-parameter-set"`
 }
 
 var allowedCurves = map[string]bool{
-	"P-224": true,
 	"P-256": true,
 	"P-384": true,
 	"P-521": true,
 }
 
+var allowedMLDSAParams = map[string]bool{
+	mldsa.MLDSA44().String(): true,
+	mldsa.MLDSA65().String(): false,
+	mldsa.MLDSA87().String(): true,
+}
+
 func (kgc keyGenConfig) validate() error {
-	if kgc.Type == "" {
-		return errors.New("key.type is required")
-	}
-	if kgc.Type != "rsa" && kgc.Type != "ecdsa" {
-		return errors.New("key.type can only be 'rsa' or 'ecdsa'")
-	}
-	if kgc.Type == "rsa" && (kgc.RSAModLength != 2048 && kgc.RSAModLength != 4096) {
-		return errors.New("key.rsa-mod-length can only be 2048 or 4096")
-	}
-	if kgc.Type == "rsa" && kgc.ECDSACurve != "" {
-		return errors.New("if key.type = 'rsa' then key.ecdsa-curve is not used")
-	}
-	if kgc.Type == "ecdsa" && !allowedCurves[kgc.ECDSACurve] {
-		return errors.New("key.ecdsa-curve can only be 'P-224', 'P-256', 'P-384', or 'P-521'")
-	}
-	if kgc.Type == "ecdsa" && kgc.RSAModLength != 0 {
-		return errors.New("if key.type = 'ecdsa' then key.rsa-mod-length is not used")
+	switch kgc.Type {
+	case "rsa":
+		if kgc.RSAModLength != 2048 && kgc.RSAModLength != 4096 {
+			return errors.New("key.rsa-mod-length can only be 2048 or 4096")
+		}
+		if kgc.ECDSACurve != "" || kgc.MLDSAParameterSet != "" {
+			return errors.New("key.type = rsa must only have key.rsa-mod-length set")
+		}
+
+	case "ecdsa":
+		if !allowedCurves[kgc.ECDSACurve] {
+			return errors.New("key.ecdsa-curve can only be 'P-256', 'P-384', or 'P-521'")
+		}
+		if kgc.RSAModLength != 0 || kgc.MLDSAParameterSet != "" {
+			return errors.New("key.type = ecdsa must only have key.ecdsa-curve set")
+		}
+
+	case "mldsa":
+		if !allowedMLDSAParams[kgc.MLDSAParameterSet] {
+			return errors.New("key.mldsa-parameter-set can only be 'ML-DSA-44' or 'ML-DSA-87'")
+		}
+		if kgc.RSAModLength != 0 || kgc.ECDSACurve != "" {
+			return errors.New("key.type = mldsa must only have key.mldsa-parameter-set set")
+		}
+
+	default:
+		return fmt.Errorf("key.type is required and must be one of 'rsa', 'ecdsa', or 'mldsa'")
 	}
 
 	return nil
@@ -186,6 +222,9 @@ func (rc rootConfig) validate() error {
 	err = rc.Key.validate()
 	if err != nil {
 		return err
+	}
+	if rc.Key.Type == "mldsa" {
+		return errors.New("key.type 'mldsa' is not yet supported for root ceremonies")
 	}
 
 	// Output fields
@@ -368,6 +407,9 @@ func (kc keyConfig) validate() error {
 	if err != nil {
 		return err
 	}
+	if kc.Key.Type == "mldsa" {
+		return errors.New("key.type 'mldsa' is not yet supported for standalone key ceremonies")
+	}
 
 	// Output fields
 	err = checkOutputFile(kc.Outputs.PublicKeyPath, "public-key-path")
@@ -478,7 +520,10 @@ func publicKeysEqual(a, b crypto.PublicKey) (bool, error) {
 	}
 }
 
-func openSigner(cfg PKCS11SigningConfig, pubKey crypto.PublicKey) (crypto.Signer, *hsmRandReader, error) {
+// openSigner is overridden with a mock in unittests.
+var openSigner = openSignerImpl
+
+func openSignerImpl(cfg PKCS11SigningConfig, pubKey crypto.PublicKey) (crypto.Signer, *hsmRandReader, error) {
 	session, err := pkcs11helpers.Initialize(cfg.Module, cfg.SigningSlot, cfg.PIN)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to setup session and PKCS#11 context for slot %d: %s",
@@ -535,30 +580,28 @@ func signAndWriteCert(tbs, issuer *x509.Certificate, lintCert lintCert, subjectP
 	return cert, nil
 }
 
-// loadPubKey loads a PEM public key specified by filename. It returns a
-// crypto.PublicKey, the PEM bytes of the public key, and an error. If an error
-// exists, no public key or bytes are returned. The public key is checked by the
-// GoodKey package.
-func loadPubKey(filename string) (crypto.PublicKey, []byte, error) {
+// loadPubKey loads a PEM public key specified by filename. The public key is
+// checked by the GoodKey package.
+func loadPubKey(filename string) (crypto.PublicKey, error) {
 	keyPEM, err := os.ReadFile(filename)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	log.Printf("Loaded public key from %s\n", filename)
 	block, _ := pem.Decode(keyPEM)
 	if block == nil {
-		return nil, nil, fmt.Errorf("no data in cert PEM file %q", filename)
+		return nil, fmt.Errorf("no data in cert PEM file %q", filename)
 	}
 	key, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	err = kp.GoodKey(context.Background(), key)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	return key, block.Bytes, nil
+	return key, nil
 }
 
 func rootCeremony(configBytes []byte) error {
@@ -585,11 +628,11 @@ func rootCeremony(configBytes []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to retrieve signer: %s", err)
 	}
-	template, err := makeTemplate(newRandReader(session), &config.CertProfile, keyInfo.der, nil, rootCert)
+	template, err := makeTemplate(newRandReader(session), &config.CertProfile, keyInfo.key, nil, rootCert)
 	if err != nil {
 		return fmt.Errorf("failed to create certificate profile: %s", err)
 	}
-	lintCert, err := issueLintCertAndPerformLinting(template, template, keyInfo.key, signer, config.SkipLints)
+	lintCert, err := issueLintCertAndPerformLinting(template, template, keyInfo.key, signer, nil, config.SkipLints)
 	if err != nil {
 		return err
 	}
@@ -597,7 +640,7 @@ func rootCeremony(configBytes []byte) error {
 	if err != nil {
 		return err
 	}
-	err = postIssuanceLinting(finalCert, config.SkipLints)
+	err = postIssuanceLinting(finalCert, nil, nil, config.SkipLints)
 	if err != nil {
 		return err
 	}
@@ -617,7 +660,7 @@ func intermediateCeremony(configBytes []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to validate config: %s", err)
 	}
-	pub, pubBytes, err := loadPubKey(config.Inputs.PublicKeyPath)
+	pub, err := loadPubKey(config.Inputs.PublicKeyPath)
 	if err != nil {
 		return err
 	}
@@ -629,12 +672,12 @@ func intermediateCeremony(configBytes []byte) error {
 	if err != nil {
 		return err
 	}
-	template, err := makeTemplate(randReader, &config.CertProfile, pubBytes, nil, intermediateCert)
+	template, err := makeTemplate(randReader, &config.CertProfile, pub, nil, intermediateCert)
 	if err != nil {
 		return fmt.Errorf("failed to create certificate profile: %s", err)
 	}
 	template.AuthorityKeyId = issuer.SubjectKeyId
-	lintCert, err := issueLintCertAndPerformLinting(template, issuer, pub, signer, config.SkipLints)
+	lintCert, err := issueLintCertAndPerformLinting(template, issuer, pub, signer, nil, config.SkipLints)
 	if err != nil {
 		return err
 	}
@@ -649,7 +692,7 @@ func intermediateCeremony(configBytes []byte) error {
 	if !bytes.Equal(lintCert.RawTBSCertificate, finalCert.RawTBSCertificate) {
 		return fmt.Errorf("mismatch between lintCert and finalCert RawTBSCertificate DER bytes: \"%x\" != \"%x\"", lintCert.RawTBSCertificate, finalCert.RawTBSCertificate)
 	}
-	err = postIssuanceLinting(finalCert, config.SkipLints)
+	err = postIssuanceLinting(finalCert, issuer, nil, config.SkipLints)
 	if err != nil {
 		return err
 	}
@@ -669,7 +712,7 @@ func crossCertCeremony(configBytes []byte) error {
 	if err != nil {
 		return fmt.Errorf("failed to validate config: %s", err)
 	}
-	pub, pubBytes, err := loadPubKey(config.Inputs.PublicKeyPath)
+	pub, err := loadPubKey(config.Inputs.PublicKeyPath)
 	if err != nil {
 		return err
 	}
@@ -685,12 +728,12 @@ func crossCertCeremony(configBytes []byte) error {
 	if err != nil {
 		return err
 	}
-	template, err := makeTemplate(randReader, &config.CertProfile, pubBytes, toBeCrossSigned, crossCert)
+	template, err := makeTemplate(randReader, &config.CertProfile, pub, toBeCrossSigned, crossCert)
 	if err != nil {
 		return fmt.Errorf("failed to create certificate profile: %s", err)
 	}
 	template.AuthorityKeyId = issuer.SubjectKeyId
-	lintCert, err := issueLintCertAndPerformLinting(template, issuer, pub, signer, config.SkipLints)
+	lintCert, err := issueLintCertAndPerformLinting(template, issuer, pub, signer, toBeCrossSigned, config.SkipLints)
 	if err != nil {
 		return err
 	}
@@ -715,27 +758,30 @@ func crossCertCeremony(configBytes []byte) error {
 		return fmt.Errorf("cross-signed subordinate CA's NotBefore predates the existing CA's NotBefore")
 	}
 	// BR 7.1.2.2.3 Cross-Certified Subordinate CA Extensions
-	// We want the Extended Key Usages of our cross-signs to be identical to those
-	// in the cert being cross-signed, for the sake of consistency. However, our
-	// Root CA Certificates do not contain any EKUs, as required by BR 7.1.2.1.2.
-	// Therefore, cross-signs of our roots count as "unrestricted" cross-signs per
-	// the definition in BR 7.1.2.2.3, and are subject to the requirement that
-	// the cross-sign's Issuer and Subject fields must either:
-	// - have identical organizationNames; or
-	// - have orgnaizationNames which are affiliates of each other.
-	// Therefore, we enforce that cross-signs with empty EKUs have identical
-	// Subject Organization Name fields... or allow one special case where the
-	// issuer is "Internet Security Research Group" and the subject is "ISRG" to
-	// allow us to migrate from the longer string to the shorter one.
-	if !slices.Equal(lintCert.ExtKeyUsage, toBeCrossSigned.ExtKeyUsage) {
+	// If the existing cert has Extended Key Usages (i.e. it is an issuing
+	// intermediate), then we need the EKUs of the cross-sign to be identical.
+	// However, if the existing cert has no EKUs (i.e. it is a self-signed root),
+	// then we need the EKUs to be exactly [serverAuth] (a dedicated
+	// hierarchy) or exactly [serverAuth, clientAuth] (allowed by the Chrome
+	// Root Program only until 2026-06-15).
+	if len(toBeCrossSigned.ExtKeyUsage) == 0 {
+		if !slices.Equal(lintCert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) &&
+			!slices.Equal(lintCert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}) {
+			return fmt.Errorf("lint cert has unacceptable EKUs for cross-signing a root")
+		}
+	} else if !slices.Equal(lintCert.ExtKeyUsage, toBeCrossSigned.ExtKeyUsage) {
 		return fmt.Errorf("lint cert and toBeCrossSigned cert EKUs differ")
 	}
-	if len(lintCert.ExtKeyUsage) == 0 {
-		if !slices.Equal(lintCert.Subject.Organization, issuer.Subject.Organization) &&
-			!(slices.Equal(issuer.Subject.Organization, []string{"Internet Security Research Group"}) && slices.Equal(lintCert.Subject.Organization, []string{"ISRG"})) {
-			return fmt.Errorf("attempted unrestricted cross-sign of certificate operated by a different organization")
-		}
+
+	// A lot of additional requirements come into play if we issue a cross-sign to
+	// an external operator. Ensure that we only ever issue cross-signs to certs
+	// with the same Subject Organization field, with one exception for migrating
+	// from the longer "Internet Security Research Group" to the shorter "ISRG".
+	if !slices.Equal(lintCert.Subject.Organization, issuer.Subject.Organization) &&
+		!(slices.Equal(issuer.Subject.Organization, []string{"Internet Security Research Group"}) && slices.Equal(lintCert.Subject.Organization, []string{"ISRG"})) {
+		return fmt.Errorf("attempted unrestricted cross-sign of certificate operated by a different organization")
 	}
+
 	// Issue the cross-signed certificate.
 	finalCert, err := signAndWriteCert(template, issuer, lintCert, pub, signer, config.Outputs.CertificatePath)
 	if err != nil {
@@ -748,7 +794,7 @@ func crossCertCeremony(configBytes []byte) error {
 	if !bytes.Equal(lintCert.RawTBSCertificate, finalCert.RawTBSCertificate) {
 		return fmt.Errorf("mismatch between lintCert and finalCert RawTBSCertificate DER bytes: \"%x\" != \"%x\"", lintCert.RawTBSCertificate, finalCert.RawTBSCertificate)
 	}
-	err = postIssuanceLinting(finalCert, config.SkipLints)
+	err = postIssuanceLinting(finalCert, issuer, toBeCrossSigned, config.SkipLints)
 	if err != nil {
 		return err
 	}
@@ -768,7 +814,7 @@ func csrCeremony(configBytes []byte) error {
 		return fmt.Errorf("failed to validate config: %s", err)
 	}
 
-	pub, _, err := loadPubKey(config.Inputs.PublicKeyPath)
+	pub, err := loadPubKey(config.Inputs.PublicKeyPath)
 	if err != nil {
 		return err
 	}
@@ -867,22 +913,15 @@ func crlCeremony(configBytes []byte) error {
 		if err != nil {
 			return fmt.Errorf("unable to parse crl-profile.revoked-certificates.revocation-date")
 		}
-		revokedCert := x509.RevocationListEntry{
-			SerialNumber:   cert.SerialNumber,
-			RevocationTime: revokedAt,
-		}
 		reasonCode, err := revocation.StringToReason(rc.RevocationReason)
 		if err != nil {
 			return fmt.Errorf("looking up revocation reason: %w", err)
 		}
-		encReason, err := asn1.Marshal(reasonCode)
-		if err != nil {
-			return fmt.Errorf("failed to marshal revocation reason %d (%q): %s", reasonCode, rc.RevocationReason, err)
+		revokedCert := x509.RevocationListEntry{
+			SerialNumber:   cert.SerialNumber,
+			RevocationTime: revokedAt,
+			ReasonCode:     int(reasonCode),
 		}
-		revokedCert.Extensions = []pkix.Extension{{
-			Id:    asn1.ObjectIdentifier{2, 5, 29, 21}, // id-ce-reasonCode
-			Value: encReason,
-		}}
 		revokedCertificates = append(revokedCertificates, revokedCert)
 	}
 
@@ -956,7 +995,17 @@ func main() {
 		if err != nil {
 			log.Fatalf("crl ceremony failed: %s", err)
 		}
+	case "staging-mldsa-keyfile-no-hsm":
+		err = keyfileCeremony(configBytes)
+		if err != nil {
+			log.Fatalf("mldsa key file ceremony failed: %s", err)
+		}
+	case "mtca":
+		err = mtcaCeremony(configBytes)
+		if err != nil {
+			log.Fatalf("mtca ceremony failed: %s", err)
+		}
 	default:
-		log.Fatalf("unknown ceremony-type, must be one of: root, cross-certificate, intermediate, cross-csr, key, crl")
+		log.Fatalf("unknown ceremony-type, must be one of: root, cross-certificate, intermediate, cross-csr, key, crl, mtca, staging-mldsa-keyfile-no-hsm")
 	}
 }

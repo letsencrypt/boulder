@@ -1,1 +1,0 @@
-../../db/boulder_sa/20251002000000_AddRevokedSerialsIndex.sql

@@ -98,8 +98,6 @@ def check_challenge_dns_err(chalType):
                 c = chisel2.get_chall(authzr, challenges.HTTP01)
             elif chalType == "dns-01":
                 c = chisel2.get_chall(authzr, challenges.DNS01)
-            elif chalType == "tls-alpn-01":
-                c = chisel2.get_chall(authzr, challenges.TLSALPN01)
             else:
                 raise(Exception("Invalid challenge type requested: {0}".format(challType)))
 
@@ -130,13 +128,6 @@ def test_dns_challenge_dns_err():
     """
     check_challenge_dns_err("dns-01")
 
-def test_tls_alpn_challenge_dns_err():
-    """
-    test_tls_alpn_challenge_dns_err tests that a TLS-ALPN-01 challenge for a domain
-    with broken DNS produces the correct problem response.
-    """
-    check_challenge_dns_err("tls-alpn-01")
-
 def test_http_challenge_broken_redirect():
     """
     test_http_challenge_broken_redirect tests that a common webserver
@@ -157,7 +148,7 @@ def test_http_challenge_broken_redirect():
         redirect)
 
     # Expect the specialized error message
-    expectedError = "64.112.117.122: Fetching {0}: Invalid host in redirect target \"{1}.well-known\". Check webserver config for missing '/' in redirect target.".format(redirect, d)
+    expectedError = "64.112.117.122: Fetching {0}: invalid host in redirect target \"{1}.well-known\": check webserver config for missing '/' in redirect target".format(redirect, d)
 
     # NOTE(@cpu): Can't use chisel2.expect_problem here because it doesn't let
     # us interrogate the detail message easily.
@@ -482,20 +473,6 @@ def test_http_challenge_timeout():
         raise(Exception("expected timeout to occur in under {0} seconds. Took {1}".format(expectedDuration, delta.total_seconds())))
 
 
-def test_tls_alpn_challenge():
-    # Pick two random domains
-    domains = [random_domain(),random_domain()]
-
-    # Add A records for these domains to ensure the VA's requests are directed
-    # to the interface that the challtestsrv has bound for TLS-ALPN-01 challenge
-    # responses
-    for host in domains:
-        challSrv.add_a_record(host, ["64.112.117.134"])
-    chisel2.auth_and_issue(domains, chall_type="tls-alpn-01")
-
-    for host in domains:
-        challSrv.remove_a_record(host)
-
 def test_overlapping_wildcard():
     """
     Test issuance for a random domain and a wildcard version of the same domain
@@ -795,8 +772,8 @@ def test_http_multiva_threshold_pass():
 
     # Configure a guestlist that will pass the multiVA threshold test by
     # allowing the primary VA at some, but not all, remotes.
-    # In particular, remoteva-c is missing.
-    guestlist = {"boulder": 1, "remoteva-a": 1, "remoteva-b": 1}
+    # In particular, remoteva-a is missing.
+    guestlist = {"boulder": 1, "remoteva-b": 1, "remoteva-c": 1, "remoteva-d": 1}
 
     hostname, cleanup = multiva_setup(client, guestlist)
 
@@ -812,7 +789,7 @@ def test_http_multiva_primary_fail_remote_pass():
 
     # Configure a guestlist that will fail the primary VA check but allow all of
     # the remote VAs.
-    guestlist = {"boulder": 0, "remoteva-a": 1, "remoteva-b": 1}
+    guestlist = {"boulder": 0, "remoteva-a": 1, "remoteva-b": 1, "remoteva-c": 1, "remoteva-d": 1}
 
     hostname, cleanup = multiva_setup(client, guestlist)
 

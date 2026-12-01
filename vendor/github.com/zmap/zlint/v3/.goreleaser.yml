@@ -1,10 +1,13 @@
+version: 2
+
 project_name: zlint
+
 before:
   hooks:
     - go mod tidy
+
 builds:
-  -
-    main: ./cmd/zlint/main.go
+  - main: ./cmd/zlint/main.go
     binary: zlint
     env:
       - CGO_ENABLED=0
@@ -15,8 +18,9 @@ builds:
       - darwin
     goarch:
       - amd64
+
 archives:
-  -
+  - formats: [tar.gz]
     wrap_in_directory: true
     name_template: >-
       {{- .ProjectName }}_
@@ -26,8 +30,10 @@ archives:
       {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
       {{- if .Arm }}v{{ .Arm }}{{ end -}}
+
 snapshot:
-  name_template: "{{ .Tag }}-next"
+  version_template: "{{ .Tag }}-next"
+
 release:
   draft: true
   prerelease: auto

@@ -164,9 +164,9 @@ type challHTTPServer struct {
 // challenge response server useful for redirect targets in another
 // configuration.
 func (c challHTTPServer) ListenAndServe() error {
-	if c.Server.TLSConfig != nil {
+	if c.TLSConfig != nil {
 		// This will use the certificate and key from TLSConfig.
-		return c.Server.ListenAndServeTLS("", "")
+		return c.ListenAndServeTLS("", "")
 	}
 	// Otherwise use HTTP
 	return c.Server.ListenAndServe()
@@ -180,9 +180,10 @@ func (c challHTTPServer) Shutdown() error {
 // server's handler will return configured HTTP-01 challenge responses for
 // tokens that have been added to the challenge server. If HTTPS is true the
 // resulting challengeServer will run a HTTPS server with a self-signed
-// certificate useful for HTTP-01 -> HTTPS HTTP-01 redirect responses. If HTTPS
-// is false the resulting challengeServer will run an HTTP server.
-func httpOneServer(address string, handler http.Handler, https bool) challengeServer {
+// certificate useful for HTTP-01 -> HTTPS HTTP-01 redirect responses, which
+// accepts ECH with the given keys. If HTTPS is false the resulting
+// challengeServer will run an HTTP server.
+func httpOneServer(address string, challSrv *ChallSrv, https bool) challHTTPServer {
 	// If HTTPS is requested build a TLS Config that uses the self-signed
 	// certificate generated at startup.
 	var tlsConfig *tls.Config
@@ -190,11 +191,14 @@ func httpOneServer(address string, handler http.Handler, https bool) challengeSe
 		tlsConfig = &tls.Config{
 			Certificates: []tls.Certificate{cert},
 		}
+		if len(challSrv.echKeys) > 0 {
+			tlsConfig.GetEncryptedClientHelloKeys = challSrv.echKeysForHello
+		}
 	}
 	// Create an HTTP Server for HTTP-01 challenges
 	srv := &http.Server{
 		Addr:         address,
-		Handler:      handler,
+		Handler:      challSrv,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 5 * time.Second,
 		TLSConfig:    tlsConfig,

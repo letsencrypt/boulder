@@ -68,19 +68,12 @@ linters:
       checks:
         - all
         # TODO: Identify, fix, and remove violations of most of these rules
-        - -S1029  # Range over the string directly
         - -SA1019 # Using a deprecated function, variable, constant or field
-        - -SA6003 # Converting a string to a slice of runes before ranging over it
         - -ST1000 # Incorrect or missing package comment
         - -ST1003 # Poorly chosen identifier
         - -ST1005 # Incorrectly formatted error string
         - -QF1001 # Could apply De Morgan's law
-        - -QF1003 # Could use tagged switch
-        - -QF1004 # Could use strings.Split instead
-        - -QF1007 # Could merge conditional assignment into variable declaration
         - -QF1008 # Could remove embedded field from selector
-        - -QF1009 # Probably want to use time.Time.Equal
-        - -QF1012 # Use fmt.Fprintf(...) instead of Write(fmt.Sprintf(...))
   exclusions:
     presets:
       - std-error-handling

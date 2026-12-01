@@ -1,6 +1,7 @@
 package bdns
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,13 +11,12 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
+	"net/http/httptest"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -197,6 +197,18 @@ func mockDNSQuery(w http.ResponseWriter, httpReq *http.Request) {
 			if q.Name == "nxdomain.letsencrypt.org." {
 				m.SetRcode(r, dns.RcodeNameError)
 			}
+		case dns.TypeHTTPS:
+			if q.Name == "ech.letsencrypt.org." {
+				record := new(dns.HTTPS)
+				record.Hdr = dns.RR_Header{Name: "ech.letsencrypt.org.", Rrtype: dns.TypeHTTPS, Class: dns.ClassINET, Ttl: 0}
+				record.Priority = 1
+				record.Target = "."
+				record.Value = []dns.SVCBKeyValue{&dns.SVCBECHConfig{ECH: []byte{0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00}}}
+				appendAnswer(record)
+			}
+			if q.Name == "nxdomain.letsencrypt.org." {
+				m.SetRcode(r, dns.RcodeNameError)
+			}
 		}
 	}
 
@@ -287,14 +299,20 @@ func TestDNSNoServers(t *testing.T) {
 
 	obj := New(time.Hour, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 
-	_, resolvers, err := obj.LookupHost(context.Background(), "letsencrypt.org")
-	test.AssertEquals(t, len(resolvers), 0)
+	_, resolver, err := obj.LookupA(context.Background(), "letsencrypt.org")
+	test.AssertEquals(t, resolver, "")
 	test.AssertError(t, err, "No servers")
 
-	_, _, err = obj.LookupTXT(context.Background(), "letsencrypt.org")
+	_, resolver, err = obj.LookupAAAA(context.Background(), "letsencrypt.org")
+	test.AssertEquals(t, resolver, "")
 	test.AssertError(t, err, "No servers")
 
-	_, _, _, err = obj.LookupCAA(context.Background(), "letsencrypt.org")
+	_, resolver, err = obj.LookupTXT(context.Background(), "letsencrypt.org")
+	test.AssertEquals(t, resolver, "")
+	test.AssertError(t, err, "No servers")
+
+	_, resolver, err = obj.LookupCAA(context.Background(), "letsencrypt.org")
+	test.AssertEquals(t, resolver, "")
 	test.AssertError(t, err, "No servers")
 }
 
@@ -304,11 +322,9 @@ func TestDNSOneServer(t *testing.T) {
 
 	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 
-	_, resolvers, err := obj.LookupHost(context.Background(), "cps.letsencrypt.org")
-	test.AssertEquals(t, len(resolvers), 2)
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+	_, resolver, err := obj.LookupA(context.Background(), "letsencrypt.org")
 	test.AssertNotError(t, err, "No message")
+	test.AssertEquals(t, resolver, "127.0.0.1:4053")
 }
 
 func TestDNSDuplicateServers(t *testing.T) {
@@ -317,11 +333,9 @@ func TestDNSDuplicateServers(t *testing.T) {
 
 	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 
-	_, resolvers, err := obj.LookupHost(context.Background(), "cps.letsencrypt.org")
-	test.AssertEquals(t, len(resolvers), 2)
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+	_, resolver, err := obj.LookupA(context.Background(), "letsencrypt.org")
 	test.AssertNotError(t, err, "No message")
+	test.AssertEquals(t, resolver, "127.0.0.1:4053")
 }
 
 func TestDNSServFail(t *testing.T) {
@@ -331,15 +345,17 @@ func TestDNSServFail(t *testing.T) {
 	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 	bad := "servfail.com"
 
-	_, _, err = obj.LookupTXT(context.Background(), bad)
+	_, _, err = obj.LookupTXT(context.Background(), "servfail.com")
 	test.AssertError(t, err, "LookupTXT didn't return an error")
 
-	_, _, err = obj.LookupHost(context.Background(), bad)
-	test.AssertError(t, err, "LookupHost didn't return an error")
+	_, _, err = obj.LookupA(context.Background(), bad)
+	test.AssertError(t, err, "LookupA didn't return an error")
 
-	emptyCaa, _, _, err := obj.LookupCAA(context.Background(), bad)
-	test.Assert(t, len(emptyCaa) == 0, "Query returned non-empty list of CAA records")
-	test.AssertError(t, err, "LookupCAA should have returned an error")
+	_, _, err = obj.LookupAAAA(context.Background(), bad)
+	test.AssertError(t, err, "LookupAAAA didn't return an error")
+
+	_, _, err = obj.LookupCAA(context.Background(), bad)
+	test.AssertError(t, err, "LookupCAA didn't return an error")
 }
 
 func TestDNSLookupTXT(t *testing.T) {
@@ -348,102 +364,256 @@ func TestDNSLookupTXT(t *testing.T) {
 
 	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 
-	a, _, err := obj.LookupTXT(context.Background(), "letsencrypt.org")
-	t.Logf("A: %v", a)
+	_, _, err = obj.LookupTXT(context.Background(), "letsencrypt.org")
 	test.AssertNotError(t, err, "No message")
 
-	a, _, err = obj.LookupTXT(context.Background(), "split-txt.letsencrypt.org")
-	t.Logf("A: %v ", a)
+	txt, _, err := obj.LookupTXT(context.Background(), "split-txt.letsencrypt.org")
 	test.AssertNotError(t, err, "No message")
-	test.AssertEquals(t, len(a), 1)
-	test.AssertEquals(t, a[0], "abc")
+	test.AssertEquals(t, len(txt.Final), 1)
+	test.AssertEquals(t, strings.Join(txt.Final[0].Txt, ""), "abc")
 }
 
-// TODO(#8213): Convert this to a table test.
-func TestDNSLookupHost(t *testing.T) {
+func TestDNSLookupA(t *testing.T) {
 	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
 	test.AssertNotError(t, err, "Got error creating StaticProvider")
 
 	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 
-	ip, resolvers, err := obj.LookupHost(context.Background(), "servfail.com")
-	t.Logf("servfail.com - IP: %s, Err: %s", ip, err)
-	test.AssertError(t, err, "Server failure")
-	test.Assert(t, len(ip) == 0, "Should not have IPs")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+	for _, tc := range []struct {
+		name      string
+		hostname  string
+		wantIPs   []net.IP
+		wantError string
+	}{
+		{
+			name:      "SERVFAIL",
+			hostname:  "servfail.com",
+			wantError: "SERVFAIL looking up A for servfail.com",
+		},
+		{
+			name:     "No Records",
+			hostname: "nonexistent.letsencrypt.org",
+			wantIPs:  nil,
+		},
+		{
+			name:     "Single IPv4",
+			hostname: "cps.letsencrypt.org",
+			wantIPs:  []net.IP{net.ParseIP("64.112.117.1")},
+		},
+		{
+			name:     "Single IPv6",
+			hostname: "v6.letsencrypt.org",
+			wantIPs:  nil,
+		},
+		{
+			name:     "Both IPv6 and IPv4",
+			hostname: "dualstack.letsencrypt.org",
+			wantIPs:  []net.IP{net.ParseIP("64.112.117.1")},
+		},
+		{
+			name:     "IPv6 error and IPv4 success",
+			hostname: "v6error.letsencrypt.org",
+			wantIPs:  []net.IP{net.ParseIP("64.112.117.1")},
+		},
+		{
+			name:      "IPv6 success and IPv4 error",
+			hostname:  "v4error.letsencrypt.org",
+			wantError: "NOTIMP looking up A for v4error.letsencrypt.org",
+		},
+		{
+			name:      "Both IPv6 and IPv4 error",
+			hostname:  "dualstackerror.letsencrypt.org",
+			wantError: "REFUSED looking up A for dualstackerror.letsencrypt.org",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, resolver, err := obj.LookupA(context.Background(), tc.hostname)
 
-	ip, resolvers, err = obj.LookupHost(context.Background(), "nonexistent.letsencrypt.org")
-	t.Logf("nonexistent.letsencrypt.org - IP: %s, Err: %s", ip, err)
-	test.AssertError(t, err, "No valid A or AAAA records should error")
-	test.Assert(t, len(ip) == 0, "Should not have IPs")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+			wantResolver := "127.0.0.1:4053"
+			if resolver != wantResolver {
+				t.Errorf("LookupA(%s) used resolver %q, but want %q", tc.hostname, resolver, wantResolver)
+			}
 
-	// Single IPv4 address
-	ip, resolvers, err = obj.LookupHost(context.Background(), "cps.letsencrypt.org")
-	t.Logf("cps.letsencrypt.org - IP: %s, Err: %s", ip, err)
-	test.AssertNotError(t, err, "Not an error to exist")
-	test.Assert(t, len(ip) == 1, "Should have IP")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
-	ip, resolvers, err = obj.LookupHost(context.Background(), "cps.letsencrypt.org")
-	t.Logf("cps.letsencrypt.org - IP: %s, Err: %s", ip, err)
-	test.AssertNotError(t, err, "Not an error to exist")
-	test.Assert(t, len(ip) == 1, "Should have IP")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+			if tc.wantError != "" {
+				if err == nil {
+					t.Fatalf("LookupA(%s) = success, but want error %q", tc.hostname, tc.wantError)
+				}
+				if !strings.Contains(err.Error(), tc.wantError) {
+					t.Errorf("LookupA(%s) = %q, but want error %q", tc.hostname, err, tc.wantError)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("LookupA(%s) = %q, but want success", tc.hostname, err)
+				}
+				if len(res.Final) != len(tc.wantIPs) {
+					t.Fatalf("LookupA(%s) returned %d addrs, but want %d", tc.hostname, len(res.Final), len(tc.wantIPs))
+				}
+				for i := range len(tc.wantIPs) {
+					if !res.Final[i].A.Equal(tc.wantIPs[i]) {
+						t.Errorf("LookupA(%s) = %s, but want %s", tc.hostname, res.Final[i].A, tc.wantIPs[i])
+					}
+				}
+			}
+		})
+	}
+}
 
-	// Single IPv6 address
-	ip, resolvers, err = obj.LookupHost(context.Background(), "v6.letsencrypt.org")
-	t.Logf("v6.letsencrypt.org - IP: %s, Err: %s", ip, err)
-	test.AssertNotError(t, err, "Not an error to exist")
-	test.Assert(t, len(ip) == 1, "Should not have IPs")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+func TestDNSLookupAAAA(t *testing.T) {
+	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
+	test.AssertNotError(t, err, "Got error creating StaticProvider")
 
-	// Both IPv6 and IPv4 address
-	ip, resolvers, err = obj.LookupHost(context.Background(), "dualstack.letsencrypt.org")
-	t.Logf("dualstack.letsencrypt.org - IP: %s, Err: %s", ip, err)
-	test.AssertNotError(t, err, "Not an error to exist")
-	test.Assert(t, len(ip) == 2, "Should have 2 IPs")
-	expected := netip.MustParseAddr("64.112.117.1")
-	test.Assert(t, ip[0] == expected, "wrong ipv4 address")
-	expected = netip.MustParseAddr("2602:80a:6000:abad:cafe::1")
-	test.Assert(t, ip[1] == expected, "wrong ipv6 address")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 
-	// IPv6 error, IPv4 success
-	ip, resolvers, err = obj.LookupHost(context.Background(), "v6error.letsencrypt.org")
-	t.Logf("v6error.letsencrypt.org - IP: %s, Err: %s", ip, err)
-	test.AssertNotError(t, err, "Not an error to exist")
-	test.Assert(t, len(ip) == 1, "Should have 1 IP")
-	expected = netip.MustParseAddr("64.112.117.1")
-	test.Assert(t, ip[0] == expected, "wrong ipv4 address")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+	for _, tc := range []struct {
+		name      string
+		hostname  string
+		wantIPs   []net.IP
+		wantError string
+	}{
+		{
+			name:      "SERVFAIL",
+			hostname:  "servfail.com",
+			wantError: "SERVFAIL looking up AAAA for servfail.com",
+		},
+		{
+			name:     "No Records",
+			hostname: "nonexistent.letsencrypt.org",
+			wantIPs:  nil,
+		},
+		{
+			name:     "Single IPv4",
+			hostname: "cps.letsencrypt.org",
+			wantIPs:  nil,
+		},
+		{
+			name:     "Single IPv6",
+			hostname: "v6.letsencrypt.org",
+			wantIPs:  []net.IP{net.ParseIP("2602:80a:6000:abad:cafe::1")},
+		},
+		{
+			name:     "Both IPv6 and IPv4",
+			hostname: "dualstack.letsencrypt.org",
+			wantIPs:  []net.IP{net.ParseIP("2602:80a:6000:abad:cafe::1")},
+		},
+		{
+			name:      "IPv6 error and IPv4 success",
+			hostname:  "v6error.letsencrypt.org",
+			wantError: "NOTIMP looking up AAAA for v6error.letsencrypt.org",
+		},
+		{
+			name:     "IPv6 success and IPv4 error",
+			hostname: "v4error.letsencrypt.org",
+			wantIPs:  []net.IP{net.ParseIP("2602:80a:6000:abad:cafe::1")},
+		},
+		{
+			name:      "Both IPv6 and IPv4 error",
+			hostname:  "dualstackerror.letsencrypt.org",
+			wantError: "NOTIMP looking up AAAA for dualstackerror.letsencrypt.org",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, resolver, err := obj.LookupAAAA(context.Background(), tc.hostname)
 
-	// IPv6 success, IPv4 error
-	ip, resolvers, err = obj.LookupHost(context.Background(), "v4error.letsencrypt.org")
-	t.Logf("v4error.letsencrypt.org - IP: %s, Err: %s", ip, err)
-	test.AssertNotError(t, err, "Not an error to exist")
-	test.Assert(t, len(ip) == 1, "Should have 1 IP")
-	expected = netip.MustParseAddr("2602:80a:6000:abad:cafe::1")
-	test.Assert(t, ip[0] == expected, "wrong ipv6 address")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+			wantResolver := "127.0.0.1:4053"
+			if resolver != wantResolver {
+				t.Errorf("LookupA(%s) used resolver %q, but want %q", tc.hostname, resolver, wantResolver)
+			}
 
-	// IPv6 error, IPv4 error
-	// Should return both the IPv4 error (Refused) and the IPv6 error (NotImplemented)
-	hostname := "dualstackerror.letsencrypt.org"
-	ip, resolvers, err = obj.LookupHost(context.Background(), hostname)
-	t.Logf("%s - IP: %s, Err: %s", hostname, ip, err)
-	test.AssertError(t, err, "Should be an error")
-	test.AssertContains(t, err.Error(), "REFUSED looking up A for")
-	test.AssertContains(t, err.Error(), "NOTIMP looking up AAAA for")
-	slices.Sort(resolvers)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"A:127.0.0.1:4053", "AAAA:127.0.0.1:4053"})
+			if tc.wantError != "" {
+				if err == nil {
+					t.Fatalf("LookupA(%s) = success, but want error %q", tc.hostname, tc.wantError)
+				}
+				if !strings.Contains(err.Error(), tc.wantError) {
+					t.Errorf("LookupA(%s) = %q, but want error %q", tc.hostname, err, tc.wantError)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("LookupA(%s) = %q, but want success", tc.hostname, err)
+				}
+				if len(res.Final) != len(tc.wantIPs) {
+					t.Fatalf("LookupA(%s) returned %d addrs, but want %d", tc.hostname, len(res.Final), len(tc.wantIPs))
+				}
+				for i := range len(tc.wantIPs) {
+					if !res.Final[i].AAAA.Equal(tc.wantIPs[i]) {
+						t.Errorf("LookupA(%s) = %s, but want %s", tc.hostname, res.Final[i].AAAA, tc.wantIPs[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDNSLookupHTTPS(t *testing.T) {
+	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
+	if err != nil {
+		t.Fatalf("creating StaticProvider: %s", err)
+	}
+
+	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
+
+	for _, tc := range []struct {
+		name      string
+		hostname  string
+		wantECH   [][]byte
+		wantError string
+	}{
+		{
+			name:     "ECH",
+			hostname: "ech.letsencrypt.org",
+			wantECH:  [][]byte{{0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00}}, // arbitrary bytes
+		},
+		{
+			name:     "No Records",
+			hostname: "nonexistent.letsencrypt.org",
+		},
+		{
+			name:      "SERVFAIL",
+			hostname:  "servfail.com",
+			wantError: "SERVFAIL looking up HTTPS for servfail.com",
+		},
+		{
+			name:      "NXDOMAIN",
+			hostname:  "nxdomain.letsencrypt.org",
+			wantError: "NXDOMAIN looking up HTTPS for nxdomain.letsencrypt.org",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, resolver, err := obj.LookupHTTPS(t.Context(), tc.hostname)
+
+			if resolver != dnsLoopbackAddr {
+				t.Errorf("LookupHTTPS(%s) used resolver %q, but want %q", tc.hostname, resolver, dnsLoopbackAddr)
+			}
+
+			if tc.wantError != "" {
+				if err == nil {
+					t.Fatalf("LookupHTTPS(%s) = success, but want error %q", tc.hostname, tc.wantError)
+				}
+				if !strings.Contains(err.Error(), tc.wantError) {
+					t.Errorf("LookupHTTPS(%s) = %q, but want error %q", tc.hostname, err, tc.wantError)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("LookupHTTPS(%s) = %q, but want success", tc.hostname, err)
+			}
+			if len(res.Final) != len(tc.wantECH) {
+				t.Fatalf("LookupHTTPS(%s) returned %d records, but want %d", tc.hostname, len(res.Final), len(tc.wantECH))
+			}
+			for i, rr := range res.Final {
+				if len(rr.Value) != 1 {
+					t.Fatalf("LookupHTTPS(%s) record %d has %d params, but want 1", tc.hostname, i, len(rr.Value))
+				}
+				ech, ok := rr.Value[0].(*dns.SVCBECHConfig)
+				if !ok {
+					t.Fatalf("LookupHTTPS(%s) record %d has param %T, but want ech", tc.hostname, i, rr.Value[0])
+				}
+				if !bytes.Equal(ech.ECH, tc.wantECH[i]) {
+					t.Errorf("LookupHTTPS(%s) record %d has ech %x, but want %x", tc.hostname, i, ech.ECH, tc.wantECH[i])
+				}
+			}
+		})
+	}
 }
 
 func TestDNSNXDOMAIN(t *testing.T) {
@@ -451,14 +621,16 @@ func TestDNSNXDOMAIN(t *testing.T) {
 	test.AssertNotError(t, err, "Got error creating StaticProvider")
 
 	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
-
 	hostname := "nxdomain.letsencrypt.org"
-	_, _, err = obj.LookupHost(context.Background(), hostname)
+
+	_, _, err = obj.LookupA(context.Background(), hostname)
 	test.AssertContains(t, err.Error(), "NXDOMAIN looking up A for")
+
+	_, _, err = obj.LookupAAAA(context.Background(), hostname)
 	test.AssertContains(t, err.Error(), "NXDOMAIN looking up AAAA for")
 
 	_, _, err = obj.LookupTXT(context.Background(), hostname)
-	expected := Error{dns.TypeTXT, hostname, nil, dns.RcodeNameError, nil}
+	expected := Error{dns.TypeTXT, hostname, nil, dns.RcodeNameError, nil, false}
 	test.AssertDeepEquals(t, err, expected)
 }
 
@@ -469,11 +641,10 @@ func TestDNSLookupCAA(t *testing.T) {
 	obj := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig)
 	removeIDExp := regexp.MustCompile(" id: [[:digit:]]+")
 
-	caas, resp, resolvers, err := obj.LookupCAA(context.Background(), "bracewel.net")
+	caas, resolver, err := obj.LookupCAA(context.Background(), "bracewel.net")
 	test.AssertNotError(t, err, "CAA lookup failed")
-	test.Assert(t, len(caas) > 0, "Should have CAA records")
-	test.AssertEquals(t, len(resolvers), 1)
-	test.AssertDeepEquals(t, resolvers, ResolverAddrs{"127.0.0.1:4053"})
+	test.Assert(t, len(caas.Final) > 0, "Should have CAA records")
+	test.AssertEquals(t, resolver, "127.0.0.1:4053")
 	expectedResp := `;; opcode: QUERY, status: NOERROR, id: XXXX
 ;; flags: qr rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0
 
@@ -483,27 +654,22 @@ func TestDNSLookupCAA(t *testing.T) {
 ;; ANSWER SECTION:
 bracewel.net.	0	IN	CAA	1 issue "letsencrypt.org"
 `
-	test.AssertEquals(t, removeIDExp.ReplaceAllString(resp, " id: XXXX"), expectedResp)
+	test.AssertEquals(t, removeIDExp.ReplaceAllString(caas.String(), " id: XXXX"), expectedResp)
 
-	caas, resp, resolvers, err = obj.LookupCAA(context.Background(), "nonexistent.letsencrypt.org")
+	caas, resolver, err = obj.LookupCAA(context.Background(), "nonexistent.letsencrypt.org")
 	test.AssertNotError(t, err, "CAA lookup failed")
-	test.Assert(t, len(caas) == 0, "Shouldn't have CAA records")
-	test.AssertEquals(t, resolvers[0], "127.0.0.1:4053")
-	expectedResp = ""
-	test.AssertEquals(t, resp, expectedResp)
+	test.Assert(t, len(caas.Final) == 0, "Shouldn't have CAA records")
+	test.AssertEquals(t, resolver, "127.0.0.1:4053")
 
-	caas, resp, resolvers, err = obj.LookupCAA(context.Background(), "nxdomain.letsencrypt.org")
-	slices.Sort(resolvers)
+	caas, resolver, err = obj.LookupCAA(context.Background(), "nxdomain.letsencrypt.org")
 	test.AssertNotError(t, err, "CAA lookup failed")
-	test.Assert(t, len(caas) == 0, "Shouldn't have CAA records")
-	test.AssertEquals(t, resolvers[0], "127.0.0.1:4053")
-	expectedResp = ""
-	test.AssertEquals(t, resp, expectedResp)
+	test.Assert(t, len(caas.Final) == 0, "Shouldn't have CAA records")
+	test.AssertEquals(t, resolver, "127.0.0.1:4053")
 
-	caas, resp, resolvers, err = obj.LookupCAA(context.Background(), "cname.example.com")
+	caas, resolver, err = obj.LookupCAA(context.Background(), "cname.example.com")
 	test.AssertNotError(t, err, "CAA lookup failed")
-	test.Assert(t, len(caas) > 0, "Should follow CNAME to find CAA")
-	test.AssertEquals(t, resolvers[0], "127.0.0.1:4053")
+	test.Assert(t, len(caas.Final) > 0, "Should follow CNAME to find CAA")
+	test.AssertEquals(t, resolver, "127.0.0.1:4053")
 	expectedResp = `;; opcode: QUERY, status: NOERROR, id: XXXX
 ;; flags: qr rd; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0
 
@@ -513,12 +679,12 @@ bracewel.net.	0	IN	CAA	1 issue "letsencrypt.org"
 ;; ANSWER SECTION:
 caa.example.com.	0	IN	CAA	1 issue "letsencrypt.org"
 `
-	test.AssertEquals(t, removeIDExp.ReplaceAllString(resp, " id: XXXX"), expectedResp)
+	test.AssertEquals(t, removeIDExp.ReplaceAllString(caas.String(), " id: XXXX"), expectedResp)
 
-	_, _, resolvers, err = obj.LookupCAA(context.Background(), "gonetld")
+	_, resolver, err = obj.LookupCAA(context.Background(), "gonetld")
 	test.AssertError(t, err, "should fail for TLD NXDOMAIN")
 	test.AssertContains(t, err.Error(), "NXDOMAIN")
-	test.AssertEquals(t, resolvers[0], "127.0.0.1:4053")
+	test.AssertEquals(t, resolver, "127.0.0.1:4053")
 }
 
 type testExchanger struct {
@@ -529,25 +695,32 @@ type testExchanger struct {
 
 var errTooManyRequests = errors.New("too many requests")
 
-func (te *testExchanger) Exchange(m *dns.Msg, a string) (*dns.Msg, time.Duration, error) {
+func (te *testExchanger) dohQuery(_ context.Context, _ []byte, a string) ([]byte, error) {
 	te.Lock()
 	defer te.Unlock()
 	msg := &dns.Msg{
 		MsgHdr: dns.MsgHdr{Rcode: dns.RcodeSuccess},
 	}
-	if len(te.errs) <= te.count {
-		return nil, 0, errTooManyRequests
-	}
-	err := te.errs[te.count]
+	// Count every call, including ones past the end of errs, so that tests
+	// notice extra requests.
 	te.count++
+	if te.count > len(te.errs) {
+		return nil, errTooManyRequests
+	}
+	err := te.errs[te.count-1]
 
-	return msg, 2 * time.Millisecond, err
+	packed, packErr := msg.Pack()
+	if packErr != nil {
+		panic("error packing")
+	}
+	return packed, err
 }
 
 func TestRetry(t *testing.T) {
-	isTempErr := &url.Error{Op: "read", Err: tempError(true)}
-	nonTempErr := &url.Error{Op: "read", Err: tempError(false)}
+	// transportErr represents any internal error communicating with Unbound, e.g. TLS handshake or dial failure.
+	transportErr := errors.New("transport error")
 	servFailError := errors.New("DNS problem: server failure at resolver looking up TXT for example.com")
+	timeoutFailError := errors.New("DNS problem: query timed out looking up TXT for example.com")
 	type testCase struct {
 		name              string
 		maxTries          int
@@ -567,41 +740,6 @@ func TestRetry(t *testing.T) {
 			expected:      nil,
 			expectedCount: 1,
 		},
-		// Immediate non-OpError, error returns immediately
-		{
-			name:     "non-operror",
-			maxTries: 3,
-			te: &testExchanger{
-				errs: []error{errors.New("nope")},
-			},
-			expected:      servFailError,
-			expectedCount: 1,
-		},
-		// Temporary err, then non-OpError stops at two tries
-		{
-			name:     "err-then-non-operror",
-			maxTries: 3,
-			te: &testExchanger{
-				errs: []error{isTempErr, errors.New("nope")},
-			},
-			expected:      servFailError,
-			expectedCount: 2,
-		},
-		// Temporary error given always
-		{
-			name:     "persistent-temp-error",
-			maxTries: 3,
-			te: &testExchanger{
-				errs: []error{
-					isTempErr,
-					isTempErr,
-					isTempErr,
-				},
-			},
-			expected:          servFailError,
-			expectedCount:     3,
-			metricsAllRetries: 1,
-		},
 		// Even with maxTries at 0, we should still let a single request go
 		// through
 		{
@@ -613,60 +751,52 @@ func TestRetry(t *testing.T) {
 			expected:      nil,
 			expectedCount: 1,
 		},
-		// Temporary error given just once causes two tries
 		{
-			name:     "single-temp-error",
+			name:     "transport-error-then-success",
 			maxTries: 3,
 			te: &testExchanger{
-				errs: []error{
-					isTempErr,
-					nil,
-				},
+				errs: []error{transportErr, nil},
 			},
 			expected:      nil,
 			expectedCount: 2,
 		},
-		// Temporary error given twice causes three tries
 		{
-			name:     "double-temp-error",
+			name:     "two-transport-errors-then-success",
 			maxTries: 3,
 			te: &testExchanger{
-				errs: []error{
-					isTempErr,
-					isTempErr,
-					nil,
-				},
+				errs: []error{transportErr, transportErr, nil},
 			},
 			expected:      nil,
 			expectedCount: 3,
 		},
-		// Temporary error given thrice causes three tries and fails
 		{
-			name:     "triple-temp-error",
+			name:     "persistent-transport-error",
 			maxTries: 3,
 			te: &testExchanger{
-				errs: []error{
-					isTempErr,
-					isTempErr,
-					isTempErr,
-				},
+				errs: []error{transportErr, transportErr, transportErr},
 			},
 			expected:          servFailError,
 			expectedCount:     3,
 			metricsAllRetries: 1,
 		},
-		// temporary then non-Temporary error causes two retries
 		{
-			name:     "temp-nontemp-error",
+			name:     "response-timeout-then-success",
 			maxTries: 3,
 			te: &testExchanger{
-				errs: []error{
-					isTempErr,
-					nonTempErr,
-				},
+				errs: []error{errDohQueryTimeout, nil},
 			},
-			expected:      servFailError,
+			expected:      nil,
 			expectedCount: 2,
+		},
+		{
+			name:     "persistent-response-timeout",
+			maxTries: 3,
+			te: &testExchanger{
+				errs: []error{errDohQueryTimeout, errDohQueryTimeout, errDohQueryTimeout},
+			},
+			expected:          timeoutFailError,
+			expectedCount:     3,
+			metricsAllRetries: 1,
 		},
 	}
 
@@ -677,9 +807,9 @@ func TestRetry(t *testing.T) {
 
 			testClient := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), tc.maxTries, "", blog.UseMock(), tlsConfig)
 			dr := testClient.(*impl)
-			dr.dnsClient = tc.te
+			dr.exchanger = tc.te
 			_, _, err = dr.LookupTXT(context.Background(), "example.com")
-			if err == errTooManyRequests {
+			if tc.te.count > len(tc.te.errs) {
 				t.Errorf("#%d, sent more requests than the test case handles", i)
 			}
 			expectedErr := tc.expected
@@ -695,74 +825,41 @@ func TestRetry(t *testing.T) {
 				test.AssertMetricWithLabelsEquals(
 					t, dr.timeoutCounter, prometheus.Labels{
 						"qtype":    "TXT",
-						"type":     "out of retries",
-						"resolver": "127.0.0.1",
+						"result":   "out of retries",
+						"resolver": "127.0.0.1:4053",
 						"isTLD":    "false",
 					}, tc.metricsAllRetries)
 			}
 		})
 	}
+}
 
+func TestRetryMetrics(t *testing.T) {
 	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
 	test.AssertNotError(t, err, "Got error creating StaticProvider")
 
+	// This lookup should not be retried, because the context is canceled before we start.
 	testClient := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 3, "", blog.UseMock(), tlsConfig)
 	dr := testClient.(*impl)
-	dr.dnsClient = &testExchanger{errs: []error{isTempErr, isTempErr, nil}}
-	ctx, cancel := context.WithCancel(context.Background())
+	te := &testExchanger{errs: []error{errDohQueryCanceled}}
+	dr.exchanger = te
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, _, err = dr.LookupTXT(ctx, "example.com")
 	if err == nil ||
 		err.Error() != "DNS problem: query timed out (and was canceled) looking up TXT for example.com" {
 		t.Errorf("expected %s, got %s", context.Canceled, err)
 	}
-
-	dr.dnsClient = &testExchanger{errs: []error{isTempErr, isTempErr, nil}}
-	ctx, cancel = context.WithTimeout(context.Background(), -10*time.Hour)
-	defer cancel()
-	_, _, err = dr.LookupTXT(ctx, "example.com")
-	if err == nil ||
-		err.Error() != "DNS problem: query timed out looking up TXT for example.com" {
-		t.Errorf("expected %s, got %s", context.DeadlineExceeded, err)
+	if te.count != 1 {
+		t.Errorf("got %d tries, want 1", te.count)
 	}
-
-	dr.dnsClient = &testExchanger{errs: []error{isTempErr, isTempErr, nil}}
-	ctx, deadlineCancel := context.WithTimeout(context.Background(), -10*time.Hour)
-	deadlineCancel()
-	_, _, err = dr.LookupTXT(ctx, "example.com")
-	if err == nil ||
-		err.Error() != "DNS problem: query timed out looking up TXT for example.com" {
-		t.Errorf("expected %s, got %s", context.DeadlineExceeded, err)
-	}
-
 	test.AssertMetricWithLabelsEquals(
 		t, dr.timeoutCounter, prometheus.Labels{
 			"qtype":    "TXT",
-			"type":     "canceled",
-			"resolver": "127.0.0.1",
+			"result":   "canceled",
+			"resolver": "127.0.0.1:4053",
 		}, 1)
-
-	test.AssertMetricWithLabelsEquals(
-		t, dr.timeoutCounter, prometheus.Labels{
-			"qtype":    "TXT",
-			"type":     "deadline exceeded",
-			"resolver": "127.0.0.1",
-		}, 2)
 }
-
-func TestIsTLD(t *testing.T) {
-	if isTLD("com") != "true" {
-		t.Errorf("expected 'com' to be a TLD, got %q", isTLD("com"))
-	}
-	if isTLD("example.com") != "false" {
-		t.Errorf("expected 'example.com' to not a TLD, got %q", isTLD("example.com"))
-	}
-}
-
-type tempError bool
-
-func (t tempError) Temporary() bool { return bool(t) }
-func (t tempError) Error() string   { return fmt.Sprintf("Temporary: %t", t) }
 
 // rotateFailureExchanger is a dns.Exchange implementation that tracks a count
 // of the number of calls to `Exchange` for a given address in the `lookups`
@@ -774,23 +871,33 @@ type rotateFailureExchanger struct {
 	brokenAddresses map[string]bool
 }
 
-// Exchange for rotateFailureExchanger tracks the `a` argument in `lookups` and
-// if present in `brokenAddresses`, returns a temporary error.
-func (e *rotateFailureExchanger) Exchange(m *dns.Msg, a string) (*dns.Msg, time.Duration, error) {
+// dohQuery for rotateFailureExchanger tracks the `a` argument in `lookups` and
+// if present in `brokenAddresses`, returns an error.
+func (e *rotateFailureExchanger) dohQuery(_ context.Context, _ []byte, a string) ([]byte, error) {
 	e.Lock()
 	defer e.Unlock()
 
 	// Track that exchange was called for the given server
 	e.lookups[a]++
 
-	// If its a broken server, return a retryable error
+	// If its a broken server, return an error
 	if e.brokenAddresses[a] {
-		isTempErr := &url.Error{Op: "read", Err: tempError(true)}
-		return nil, 2 * time.Millisecond, isTempErr
+		return nil, errors.New("broken server")
 	}
 
-	return m, 2 * time.Millisecond, nil
+	return new(dns.Msg).Pack()
 }
+
+// fixedOrderProvider returns its servers in the same order every time.
+type fixedOrderProvider struct {
+	servers []string
+}
+
+func (p *fixedOrderProvider) Addrs() ([]string, error) {
+	return p.servers, nil
+}
+
+func (p *fixedOrderProvider) Stop() {}
 
 // TestRotateServerOnErr ensures that a retryable error returned from a DNS
 // server will result in the retry being performed against the next server in
@@ -805,11 +912,8 @@ func TestRotateServerOnErr(t *testing.T) {
 	// a maximum of 5 times. It's important to choose a maxTries value >= the
 	// number of dnsServers to ensure we always get around to trying the one
 	// working server
-	staticProvider, err := NewStaticProvider(dnsServers)
-	test.AssertNotError(t, err, "Got error creating StaticProvider")
-
 	maxTries := 5
-	client := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), maxTries, "", blog.UseMock(), tlsConfig)
+	client := New(time.Second*10, &fixedOrderProvider{servers: dnsServers}, metrics.NoopRegisterer, clock.NewFake(), maxTries, "", blog.UseMock(), tlsConfig)
 
 	// Configure a mock exchanger that will always return a retryable error for
 	// servers A and B. This will force server "[2606:4700:4700::1111]:53" to do
@@ -821,26 +925,23 @@ func TestRotateServerOnErr(t *testing.T) {
 		},
 		lookups: make(map[string]int),
 	}
-	client.(*impl).dnsClient = mock
+	client.(*impl).exchanger = mock
 
-	// Perform a bunch of lookups. We choose the initial server randomly. Any time
-	// A or B is chosen there should be an error and a retry using the next server
-	// in the list. Since we configured maxTries to be larger than the number of
-	// servers *all* queries should eventually succeed by being retried against
-	// server "[2606:4700:4700::1111]:53".
+	// Perform a bunch of lookups. Any time A or B is chosen there should be an
+	// error and a retry using the next server in the list. Since we configured
+	// maxTries to be larger than the number of servers *all* queries should
+	// eventually succeed by being retried against server "[2606:4700:4700::1111]:53".
 	for range maxTries * 2 {
-		_, resolvers, err := client.LookupTXT(context.Background(), "example.com")
-		test.AssertEquals(t, len(resolvers), 1)
-		test.AssertEquals(t, resolvers[0], "[2606:4700:4700::1111]:53")
+		_, resolver, err := client.LookupTXT(context.Background(), "example.com")
+		test.AssertEquals(t, resolver, "[2606:4700:4700::1111]:53")
 		// Any errors are unexpected - server "[2606:4700:4700::1111]:53" should
 		// have responded without error.
 		test.AssertNotError(t, err, "Expected no error from eventual retry with functional server")
 	}
 
-	// We expect that the A and B servers had a non-zero number of lookups
-	// attempted.
-	test.Assert(t, mock.lookups["a:53"] > 0, "Expected A server to have non-zero lookup attempts")
-	test.Assert(t, mock.lookups["b:53"] > 0, "Expected B server to have non-zero lookup attempts")
+	// We expect that the A and B servers had one lookup attempted per query.
+	test.AssertEquals(t, mock.lookups["a:53"], maxTries*2)
+	test.AssertEquals(t, mock.lookups["b:53"], maxTries*2)
 
 	// We expect that the server "[2606:4700:4700::1111]:53" eventually served
 	// all of the lookups attempted.
@@ -848,44 +949,187 @@ func TestRotateServerOnErr(t *testing.T) {
 
 }
 
-type mockTempURLError struct{}
-
-func (m *mockTempURLError) Error() string   { return "whoops, oh gosh" }
-func (m *mockTempURLError) Timeout() bool   { return false }
-func (m *mockTempURLError) Temporary() bool { return true }
-
-type dohAlwaysRetryExchanger struct {
-	sync.Mutex
-	err error
+// truncatedExchanger returns a truncated (TC bit set) response with the given
+// Rcode. If a caller failed to check for truncation on a CAA query, it would
+// otherwise be fooled into trusting an incomplete set of records, potentially
+// missing an issue record that would forbid issuance.
+type truncatedExchanger struct {
+	rcode int
 }
 
-func (dohE *dohAlwaysRetryExchanger) Exchange(m *dns.Msg, a string) (*dns.Msg, time.Duration, error) {
-	dohE.Lock()
-	defer dohE.Unlock()
-
-	tempURLerror := &url.Error{
-		Op:  "GET",
-		URL: "https://example.com",
-		Err: &mockTempURLError{},
+func (te truncatedExchanger) dohQuery(_ context.Context, queryBytes []byte, _ string) ([]byte, error) {
+	query := new(dns.Msg)
+	err := query.Unpack(queryBytes)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, time.Second, tempURLerror
+	resp := new(dns.Msg)
+	resp.SetReply(query)
+	resp.Rcode = te.rcode
+	resp.Truncated = true
+
+	packed, err := resp.Pack()
+	if err != nil {
+		return nil, err
+	}
+	return packed, nil
 }
 
-func TestDOHMetric(t *testing.T) {
+func TestDNSCAATruncatedResponse(t *testing.T) {
 	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
 	test.AssertNotError(t, err, "Got error creating StaticProvider")
 
-	testClient := New(time.Second*11, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 0, "", blog.UseMock(), tlsConfig)
-	resolver := testClient.(*impl)
-	resolver.dnsClient = &dohAlwaysRetryExchanger{err: &url.Error{Op: "read", Err: tempError(true)}}
+	client := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.NewMock(), tlsConfig)
+	client.(*impl).exchanger = truncatedExchanger{rcode: dns.RcodeSuccess}
 
-	// Starting out, we should count 0 "out of retries" errors.
-	test.AssertMetricWithLabelsEquals(t, resolver.timeoutCounter, prometheus.Labels{"qtype": "None", "type": "out of retries", "resolver": "127.0.0.1", "isTLD": "false"}, 0)
+	_, _, err = client.LookupCAA(context.Background(), "example.com")
+	test.AssertError(t, err, "expected error for truncated CAA response")
+	test.AssertContains(t, err.Error(), "response was truncated")
 
-	// Trigger the error.
-	_, _, _ = resolver.exchangeOne(context.Background(), "example.com", 0)
+	// A truncated NXDOMAIN response must not be treated as the usual
+	// NXDOMAIN-as-empty-CAA-set special case for non-TLD names: we can't
+	// trust an incomplete response to accurately reflect an NXDOMAIN.
+	client.(*impl).exchanger = truncatedExchanger{rcode: dns.RcodeNameError}
+	_, _, err = client.LookupCAA(context.Background(), "nonexistent.letsencrypt.org")
+	test.AssertError(t, err, "expected error for truncated CAA response, even when NXDOMAIN-shaped")
+	test.AssertContains(t, err.Error(), "response was truncated")
+}
 
-	// Now, we should count 1 "out of retries" errors.
-	test.AssertMetricWithLabelsEquals(t, resolver.timeoutCounter, prometheus.Labels{"qtype": "None", "type": "out of retries", "resolver": "127.0.0.1", "isTLD": "false"}, 1)
+// newDoHExchanger calls New and extracts the exchanger and transport as pointers
+// so tests can tweak timeout parameters (and therefore run faster).
+func newDoHExchanger(t *testing.T) (*dohExchanger, *http.Transport) {
+	t.Helper()
+	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
+	test.AssertNotError(t, err, "Got error creating StaticProvider")
+	client := New(time.Second, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.UseMock(), tlsConfig).(*impl)
+	exchanger, ok := client.exchanger.(*dohExchanger)
+	if !ok {
+		t.Fatalf("exchanger is %T, want *dohExchanger", client.exchanger)
+	}
+	transport, ok := exchanger.hc.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", exchanger.hc.Transport)
+	}
+	return exchanger, transport
+}
+
+// TestDialTimeoutError makes every dial exceed net.Dialer.Timeout and
+// confirms that this results in a DeadlineExceeded error. This is really testing
+// Go's behavior, but it's useful for us to confirm Go's behavior since it
+// justifies a string-matching hack in how we detect HTTP response timeouts.
+func TestDialTimeoutError(t *testing.T) {
+	// We set up a real listener so the kernel doesn't reply with "connection refused".
+	// But we don't expect any requests to actually reach this.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening: %s", err)
+	}
+	defer ln.Close()
+
+	exchanger, transport := newDoHExchanger(t)
+	transport.DialContext = (&net.Dialer{
+		Timeout: 10 * time.Millisecond,
+		// "If Control is not nil, it is called after creating the network connection but before actually dialing."
+		// This lets us simulate a dial timeout.
+		Control: func(string, string, syscall.RawConn) error {
+			time.Sleep(50 * time.Millisecond)
+			return nil
+		},
+	}).DialContext
+
+	req, err := http.NewRequestWithContext(t.Context(), "POST", "https://"+ln.Addr().String()+"/dns-query", nil)
+	if err != nil {
+		t.Fatalf("creating request: %s", err)
+	}
+	_, err = exchanger.hc.Do(req)
+	if err == nil {
+		t.Errorf("got no error, want error")
+	}
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("errors.Is(%s, context.DeadlineExceeded) = false, want true", err)
+	}
+}
+
+// TestDoHExchangerTimeouts starts a real HTTP/2 server and tests timeouts
+// and cancellations against it. This tests the error-matching behavior
+// with an actual http.Client doing real work.
+func TestDoHExchangerTimeouts(t *testing.T) {
+	// exchange starts a server that accepts requests but never answers them,
+	// sets up an exchanger and transport, sets the ResponseHeaderTimeout on
+	// transport, and sends a query. If cancel is non-nil, it is called once the
+	// server has received the request.
+	//
+	// Each call gets its own server, so a request that never reaches the
+	// server (e.g. because ctx expired during the dial) can't be mistaken for
+	// a later call's request.
+	exchange := func(t *testing.T, ctx context.Context, responseHeaderTimeout time.Duration, cancel context.CancelFunc) error {
+		t.Helper()
+		// The `received` channel tells the test that the server got a request.
+		received := make(chan *http.Request, 1)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			received <- r
+			select {
+			case <-r.Context().Done():
+			case <-t.Context().Done(): // unblock waiting requests when the test returns.
+			}
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		exchanger, transport := newDoHExchanger(t)
+		transport.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		transport.ResponseHeaderTimeout = responseHeaderTimeout
+		defer transport.CloseIdleConnections()
+
+		go func() {
+			select {
+			case receivedReq := <-received:
+				if receivedReq.ProtoMajor != 2 {
+					t.Errorf("server got an HTTP/%d request, want HTTP/2", receivedReq.ProtoMajor)
+				}
+				if cancel != nil {
+					cancel()
+				}
+			case <-t.Context().Done():
+			}
+		}()
+
+		query := new(dns.Msg)
+		query.SetQuestion("example.com.", dns.TypeA)
+		queryBytes, err := query.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = exchanger.dohQuery(ctx, queryBytes, srv.Listener.Addr().String())
+		return err
+	}
+
+	t.Run("response header timeout", func(t *testing.T) {
+		err := exchange(t, t.Context(), 50*time.Millisecond, nil)
+		if !errors.Is(err, errDohQueryTimeout) {
+			t.Errorf("got %v, want dohQueryTimeout", err)
+		}
+	})
+
+	t.Run("context deadline exceeded", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		err := exchange(t, ctx, time.Minute, nil)
+		if !errors.Is(err, errDohQueryTimeout) {
+			t.Errorf("got %v, want dohQueryTimeout", err)
+		}
+	})
+
+	t.Run("context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := exchange(t, ctx, time.Minute, cancel)
+		if !errors.Is(err, errDohQueryCanceled) {
+			t.Errorf("got %v, want dohQueryCanceled", err)
+		}
+	})
 }
