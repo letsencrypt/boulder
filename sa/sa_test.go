@@ -2029,11 +2029,12 @@ func TestRevokeCertificate(t *testing.T) {
 	reason := int64(1)
 
 	_, err = sa.RevokeCertificate(context.Background(), &sapb.RevokeCertificateRequest{
-		IssuerID: 1,
-		Serial:   serial,
-		Date:     timestamppb.New(now),
-		Reason:   reason,
-		ShardIdx: 1,
+		IssuerID:            1,
+		Serial:              serial,
+		Date:                timestamppb.New(now),
+		Reason:              reason,
+		ShardIdx:            1,
+		CertificateNotAfter: timestamppb.New(testCert.NotAfter),
 	})
 	test.AssertNotError(t, err, "RevokeCertificate with no OCSP response should succeed")
 
@@ -2081,11 +2082,12 @@ func TestRevokeCertificateWithShard(t *testing.T) {
 	reason := int64(1)
 
 	_, err = sa.RevokeCertificate(context.Background(), &sapb.RevokeCertificateRequest{
-		IssuerID: 1,
-		ShardIdx: 9,
-		Serial:   serial,
-		Date:     timestamppb.New(now),
-		Reason:   reason,
+		IssuerID:            1,
+		ShardIdx:            9,
+		Serial:              serial,
+		Date:                timestamppb.New(now),
+		Reason:              reason,
+		CertificateNotAfter: timestamppb.New(eeCert.NotAfter),
 	})
 	test.AssertNotError(t, err, "RevokeCertificate with no OCSP response should succeed")
 
@@ -2145,12 +2147,13 @@ func TestUpdateRevokedCertificate(t *testing.T) {
 	// Now revoke it, so we can update it.
 	revokedTime := fc.Now()
 	_, err = sa.RevokeCertificate(context.Background(), &sapb.RevokeCertificateRequest{
-		IssuerID: 1,
-		Serial:   serial,
-		Date:     timestamppb.New(revokedTime),
-		Reason:   int64(revocation.CessationOfOperation),
-		Response: []byte{1, 2, 3},
-		ShardIdx: 1,
+		IssuerID:            1,
+		Serial:              serial,
+		Date:                timestamppb.New(revokedTime),
+		Reason:              int64(revocation.CessationOfOperation),
+		Response:            []byte{1, 2, 3},
+		ShardIdx:            1,
+		CertificateNotAfter: timestamppb.New(testCert.NotAfter),
 	})
 	test.AssertNotError(t, err, "RevokeCertificate failed")
 
@@ -3271,12 +3274,13 @@ func TestGetRevokedCertsByShard(t *testing.T) {
 	// Revoke the certificate, providing the ShardIdx so it gets written into
 	// both the certificateStatus and revokedCertificates tables.
 	_, err = sa.RevokeCertificate(context.Background(), &sapb.RevokeCertificateRequest{
-		IssuerID: 1,
-		Serial:   core.SerialToString(eeCert.SerialNumber),
-		Date:     mustTimestamp("2023-01-01 00:00"),
-		Reason:   1,
-		Response: []byte{1, 2, 3},
-		ShardIdx: 9,
+		IssuerID:            1,
+		Serial:              core.SerialToString(eeCert.SerialNumber),
+		Date:                mustTimestamp("2023-01-01 00:00"),
+		Reason:              1,
+		Response:            []byte{1, 2, 3},
+		ShardIdx:            9,
+		CertificateNotAfter: timestamppb.New(eeCert.NotAfter),
 	})
 	test.AssertNotError(t, err, "failed to revoke test cert")
 
