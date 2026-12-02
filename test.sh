@@ -239,6 +239,7 @@ print_heading "Starting..."
 STAGE="lints"
 if [[ "${RUN[@]}" =~ "$STAGE" ]] ; then
   print_heading "Running Lints"
+  go vet ./...
   golangci-lint run --timeout 9m ./...
   python3 test/grafana/lint.py
   # Check for common spelling errors using typos.
