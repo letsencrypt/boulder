@@ -184,7 +184,6 @@ func (bkr *badKeyRevoker) markRowChecked(ctx context.Context, unchecked unchecke
 func (bkr *badKeyRevoker) revokeCerts(ctx context.Context, certs []unrevokedCertificate) error {
 	for _, cert := range certs {
 		_, err := bkr.raClient.AdministrativelyRevokeCertificate(ctx, &rapb.AdministrativelyRevokeCertificateRequest{
-			Cert:      cert.DER,
 			Serial:    cert.Serial,
 			Code:      int64(revocation.KeyCompromise),
 			AdminName: "bad-key-revoker",

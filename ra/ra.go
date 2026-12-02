@@ -2069,20 +2069,7 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 	var cert *x509.Certificate
 	var issuerID issuance.NameID
 	var shard int64
-	if req.Cert != nil {
-		// If the incoming request includes a certificate body, just use that and
-		// avoid doing any database queries. This code path is deprecated and will
-		// be removed when req.Cert is removed.
-		cert, err = x509.ParseCertificate(req.Cert)
-		if err != nil {
-			return nil, err
-		}
-		issuerID = issuance.IssuerNameID(cert)
-		shard, err = crlShard(cert)
-		if err != nil {
-			return nil, err
-		}
-	} else if !req.Malformed {
+	if !req.Malformed {
 		// As long as we don't believe the cert will be malformed, we should
 		// get the precertificate so we can block its pubkey if necessary.
 		var certPB *corepb.Certificate
