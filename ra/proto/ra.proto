@@ -73,8 +73,7 @@ message RevokeCertByKeyRequest {
 }
 
 message AdministrativelyRevokeCertificateRequest {
-  // Deprecated: this field is ignored.
-  bytes cert = 1;
+  reserved  1; // previously cert
   // The `serial` field is required.
   string serial = 4;
   int64 code = 2;
