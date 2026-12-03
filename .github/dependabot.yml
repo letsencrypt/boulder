@@ -36,7 +36,6 @@ updates:
         patterns:
           - "*"
     allow:
+      - dependency-name: "chrislusf/seaweedfs"
       - dependency-name: "ghcr.io/pkimetal/pkimetal"
       - dependency-name: "jaegertracing/all-in-one"
-      - dependency-name: "minio/minio"
-      - dependency-name: "minio/mc"

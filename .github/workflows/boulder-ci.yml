@@ -36,7 +36,7 @@ jobs:
       matrix:
         # Add additional docker image tags here and all tests will be run with the additional image.
         BOULDER_TOOLS_TAG:
-          - go1.27.3_2026-10-19
+          - go1.27.4_2026-11-10
         # Tests command definitions. Use the entire "docker compose" command you want to run.
         tests:
           # Run ./test.sh --help for a description of each of the flags.
@@ -109,7 +109,7 @@ jobs:
 
       - name: "Upload combined docker logs on error"
         if: failure() && steps.test.outcome == 'failure'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: container-logs
           path: ${{ github.workspace }}/containers.log
@@ -143,7 +143,7 @@ jobs:
       # When set to true, GitHub cancels all in-progress jobs if any matrix job fails. Default: true
       fail-fast: false
       matrix:
-        go-version: [ '1.27.3' ]
+        go-version: [ '1.27.4' ]
 
     steps:
       # Checks out your repository under $GITHUB_WORKSPACE, so your job can access it

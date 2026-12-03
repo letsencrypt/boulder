@@ -15,6 +15,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math/big"
 	"strings"
 	"sync"
 	"testing"
@@ -31,14 +33,12 @@ import (
 	corepb "github.com/letsencrypt/boulder/core/proto"
 	"github.com/letsencrypt/boulder/issuance"
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
-	"github.com/letsencrypt/boulder/mtpublisher"
 	"github.com/letsencrypt/boulder/mtpublisher/mtpublishertest"
 	"github.com/letsencrypt/boulder/must"
 	"github.com/letsencrypt/boulder/privatekey"
 	"github.com/letsencrypt/boulder/trees"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
-	"github.com/letsencrypt/boulder/trees/cosigned"
 	"github.com/letsencrypt/boulder/trees/entry"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
 	"github.com/letsencrypt/boulder/trees/tiles"
@@ -47,25 +47,30 @@ import (
 
 const logNumber = 3
 
+const testTimeUnix = 888888888
+
 // setup returns a working mtca, its fake tile storage, and a cleanup
 // function, or an error.
 func setup() (*mtca, *bs3test.FakeS3, error) {
+	clk := clock.NewFake()
+
+	clk.Set(time.Unix(testTimeUnix, 0))
+
 	issuer, err := issuance.LoadIssuer(issuance.IssuerConfig{
 		Profiles:   []string{"some profile"},
 		IssuerURL:  "http://ignored.letsencrypt.org",
 		CRLURLBase: "http://ignored.letsencrypt.org/",
 		CRLShards:  1,
 		Location: issuance.IssuerLoc{
-			File:     "../test/certs/mtpki/mtca1.key.pem",
-			CertFile: "../test/certs/mtpki/mtca1.cert.pem",
+			File:     "../test/certs/webpki/mtca-1.privkey.pem",
+			CertFile: "../test/certs/webpki/mtca-1.cert.pem",
 		},
-	}, clock.NewFake())
+	}, clk)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	logger := blog.NewMock()
-	clk := clock.NewFake()
 
 	profile, err := issuance.NewProfile(issuance.ProfileConfig{
 		OmitCommonName:      true,
@@ -113,14 +118,21 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 }
 
 type fakeDB struct {
-	mtcLogID           string
-	latestCheckpoint   int64
-	checkpoints        []treedb.CheckpointModel
-	checkpointSubtrees []treedb.CheckpointSubtreeModel
+	mtcLogID         string
+	latestCheckpoint int64
+	checkpoints      []treedb.CheckpointModel
+	subtrees         []treedb.SubtreeModel
+	// serials is a map from mtcSerialNumber to metadata.
+	serials map[uint64]treedb.SerialMetadataModel
+	// addSerialsErr, if non-nil, is returned by AddSerials.
+	addSerialsErr error
 }
 
 func newFakeDB(mtcLogID string) *fakeDB {
-	return &fakeDB{mtcLogID: mtcLogID}
+	return &fakeDB{
+		mtcLogID: mtcLogID,
+		serials:  make(map[uint64]treedb.SerialMetadataModel),
+	}
 }
 
 func (f *fakeDB) LatestCheckpoint(ctx context.Context, mtcLogID string) (_ *treedb.CheckpointModel, _ error) {
@@ -147,27 +159,27 @@ func (f *fakeDB) InsertCheckpoint(ctx context.Context, c *treedb.CheckpointModel
 	return nil
 }
 
-func (f *fakeDB) InsertCheckpointSubtree(ctx context.Context, s *treedb.CheckpointSubtreeModel) (_ int64, _ error) {
+func (f *fakeDB) InsertSubtree(ctx context.Context, s *treedb.SubtreeModel) (_ int64, _ error) {
 	if s.MTCLogID != f.mtcLogID {
 		return 0, fmt.Errorf("wrong log")
 	}
-	if len(f.checkpointSubtrees) == 0 {
+	if len(f.subtrees) == 0 {
 		s.ID = 19000 // arbitrary start point for fake autoincrement
 	} else {
-		s.ID = f.checkpointSubtrees[len(f.checkpointSubtrees)-1].ID + 1
+		s.ID = f.subtrees[len(f.subtrees)-1].ID + 1
 	}
-	f.checkpointSubtrees = append(f.checkpointSubtrees, *s)
+	f.subtrees = append(f.subtrees, *s)
 	return s.ID, nil
 }
 
-func (f *fakeDB) GetUnsignedSubtrees(ctx context.Context, mtcLogID string, maxEnd int64, limit int) ([]*treedb.CheckpointSubtreeModel, error) {
+func (f *fakeDB) GetUnsignedSubtrees(ctx context.Context, mtcLogID string, limit int) ([]*treedb.SubtreeModel, error) {
 	if mtcLogID != f.mtcLogID {
 		return nil, fmt.Errorf("wrong log")
 	}
-	var subtrees []*treedb.CheckpointSubtreeModel
-	for i := len(f.checkpointSubtrees) - 1; i >= 0 && len(subtrees) < limit; i-- {
-		if f.checkpointSubtrees[i].MirrorID == nil && f.checkpointSubtrees[i].SubtreeEnd <= maxEnd {
-			subtrees = append(subtrees, &f.checkpointSubtrees[i])
+	var subtrees []*treedb.SubtreeModel
+	for i := len(f.subtrees) - 1; i >= 0 && len(subtrees) < limit; i-- {
+		if f.subtrees[i].MirrorID == nil {
+			subtrees = append(subtrees, &f.subtrees[i])
 		}
 	}
 	return subtrees, nil
@@ -177,30 +189,41 @@ func (f *fakeDB) AddSubtreeMirrorSignature(ctx context.Context, id int64, mirror
 	if mtcLogID != f.mtcLogID {
 		return fmt.Errorf("wrong log")
 	}
-	for i, s := range f.checkpointSubtrees {
+	for i, s := range f.subtrees {
 		if s.ID == id {
-			f.checkpointSubtrees[i].MirrorID = &mirrorID
-			f.checkpointSubtrees[i].MirrorSignature = mirrorSignature
+			if s.MirrorID != nil {
+				return fmt.Errorf("subtree %d %w", id, treedb.ErrAlreadyCosigned)
+			}
+			f.subtrees[i].MirrorID = &mirrorID
+			f.subtrees[i].MirrorSignature = mirrorSignature
 			return nil
 		}
 	}
 	return fmt.Errorf("subtree %d not found", id)
 }
 
-func (f *fakeDB) getCheckpointSubtree(mtcLogID string, id int64) (*treedb.CheckpointSubtreeModel, error) {
+func (f *fakeDB) getSubtree(mtcLogID string, id int64) (*treedb.SubtreeModel, error) {
 	if mtcLogID != f.mtcLogID {
 		return nil, fmt.Errorf("wrong log")
 	}
-	for _, s := range f.checkpointSubtrees {
+	for _, s := range f.subtrees {
 		if s.ID == id {
 			return &s, nil
 		}
 	}
-	return nil, fmt.Errorf("checkpointSubtree ID %d not found", id)
+	return nil, fmt.Errorf("subtree ID %d not found", id)
 }
 
+// WithTransaction runs txFunc against the fake. If txFunc returns an error, the
+// serials table is restored to its state from before the call, as a rollback
+// would do. Other tables are not rolled back.
 func (f *fakeDB) WithTransaction(ctx context.Context, txFunc treedb.TxFunc) (_ any, _ error) {
-	return txFunc(f)
+	before := maps.Clone(f.serials)
+	res, err := txFunc(f)
+	if err != nil {
+		f.serials = before
+	}
+	return res, err
 }
 
 func (f *fakeDB) AlreadyInitialized(ctx context.Context, mtcLogID string) (bool, error) {
@@ -214,7 +237,7 @@ func (f *fakeDB) InsertFirstCheckpoint(ctx context.Context, firstCheckpoint *tre
 	if firstCheckpoint.MTCLogID != f.mtcLogID {
 		return fmt.Errorf("wrong log")
 	}
-	if len(f.checkpoints) > 0 || len(f.checkpointSubtrees) > 0 || f.latestCheckpoint != 0 {
+	if len(f.checkpoints) > 0 || len(f.subtrees) > 0 || f.latestCheckpoint != 0 {
 		return fmt.Errorf("already initialized")
 	}
 	firstCheckpoint.ID = 17000 // arbitrary start point for fake autoincrement
@@ -242,12 +265,34 @@ func (f *fakeDB) AddMirrorSignature(ctx context.Context, id int64, mirrorID stri
 	}
 	for i, c := range f.checkpoints {
 		if c.ID == id {
+			if c.MirrorID != nil {
+				return fmt.Errorf("checkpoint %d %w", id, treedb.ErrAlreadyCosigned)
+			}
 			f.checkpoints[i].MirrorID = &mirrorID
 			f.checkpoints[i].MirrorSignature = mirrorCosig
 			return nil
 		}
 	}
 	return fmt.Errorf("id %d not found", id)
+}
+
+// AddSerials stores the given rows. Like the real table's primary key, it
+// rejects a serial that is already present.
+func (f *fakeDB) AddSerials(ctx context.Context, inputs []*treedb.SerialMetadataModel) error {
+	if f.addSerialsErr != nil {
+		return f.addSerialsErr
+	}
+	for _, row := range inputs {
+		if row.MTCLogID != f.mtcLogID {
+			return fmt.Errorf("wrong log")
+		}
+		_, ok := f.serials[row.MTCSerialNumber]
+		if ok {
+			return fmt.Errorf("duplicate serial %016x", row.MTCSerialNumber)
+		}
+		f.serials[row.MTCSerialNumber] = *row
+	}
+	return nil
 }
 
 func (f *fakeDB) SelectLatestForUpdate(ctx context.Context, mtcLogID string) (int64, error) {
@@ -347,6 +392,7 @@ type issueResult struct {
 	err              error
 	expectedSPKIHash [sha256.Size]byte
 	expectedDNSName  string
+	expectedRegID    int64
 }
 
 // makeIssueRequest returns an IssueRequest with a freshly generated key and
@@ -369,12 +415,19 @@ func makeIssueRequest(t *testing.T) *mtcapb.IssueRequest {
 	}
 	dnsName := fmt.Sprintf("%x.example.com", buf)
 
+	regID, err := rand.Int(rand.Reader, big.NewInt(99999))
+	if err != nil {
+		t.Fatalf("rand: %s", err)
+	}
+
 	return &mtcapb.IssueRequest{
 		Pubkey: pubkeyBytes,
 		Identifiers: []*corepb.Identifier{
 			{Type: "dns", Value: dnsName},
 		},
-		Profile: "mtcExample",
+		Profile:        "mtcExample",
+		EventID:        "test-event-id",
+		RegistrationID: regID.Int64() + 1, /* make sure it's nonzero*/
 	}
 }
 
@@ -395,6 +448,7 @@ func issueMany(t *testing.T, m *mtca, n int) <-chan issueResult {
 				err:              err,
 				expectedSPKIHash: sha256.Sum256(req.Pubkey),
 				expectedDNSName:  req.Identifiers[0].Value,
+				expectedRegID:    req.RegistrationID,
 			}
 		}()
 	}
@@ -542,15 +596,12 @@ func TestServeCheckpointMismatch(t *testing.T) {
 	m.servedCheckpointETag = ""
 
 	larger := tlog.Tree{N: latest.TreeSize + 1, Hash: tlog.Hash(latest.RootHash)}
-	largerSignature, err := m.cosigner.CosignCheckpoint(larger)
+	timestamp := time.Now()
+	largerLine, err := m.cosigner.CosignCheckpoint(larger, timestamp)
 	if err != nil {
 		t.Fatalf("CosignCheckpoint: %s", err)
 	}
-	largerRaw, err := cosignature.RawSignature(largerSignature)
-	if err != nil {
-		t.Fatalf("RawSignature: %s", err)
-	}
-	largerNote, err := m.checkpointNote(larger, largerRaw)
+	largerNote, err := m.checkpointNote(larger, largerLine)
 	if err != nil {
 		t.Fatalf("checkpointNote: %s", err)
 	}
@@ -567,17 +618,10 @@ func TestServeCheckpointMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewCosigner: %s", err)
 	}
-	otherSignature, err := otherCosigner.CosignCheckpoint(tree)
+	timestamp = time.Now()
+	otherLine, err := otherCosigner.CosignCheckpoint(tree, timestamp)
 	if err != nil {
 		t.Fatalf("CosignCheckpoint: %s", err)
-	}
-	otherRaw, err := cosignature.RawSignature(otherSignature)
-	if err != nil {
-		t.Fatalf("RawSignature: %s", err)
-	}
-	otherLine, err := otherCosigner.SignatureLine(0, otherRaw)
-	if err != nil {
-		t.Fatalf("SignatureLine: %s", err)
 	}
 	otherNote, err := (&checkpoint.Checkpoint{Origin: otherLog.Origin(), Tree: tree}).SignedNote(otherLine)
 	if err != nil {
@@ -623,8 +667,8 @@ func (e *errorS3) PutObject(ctx context.Context, params *s3.PutObjectInput, optF
 	return e.FakeS3.PutObject(ctx, params, optFns...)
 }
 
-// mirrorCosign cosigns the latest checkpoint with a real mtpublisher, standing
-// in for the daemon, so sequencing can proceed.
+// mirrorCosign stores a test mirror's cosignature on the latest checkpoint,
+// standing in for the mtpublisher, so sequencing can proceed.
 func mirrorCosign(t *testing.T, m *mtca) {
 	t.Helper()
 	key, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), make([]byte, 32))
@@ -637,13 +681,18 @@ func mirrorCosign(t *testing.T, m *mtca) {
 	}
 
 	fake := m.treedb.(*fakeDB)
-	p, err := mtpublisher.New(fake, time.Second, m.logID, m.verifier, mirror, blog.NewMock())
+	latest, err := fake.LatestCheckpoint(t.Context(), m.logID.String())
 	if err != nil {
-		t.Fatalf("mtpublisher.New: %s", err)
+		t.Fatalf("LatestCheckpoint: %s", err)
 	}
-	err = p.PublishCheckpoint(t.Context())
+	cp := &checkpoint.Checkpoint{Origin: m.logID.Origin(), Tree: tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}}
+	line, err := mirror.SubmitCheckpoint(t.Context(), cp, nil)
 	if err != nil {
-		t.Fatalf("mtpublisher.PublishCheckpoint: %s", err)
+		t.Fatalf("SubmitCheckpoint: %s", err)
+	}
+	err = fake.AddMirrorSignature(t.Context(), latest.ID, mirror.ID(), line, m.logID.String())
+	if err != nil {
+		t.Fatalf("AddMirrorSignature: %s", err)
 	}
 }
 
@@ -698,9 +747,30 @@ func verifyStores(t *testing.T, m *mtca, fs3 *bs3test.FakeS3) *treedb.Checkpoint
 // validateStoredEntries reads and parses the rightmost entries tile from
 // storage, then verifies that the entry at each index in `got` contains the
 // SPKI hash and DNS name of the request that was assigned that index.
-//
-// Only valid for tree sizes below 256.
 func validateStoredEntries(t *testing.T, fs3 *bs3test.FakeS3, prefix string, treeSize int64, got map[int64]issueResult) {
+	if treeSize >= 256 {
+		t.Fatalf("only valid for single-tile trees")
+	}
+	t.Helper()
+	entries := readStoredEntries(t, fs3, prefix, treeSize)
+
+	for idx, res := range got {
+		tbs := entries[idx].TBS()
+		if !bytes.Contains(tbs, res.expectedSPKIHash[:]) {
+			t.Errorf("entry at index %d does not contain the SPKI hash of the request that was assigned that index", idx)
+		}
+		if !bytes.Contains(tbs, []byte(res.expectedDNSName)) {
+			t.Errorf("entry at index %d does not contain the DNS name %q of the request that was assigned that index", idx, res.expectedDNSName)
+		}
+	}
+}
+
+// readStoredEntries reads and parses the rightmost entries tile from storage.
+// It returns each entry in the tree, in order.
+func readStoredEntries(t *testing.T, fs3 *bs3test.FakeS3, prefix string, treeSize int64) []*entry.MTCLogEntry {
+	if treeSize >= 256 {
+		t.Fatalf("only valid for single-tile trees")
+	}
 	t.Helper()
 	obj, ok := fs3.Objects[fmt.Sprintf("%s/tile/entries/000.p/%d", prefix, treeSize)]
 	if !ok {
@@ -732,14 +802,55 @@ func validateStoredEntries(t *testing.T, fs3 *bs3test.FakeS3, prefix string, tre
 	if int64(len(entries)) != treeSize {
 		t.Fatalf("entries tile at tree size %d: got %d entries", treeSize, len(entries))
 	}
+	return entries
+}
+
+// validateSerialMetadata checks each issueResult against the fake serialMetadata table.
+func validateSerialMetadata(t *testing.T, m *mtca, fs3 *bs3test.FakeS3, treeSize int64, got map[int64]issueResult) {
+	if treeSize >= 256 {
+		t.Fatalf("only valid for single-tile trees")
+	}
+	t.Helper()
+	fake := m.treedb.(*fakeDB)
+	if len(fake.serials) != len(got) {
+		t.Errorf("serialMetadata: got %d rows, want %d", len(fake.serials), len(got))
+	}
+
+	entries := readStoredEntries(t, fs3, m.logID.TilePrefix(), treeSize)
+	_, wantExpires := m.profiles["mtcExample"].GenerateValidity(m.clk.Now())
 
 	for idx, res := range got {
-		tbs := entries[idx].TBS()
-		if !bytes.Contains(tbs, res.expectedSPKIHash[:]) {
-			t.Errorf("entry at index %d does not contain the SPKI hash of the request that was assigned that index", idx)
+		row, ok := fake.serials[res.MtcSerialNumber]
+		if !ok {
+			t.Errorf("serialMetadata: no row for serial %016x (index %d)", res.MtcSerialNumber, idx)
+			continue
 		}
-		if !bytes.Contains(tbs, []byte(res.expectedDNSName)) {
-			t.Errorf("entry at index %d does not contain the DNS name %q of the request that was assigned that index", idx, res.expectedDNSName)
+		if row.MTCLogID != m.logID.String() {
+			t.Errorf("serialMetadata index %d: got MTCLogID %q, want %q", idx, row.MTCLogID, m.logID.String())
+		}
+		if row.MTCSerialNumber != res.MtcSerialNumber {
+			t.Errorf("serialMetadata index %d: got MTCSerialNumber %016x, want %016x", idx, row.MTCSerialNumber, res.MtcSerialNumber)
+		}
+		if row.RegistrationID != res.expectedRegID {
+			t.Errorf("serialMetadata index %d: got RegistrationID %d, want %d", idx, row.RegistrationID, res.expectedRegID)
+		}
+		if !row.Created.Equal(m.clk.Now()) {
+			t.Errorf("serialMetadata index %d: got Created %s, want %s", idx, row.Created, m.clk.Now())
+		}
+		if !row.Expires.Equal(wantExpires) {
+			t.Errorf("serialMetadata index %d: got Expires %s, want %s", idx, row.Expires, wantExpires)
+		}
+		if !bytes.Equal(row.SPKIHash, res.expectedSPKIHash[:]) {
+			t.Errorf("serialMetadata index %d: got SPKIHash %x, want %x", idx, row.SPKIHash, res.expectedSPKIHash)
+		}
+		mtcleBytes, err := entries[idx].Marshal()
+		if err != nil {
+			t.Fatalf("marshaling entry at index %d: %s", idx, err)
+		}
+		wantEntryHash := tlog.RecordHash(mtcleBytes)
+		if !bytes.Equal(row.EntryHash, wantEntryHash[:]) {
+			t.Errorf("serialMetadata index %d: got EntryHash %s, want %s",
+				idx, base64.StdEncoding.EncodeToString(row.EntryHash), wantEntryHash)
 		}
 	}
 }
@@ -828,7 +939,7 @@ func TestSequence(t *testing.T) {
 
 	for entryIndex, issuanceResult := range got {
 		fake := mtca.treedb.(*fakeDB)
-		subtree, err := fake.getCheckpointSubtree(mtca.logID.String(), issuanceResult.MtcSubtreeID)
+		subtree, err := fake.getSubtree(mtca.logID.String(), issuanceResult.MtcSubtreeID)
 		if err != nil {
 			t.Fatalf("getting subtree: %s", err)
 		}
@@ -870,6 +981,9 @@ func TestSequence(t *testing.T) {
 	// Each client's returned index must point at its own entry in the
 	// published entries tile.
 	validateStoredEntries(t, fs3, mtca.logID.TilePrefix(), latest.TreeSize, got)
+
+	// Each sequenced entry must have a serialMetadata row, with no extras.
+	validateSerialMetadata(t, mtca, fs3, latest.TreeSize, got)
 }
 
 // TestSequenceStorageFailure checks that a failed sequencing pass leaves the
@@ -907,6 +1021,12 @@ func TestSequenceStorageFailure(t *testing.T) {
 	// The in-memory frontier must be unchanged, still matching the DB.
 	verifyStores(t, mtca, fs3)
 
+	// Nothing was issued, so there must be no serial metadata.
+	fake := mtca.treedb.(*fakeDB)
+	if len(fake.serials) != 0 {
+		t.Errorf("serialMetadata after failed sequencing: got %d rows, want 0", len(fake.serials))
+	}
+
 	// Storage is working again!
 	es3.err = nil
 	results = issueMany(t, mtca, 2)
@@ -922,6 +1042,68 @@ func TestSequenceStorageFailure(t *testing.T) {
 	verifyCheckpoint(t, mtca, latest)
 
 	validateStoredEntries(t, fs3, mtca.logID.TilePrefix(), latest.TreeSize, got)
+	validateSerialMetadata(t, mtca, fs3, latest.TreeSize, got)
+}
+
+// TestSequenceAddSerialsFailure checks that when the serial metadata can't be
+// written, nothing is issued: the checkpoint is not signed, the latest
+// checkpoint does not advance, and no metadata is left behind. Sequencing must
+// then recover, reusing the same indexes.
+func TestSequenceAddSerialsFailure(t *testing.T) {
+	mtca, fs3, err := setup()
+	if err != nil {
+		t.Fatalf("setting up mtca: %s", err)
+	}
+	mirrorCosign(t, mtca)
+	fake := mtca.treedb.(*fakeDB)
+
+	mtca.pool.maxSize = 2
+	results := issueMany(t, mtca, 2)
+
+	fake.addSerialsErr = errors.New("db failure")
+	err = mtca.sequence(t.Context())
+	if !errors.Is(err, fake.addSerialsErr) {
+		t.Fatalf("sequencing with failing AddSerials: got %v, want %q", err, fake.addSerialsErr)
+	}
+
+	// Check that we got errors from `Issue()`.
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err == nil {
+			t.Errorf("Issue with failing AddSerials: got serial %016x, want error", res.MtcSerialNumber)
+		}
+	}
+
+	// Check that no checkpoint was signed (other than the initial checkpoint).
+	for _, c := range fake.checkpoints {
+		if c.ID != fake.latestCheckpoint && len(c.MTCASignature) != 0 {
+			t.Errorf("checkpoint %d (tree size %d) was signed despite failing AddSerials", c.ID, c.TreeSize)
+		}
+	}
+
+	// Tiles storage and DB must be consistent and at size 1.
+	latest := verifyStores(t, mtca, fs3)
+	if latest.TreeSize != 1 {
+		t.Errorf("latest checkpoint after failing AddSerials: got TreeSize %d, want 1", latest.TreeSize)
+	}
+	// There should be no serial metadata since the only entry is the zeroth index null_entry.
+	if len(fake.serials) != 0 {
+		t.Errorf("serialMetadata after failing AddSerials: got %d rows, want 0", len(fake.serials))
+	}
+
+	// Stop returning errors and sequencing should recover.
+	fake.addSerialsErr = nil
+	results = issueMany(t, mtca, 2)
+	err = mtca.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequencing after AddSerials recovered: %s", err)
+	}
+	got := collectResults(t, results, 1, 2)
+
+	latest = verifyStores(t, mtca, fs3)
+	verifyCheckpoint(t, mtca, latest)
+	validateStoredEntries(t, fs3, mtca.logID.TilePrefix(), latest.TreeSize, got)
+	validateSerialMetadata(t, mtca, fs3, latest.TreeSize, got)
 }
 
 func TestInitLog(t *testing.T) {
@@ -948,29 +1130,37 @@ func TestInitLog(t *testing.T) {
 	verifyCheckpoint(t, mtca, latest)
 }
 
-func verifyCheckpoint(t *testing.T, mtca *mtca, checkpoint *treedb.CheckpointModel) {
+func verifyCheckpoint(t *testing.T, mtca *mtca, dbCheckpoint *treedb.CheckpointModel) {
 	t.Helper()
-	message := cosigned.Subtree{
-		CosignerName: "oid/1.3.6.1.4.1." + mtca.logID.CAID().String(),
-		Timestamp:    0,
-		LogOrigin:    mtca.logID.Origin(),
-		Start:        0,
-		End:          checkpoint.TreeSize,
-		SubtreeHash:  [32]byte(checkpoint.RootHash),
+	if len(dbCheckpoint.MTCASignature) == 0 {
+		t.Fatalf("no MTCASignature")
 	}
-
-	marshaled, err := message.Marshal()
-	if err != nil {
-		t.Fatalf("marshaling cosigned.Subtree: %s", err)
-	}
-
 	pubkey, ok := mtca.issuer.Signer.Public().(*mldsa.PublicKey)
 	if !ok {
 		t.Fatalf("issuer pubkey: got %T, want %T", mtca.issuer.Signer.Public(), &mldsa.PublicKey{})
 	}
 
-	err = mldsa.Verify(pubkey, marshaled, checkpoint.MTCASignature, nil)
+	v, err := cosignature.NewVerifier(mtca.logID.CAID(), pubkey)
 	if err != nil {
-		t.Errorf("verifying MTCASignature: %s", err)
+		t.Fatalf("NewVerifier: %s", err)
+	}
+
+	signedNote := fmt.Appendf(nil, "%s\n%d\n%s\n\n%s",
+		mtca.logID.Origin(),
+		dbCheckpoint.TreeSize,
+		base64.StdEncoding.EncodeToString(dbCheckpoint.RootHash),
+		dbCheckpoint.MTCASignature)
+
+	_, n, err := checkpoint.Open(signedNote, v)
+	if err != nil {
+		t.Fatalf("checkpoint.Open(): %s", err)
+	}
+
+	checkpointCosignature, err := v.CheckpointCosignature(n)
+	if err != nil {
+		t.Fatalf("CheckpointCosignature(): %s", err)
+	}
+	if checkpointCosignature.Timestamp != testTimeUnix {
+		t.Errorf("invalid timestamp: %d", checkpointCosignature.Timestamp)
 	}
 }

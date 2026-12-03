@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/letsencrypt/boulder/db"
 	"github.com/letsencrypt/boulder/trees"
@@ -13,17 +14,23 @@ import (
 
 var ErrIssuanceLogNotInitialized = errors.New("issuance log DB not initialized")
 
+// ErrAlreadyCosigned is returned when a checkpoint or subtree already has a
+// mirror signature, so the given one was not stored.
+var ErrAlreadyCosigned = errors.New("already has a mirror signature")
+
 // CheckpointModel represents the database storage of a checkpoint and associated signatures.
 //
 // For signing, the TreeSize and RootHash fields are incorporated into a `cosigned.Subtree`.
 type CheckpointModel struct {
-	ID              int64   `db:"id"`
-	MTCLogID        string  `db:"mtcLogID"`
-	MTCASignature   []byte  `db:"mtcaSignature"`
-	MirrorID        *string `db:"mirrorID"`
-	MirrorSignature []byte  `db:"mirrorSignature"`
-	TreeSize        int64   `db:"treeSize"`
-	RootHash        []byte  `db:"rootHash"`
+	ID       int64  `db:"id"`
+	MTCLogID string `db:"mtcLogID"`
+	// MTCASignature is a signed note signature line for a checkpoint.
+	MTCASignature []byte  `db:"mtcaSignature"`
+	MirrorID      *string `db:"mirrorID"`
+	// MirrorSignature is a signed note signature line for a checkpoint.
+	MirrorSignature []byte `db:"mirrorSignature"`
+	TreeSize        int64  `db:"treeSize"`
+	RootHash        []byte `db:"rootHash"`
 }
 
 func (c *CheckpointModel) Valid() error {
@@ -47,18 +54,22 @@ func (c *CheckpointModel) Mirrored() bool {
 	return len(c.MTCASignature) > 0 && c.MirrorID != nil && len(c.MirrorSignature) > 0
 }
 
-type CheckpointSubtreeModel struct {
-	ID              int64   `db:"id"`
-	MTCLogID        string  `db:"mtcLogID"`
-	MTCASignature   []byte  `db:"mtcaSignature"`
-	MirrorID        *string `db:"mirrorID"`
-	MirrorSignature []byte  `db:"mirrorSignature"`
-	SubtreeStart    int64   `db:"subtreeStart"`
-	SubtreeEnd      int64   `db:"subtreeEnd"`
-	SubtreeHash     []byte  `db:"subtreeHash"`
+type SubtreeModel struct {
+	ID       int64  `db:"id"`
+	MTCLogID string `db:"mtcLogID"`
+	// MTCASignature is an ML-DSA-44 signature over a CosignedMessage with
+	// zero timestamp.
+	MTCASignature []byte  `db:"mtcaSignature"`
+	MirrorID      *string `db:"mirrorID"`
+	// MirrorSignature is an ML-DSA-44 signature over a CosignedMessage with
+	// zero timestamp.
+	MirrorSignature []byte `db:"mirrorSignature"`
+	SubtreeStart    int64  `db:"subtreeStart"`
+	SubtreeEnd      int64  `db:"subtreeEnd"`
+	SubtreeHash     []byte `db:"subtreeHash"`
 }
 
-func (s *CheckpointSubtreeModel) Valid() error {
+func (s *SubtreeModel) Valid() error {
 	if len(s.MTCLogID) == 0 {
 		return errors.New("MTCLogID is empty")
 	}
@@ -77,8 +88,18 @@ func (s *CheckpointSubtreeModel) Valid() error {
 	return nil
 }
 
-func (s *CheckpointSubtreeModel) Mirrored() bool {
+func (s *SubtreeModel) Mirrored() bool {
 	return len(s.MTCASignature) > 0 && s.MirrorID != nil && len(s.MirrorSignature) > 0
+}
+
+type SerialMetadataModel struct {
+	MTCLogID        string    `db:"mtcLogID"`
+	MTCSerialNumber uint64    `db:"mtcSerialNumber"`
+	RegistrationID  int64     `db:"registrationID"`
+	Expires         time.Time `db:"expires"`
+	Created         time.Time `db:"created"`
+	EntryHash       []byte    `db:"entryHash"`
+	SPKIHash        []byte    `db:"spkiHash"`
 }
 
 type Impl struct {
@@ -89,7 +110,8 @@ type Impl struct {
 // table mappings with borp.
 func New(dbMap *db.WrappedMap) *Impl {
 	dbMap.AddTableWithName(CheckpointModel{}, "checkpoints").SetKeys(true, "ID")
-	dbMap.AddTableWithName(CheckpointSubtreeModel{}, "subtrees").SetKeys(true, "ID")
+	dbMap.AddTableWithName(SubtreeModel{}, "subtrees").SetKeys(true, "ID")
+	dbMap.AddTableWithName(SerialMetadataModel{}, "serialMetadata").SetKeys(false, "mtcLogID", "mtcSerialNumber")
 	return &Impl{dbMap}
 }
 
@@ -120,9 +142,12 @@ func (i *Impl) InsertCheckpoint(ctx context.Context, c *CheckpointModel) error {
 	return i.db.Insert(ctx, c)
 }
 
+// AddMirrorSignature stores mirrorCosig as the mirror signature of the
+// checkpoint with the given id, which must exist. It returns ErrAlreadyCosigned
+// if the checkpoint already has one.
 func (i *Impl) AddMirrorSignature(ctx context.Context, id int64, mirrorID string, mirrorCosig []byte, mtcLogID string) error {
 	r, err := i.db.ExecContext(ctx,
-		"UPDATE checkpoints SET mirrorID = ?, mirrorSignature = ? WHERE id = ? AND mtcLogID = ?",
+		"UPDATE checkpoints SET mirrorID = ?, mirrorSignature = ? WHERE id = ? AND mtcLogID = ? AND mirrorID IS NULL",
 		mirrorID, mirrorCosig, id, mtcLogID)
 	if err != nil {
 		return err
@@ -131,15 +156,21 @@ func (i *Impl) AddMirrorSignature(ctx context.Context, id int64, mirrorID string
 	if err != nil {
 		return fmt.Errorf("getting RowsAffected: %s", err)
 	}
+	if n == 0 {
+		return fmt.Errorf("checkpoint %d %w", id, ErrAlreadyCosigned)
+	}
 	if n != 1 {
 		return fmt.Errorf("adding mirror signature: %d rows affected (want 1 row affected)", n)
 	}
 	return nil
 }
 
+// AddSubtreeMirrorSignature stores mirrorSignature as the mirror signature of
+// the subtree with the given id, which must exist. It returns
+// ErrAlreadyCosigned if the subtree already has one.
 func (i *Impl) AddSubtreeMirrorSignature(ctx context.Context, id int64, mirrorID string, mirrorSignature []byte, mtcLogID string) error {
 	r, err := i.db.ExecContext(ctx,
-		"UPDATE subtrees SET mirrorID = ?, mirrorSignature = ? WHERE id = ? AND mtcLogID = ?",
+		"UPDATE subtrees SET mirrorID = ?, mirrorSignature = ? WHERE id = ? AND mtcLogID = ? AND mirrorID IS NULL",
 		mirrorID, mirrorSignature, id, mtcLogID)
 	if err != nil {
 		return err
@@ -148,15 +179,18 @@ func (i *Impl) AddSubtreeMirrorSignature(ctx context.Context, id int64, mirrorID
 	if err != nil {
 		return fmt.Errorf("getting RowsAffected: %s", err)
 	}
+	if n == 0 {
+		return fmt.Errorf("subtree %d %w", id, ErrAlreadyCosigned)
+	}
 	if n != 1 {
 		return fmt.Errorf("adding mirror signature to subtree %d: %d rows affected (want 1 row affected)", id, n)
 	}
 	return nil
 }
 
-func (i *Impl) GetCheckpointSubtree(ctx context.Context, mtcLogID string, id int64) (*CheckpointSubtreeModel, error) {
-	var checkpointSubtree CheckpointSubtreeModel
-	err := i.db.SelectOne(ctx, &checkpointSubtree,
+func (i *Impl) GetSubtree(ctx context.Context, mtcLogID string, id int64) (*SubtreeModel, error) {
+	var subtree SubtreeModel
+	err := i.db.SelectOne(ctx, &subtree,
 		`SELECT id, mtcLogID, mtcaSignature,
 				mirrorID, mirrorSignature,
 				subtreeStart, subtreeEnd, subtreeHash
@@ -166,40 +200,38 @@ func (i *Impl) GetCheckpointSubtree(ctx context.Context, mtcLogID string, id int
 		mtcLogID,
 		id)
 	if err != nil {
-		return nil, fmt.Errorf("getting checkpoint subtree %d of %q: %w", id, mtcLogID, err)
+		return nil, fmt.Errorf("getting subtree %d of %q: %w", id, mtcLogID, err)
 	}
-	return &checkpointSubtree, nil
+	return &subtree, nil
 }
 
-// InsertCheckpointSubtree inserts a row into db, and returns the inserted row
+// InsertSubtree inserts a row into db, and returns the inserted row
 // ID, or an error. Because borp's `Insert` modifies its argument to set the ID
 // when a field is marked as autoincrement (`.SetKeys(true, "ID")`), this method
-// also modifies its argument (in this case, `model`).
-func (i *Impl) InsertCheckpointSubtree(ctx context.Context, model *CheckpointSubtreeModel) (int64, error) {
-	err := i.db.Insert(ctx, model)
+// also modifies its argument (in this case, `s`).
+func (i *Impl) InsertSubtree(ctx context.Context, s *SubtreeModel) (int64, error) {
+	err := i.db.Insert(ctx, s)
 	if err != nil {
 		return 0, fmt.Errorf("inserting into subtrees table: %s", err)
 	}
 
-	return model.ID, nil
+	return s.ID, nil
 }
 
-// GetUnsignedSubtrees returns up to limit of the log's newest subtrees that end
-// at or before maxEnd and lack a mirror signature.
-func (i *Impl) GetUnsignedSubtrees(ctx context.Context, mtcLogID string, maxEnd int64, limit int) ([]*CheckpointSubtreeModel, error) {
-	var subtrees []*CheckpointSubtreeModel
+// GetUnsignedSubtrees returns up to limit of the log's newest subtrees that
+// lack a mirror signature.
+func (i *Impl) GetUnsignedSubtrees(ctx context.Context, mtcLogID string, limit int) ([]*SubtreeModel, error) {
+	var subtrees []*SubtreeModel
 	_, err := i.db.Select(ctx, &subtrees,
 		`SELECT id, mtcLogID, mtcaSignature,
 				mirrorID, mirrorSignature,
 				subtreeStart, subtreeEnd, subtreeHash
 		 FROM subtrees
 		 WHERE mtcLogID = ? AND
-		 	mirrorID IS NULL AND
-		 	subtreeEnd <= ?
+		 	mirrorID IS NULL
 		 ORDER BY id DESC
 		 LIMIT ?`,
 		mtcLogID,
-		maxEnd,
 		limit)
 	if err != nil {
 		return nil, err
@@ -231,6 +263,7 @@ type Tx interface {
 	AddMTCASignature(ctx context.Context, id int64, caSig []byte, mtcLogID string) error
 	SelectLatestForUpdate(ctx context.Context, mtcLogID string) (int64, error)
 	SetLatestCheckpointID(ctx context.Context, mtcLogID string, oldID, newID int64) error
+	AddSerials(ctx context.Context, inputs []*SerialMetadataModel) error
 }
 
 type txImpl struct {
@@ -335,4 +368,21 @@ func (tx txImpl) SetLatestCheckpointID(ctx context.Context, mtcLogID string, old
 	}
 
 	return nil
+}
+
+func (tx txImpl) AddSerials(ctx context.Context, inputs []*SerialMetadataModel) error {
+	mi, err := db.NewMultiInserter("serialMetadata",
+		[]string{"mtcLogID", "mtcSerialNumber", "registrationID", "created", "expires", "entryHash", "spkiHash"})
+	if err != nil {
+		return err
+	}
+	for _, row := range inputs {
+		err = mi.Add([]any{row.MTCLogID, row.MTCSerialNumber, row.RegistrationID, row.Created, row.Expires,
+			row.EntryHash, row.SPKIHash})
+		if err != nil {
+			return err
+		}
+	}
+
+	return mi.Insert(ctx, tx.tx)
 }

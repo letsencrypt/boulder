@@ -26,9 +26,8 @@ CREATE TABLE `checkpoints` (
     -- This is redundant with the database/keyspace name and will be used for extra checks to ensure
     -- configuration errors can't result in using the wrong database/keyspace.
     `mtcLogID` varchar(255) NOT NULL,
-    -- An ML-DSA-44 signature over a CosignedMessage with `timestamp` and `start` both zero.
-    -- TODO(#8991): Change this to store a signed note signature line instead, since that format can
-    -- carry a nonzero `timestamp`.
+    -- The CA's checkpoint cosignature (https://c2sp.org/tlog-cosignature), with its `timestamp`,
+    -- as a signed note signature line: https://c2sp.org/signed-note#signatures
     `mtcaSignature` mediumblob,
 
     -- For simplicity we start out with a hardcoded assumption of one mirror signature,
@@ -106,3 +105,18 @@ CREATE TABLE `landmarks` (
     KEY `mtcLogID_landmarkNumber` (`mtcLogID`, `landmarkNumber`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
+
+CREATE TABLE `serialMetadata` (
+    -- ASCII-format OID relative to 1.3.6.1.4.1
+    `mtcLogID` varchar(255) NOT NULL,
+    `mtcSerialNumber` bigint(20) unsigned NOT NULL,
+    -- The account that requested this certificate.
+    `registrationID` bigint(20) NOT NULL,
+    `created` datetime NOT NULL,
+    `expires` datetime NOT NULL,
+    -- The record hash of the entry, i.e. SHA-256(0x00 || MTCLogEntry)
+    `entryHash` binary(32) NOT NULL,
+    `spkiHash` binary(32) NOT NULL,
+    PRIMARY KEY (`mtcLogID`, `mtcSerialNumber`),
+    KEY `spkiHash` (`spkiHash`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
