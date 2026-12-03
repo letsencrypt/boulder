@@ -196,10 +196,19 @@ func TestIssuanceMTC(t *testing.T) {
 		t.Skip("MTC issuance only available in config-next (due to orders table migrations in boulder_sa_next)")
 	}
 
-	client, err := makeClient()
+	acmeClient, err := acme.NewClient("http://boulder.service.consul:4001/directory")
 	if err != nil {
-		t.Fatalf("creating acme client: %s", err)
+		t.Fatalf("connecting to acme directory: %v", err)
 	}
+	privKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("creating private key: %v", err)
+	}
+	account, err := acmeClient.NewAccount(privKey, false, true)
+	if err != nil {
+		t.Fatalf("creating account: %v", err)
+	}
+	client := &client{account, acmeClient}
 
 	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	if err != nil {

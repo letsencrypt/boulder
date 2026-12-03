@@ -140,8 +140,8 @@ github.com/beorn7/perks/quantile
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
-# github.com/eggsampler/acme/v3 v3.8.1
-## explicit; go 1.11
+# github.com/eggsampler/acme/v3 v3.8.3-0.20261202113229-de96cf9e2a9d
+## explicit; go 1.26
 github.com/eggsampler/acme/v3
 # github.com/fsnotify/fsnotify v1.6.0
 ## explicit; go 1.16
