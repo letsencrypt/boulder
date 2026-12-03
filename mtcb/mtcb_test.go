@@ -110,6 +110,12 @@ func (f *fakeCheckpointDB) GetSubtree(_ context.Context, mtcLogID string, id int
 	return nil, errors.New("not found")
 }
 
+func (f *fakeCheckpointDB) GetSerialMetadata(ctx context.Context, mtcLogID string, mtcSerialNumber uint64) (*treedb.SerialMetadataModel, error) {
+	return &treedb.SerialMetadataModel{
+		RegistrationID: 98231,
+	}, nil
+}
+
 // issued is one entry in the test log, along with the values we expect to find
 // in the standalone certificate the mtcb builds for it.
 type issued struct {
