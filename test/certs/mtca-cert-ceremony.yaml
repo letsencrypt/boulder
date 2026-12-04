@@ -9,7 +9,7 @@ certificate-profile:
     mtcaid: 44947.4.1
     not-before: 2025-07-01 00:00:00
     not-after: 2035-07-01 23:59:59
-    tlog-prefix: https://ignored.example.com 
+    tlog-prefix: http://boulder-seaweedfs:8333/boulder-mtc-tiles/44947.4.1
 skip-lints:
   # CQRP Policy, Section 2.4.3.1, exempts MTC CA certificates from the BRs'
   # algorithm restrictions when using ML-DSA.
