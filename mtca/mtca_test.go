@@ -1223,19 +1223,17 @@ func TestSequenceWithMetrics(t *testing.T) {
 	// issuer value no longer matches any metrics.
 	//
 	// we tried to add to a full pool above
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "pool_full failure"}, 1)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "failed: pool full"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "success"}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.lastSeqSuccessTimestamp, prometheus.Labels{"issuer": mtca.logID.CAID().String()}, 0)
-	// we should have observed pending entries
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.pendingEntryPoolSize, prometheus.Labels{}, 9)
-	test.AssertHistogramBucketCount(t, mtca.metrics.sequenceBatchSize, prometheus.Labels{}, 9, 0)
+	test.AssertHistogramBucketCount(t, mtca.metrics.sequenceBatchSize, prometheus.Labels{"issuer": mtca.logID.CAID().String()}, 9, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "success"}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "failed"}, 0)
 	// and we should have incurred a timeout
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "timeout"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceTxDuration, prometheus.Labels{}, 0)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDurations, prometheus.Labels{"result": "failed", "type": "checkpoint"}, 0)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDurations, prometheus.Labels{"result": "success", "type": "subtree"}, 0)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureErrors, prometheus.Labels{}, 0)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDuration, prometheus.Labels{}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "stage_candidate", "result": "success"}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "publish_frontier", "result": "success"}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "serve_checkpoint", "result": "success"}, 1)
@@ -1256,23 +1254,19 @@ func TestSequenceWithMetrics(t *testing.T) {
 
 	// and everything should be sequenced, increasing the tree size, with no increase in errors
 	// so assert success metric increases, while errors not increase
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "pool_full failure"}, 1)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "failed: pool full"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.issueAttempts, prometheus.Labels{"issuer": mtca.logID.CAID().String(), "result": "success"}, 9)
 	// successful sequencing should advance the timestamp
 	test.AssertMetricWithLabelsGreaterThan(t, mtca.metrics.lastSeqSuccessTimestamp, prometheus.Labels{"issuer": mtca.logID.CAID().String()}, 0)
-	// pending entries should be back to zero
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.pendingEntryPoolSize, prometheus.Labels{}, 0)
 	// sequencing 9 entries should give us a batch size observation in the less-than-or-equal-to 10 bucket
-	test.AssertHistogramBucketCount(t, mtca.metrics.sequenceBatchSize, prometheus.Labels{}, 9, 1)
+	test.AssertHistogramBucketCount(t, mtca.metrics.sequenceBatchSize, prometheus.Labels{"issuer": mtca.logID.CAID().String()}, 9, 1)
 	// total observations should have increased for success labels, or stayed zero for error labels for these histograms
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "success"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "failed"}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceDuration, prometheus.Labels{"result": "timeout"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.sequenceTxDuration, prometheus.Labels{}, 1)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDurations, prometheus.Labels{"result": "failed"}, 0)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDurations, prometheus.Labels{"result": "success"}, 3)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDurations, prometheus.Labels{"result": "success", "type": "checkpoint"}, 1)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDurations, prometheus.Labels{"result": "success", "type": "subtree"}, 2)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureErrors, prometheus.Labels{}, 0)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDuration, prometheus.Labels{}, 3)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "stage_candidate", "result": "success"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "publish_frontier", "result": "success"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "serve_checkpoint", "result": "success"}, 2)
