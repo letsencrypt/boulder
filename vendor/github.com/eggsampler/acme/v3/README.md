@@ -12,7 +12,9 @@ The library is designed to provide a zero external dependency wrapper over expos
 
 ## Requirements
 
-A Go version of at least 1.11 is required as this repository is designed to be imported as a Go module.
+Go 1.26 or later is required.
+
+If you need to build with an older Go version, use a v3.8.x release, which supports Go 1.11 and later.
 
 ## Usage
 
