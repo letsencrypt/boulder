@@ -70,7 +70,7 @@ var OCSPStatusToInt = map[OCSPStatus]int{
 }
 
 const (
-	RevocationStatusGood    int64 = 0
+	RevocationStatusUnknown int64 = 0
 	RevocationStatusRevoked int64 = 1
 )
 

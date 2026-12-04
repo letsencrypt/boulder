@@ -422,7 +422,7 @@ func TestAddPrecertificate(t *testing.T) {
 	// It should have the expected certificate status
 	certStatus, err := sa.GetRevocationStatus(ctx, &sapb.Serial{Serial: serial})
 	test.AssertNotError(t, err, "Couldn't get status for test cert")
-	test.AssertEquals(t, certStatus.Status, core.RevocationStatusGood)
+	test.AssertEquals(t, certStatus.Status, core.RevocationStatusUnknown)
 
 	// It should show up in the issued names table
 	issuedNamesSerial, err := findIssuedName(ctx, sa.dbMap, reverseFQDN(testCert.DNSNames[0]))
@@ -2022,7 +2022,7 @@ func TestRevokeCertificate(t *testing.T) {
 
 	status, err := sa.GetRevocationStatus(ctx, &sapb.Serial{Serial: serial})
 	test.AssertNotError(t, err, "GetRevocationStatus failed")
-	test.AssertEquals(t, status.Status, core.RevocationStatusGood)
+	test.AssertEquals(t, status.Status, core.RevocationStatusUnknown)
 
 	fc.Add(1 * time.Hour)
 
@@ -3187,7 +3187,7 @@ func TestGetRevokedCertsByShard(t *testing.T) {
 	status, err := sa.GetRevocationStatus(
 		ctx, &sapb.Serial{Serial: core.SerialToString(eeCert.SerialNumber)})
 	test.AssertNotError(t, err, "GetRevocationStatus failed")
-	test.AssertEquals(t, status.Status, core.RevocationStatusGood)
+	test.AssertEquals(t, status.Status, core.RevocationStatusUnknown)
 
 	// Here's a little helper func we'll use to call GetRevokedCertsByShard and count
 	// how many results it returned.

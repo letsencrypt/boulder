@@ -298,10 +298,9 @@ func (ssa *SQLStorageAuthorityRO) GetCertificateStatus(ctx context.Context, req 
 // current validity.
 //
 // If the certificate appears in the revokedCertificates table, it returns
-// RevocationStatusRevoked. If the certificate does not appear in the
-// revokedCertificates table but does appear in the serials table, it returns
-// RevocationStatusGood. If the certificate does not appear in the serials
-// table, it returns error NotFound.
+// RevocationStatusRevoked. If the certificate does not appear in that table,
+// it returns RevocationStatusUnknown (because it could be _either_ a serial
+// that was never issued _or_ a serial that was issued but not revoked).
 func (ssa *SQLStorageAuthorityRO) GetRevocationStatus(ctx context.Context, req *sapb.Serial) (*sapb.RevocationStatus, error) {
 	if req.Serial == "" {
 		return nil, errIncompleteRequest
@@ -318,15 +317,7 @@ func (ssa *SQLStorageAuthorityRO) GetRevocationStatus(ctx context.Context, req *
 		req.Serial,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		// The revokedCertificates table only holds revoked certificates, so serials
-		// that aren't found are considered to be not revoked. Double check that the
-		// serial exists at all before asserting that it's good.
-		_, err := ssa.GetSerialMetadata(ctx, req)
-		if err != nil {
-			// GetSerialMetadata handles returning NotFound if appropriate.
-			return nil, err
-		}
-		return &sapb.RevocationStatus{Status: core.RevocationStatusGood}, nil
+		return &sapb.RevocationStatus{Status: core.RevocationStatusUnknown}, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("retrieving revoked certificate row: %w", err)
 	}
