@@ -213,8 +213,19 @@ func (mc mtcaConfig) template() (*x509.Certificate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid tlog-prefix url: %w", err)
 	}
-	if prefixUrl.Scheme != "https" {
-		return nil, fmt.Errorf("tlog-prefix must be an https:// url, got %q", prefixUrl.Scheme)
+	if prefixUrl.Scheme != "https" && prefixUrl.Scheme != "http" {
+		return nil, fmt.Errorf("tlog-prefix must be an https:// or http:// url, got %q", prefixUrl.Scheme)
+	}
+	pathComponents := strings.Split(prefixUrl.Path, "/")
+	if pathComponents[len(pathComponents)-1] != mc.CertProfile.MTCAID {
+		// The CA prefix URL ends with the CA's OID (but not any log number).
+		// https://c2sp.org/mtc-tlog@v0.2.0#serving-issuance-logs
+		// Each log's prefix URLs are determined by concatenating the log
+		// number, encoded as an ASCII decimal integer with no additional
+		// leading zeros, to each CA prefix URL:
+		//
+		// <CA prefix URL>/<log number>
+		return nil, fmt.Errorf("last component of tlog-prefix must be %q", mc.CertProfile.MTCAID)
 	}
 	tlogPrefixExtn, err := tlogPrefixExtension(mc.CertProfile.TlogPrefix)
 	if err != nil {
