@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/mod/sumdb/tlog"
 
 	"github.com/letsencrypt/boulder/bs3/bs3test"
+	"github.com/letsencrypt/boulder/trees"
 	"github.com/letsencrypt/boulder/trees/entry"
 	"github.com/letsencrypt/boulder/trees/pubkey"
 	"github.com/letsencrypt/boulder/trees/subtree"
@@ -100,7 +102,7 @@ func testPubkey() *pubkey.MTCPublicKey {
 	return testPubkey
 }
 
-// appendEntries appends test entries and test pubkeys [start, end] to `f`,
+// appendEntries appends test entries and test pubkeys [start, end) to `f`,
 // flushing every `flushEvery` appends and once at the end.
 func appendEntries(t *testing.T, f *Frontier, fs3 *bs3test.FakeS3, start, end int, prefix string, flushEvery int) {
 	t.Helper()
@@ -109,7 +111,7 @@ func appendEntries(t *testing.T, f *Frontier, fs3 *bs3test.FakeS3, start, end in
 	testPubkey := testPubkey()
 
 	for i := start; i < end; i++ {
-		err := f.AppendEntry(testEntry(i), testPubkey)
+		_, err := f.AppendEntry(testEntry(i), testPubkey)
 		if err != nil {
 			t.Fatalf("AppendEntry(%d): %s", i, err)
 		}
@@ -148,6 +150,27 @@ func parseEntries(t *testing.T, body []byte) [][]byte {
 		out = append(out, mtcleBytes)
 	}
 	return out
+}
+
+// TestBundleCoords checks the bundle index and width at the boundaries of a
+// full bundle and for a partial bundle.
+func TestBundleCoords(t *testing.T) {
+	for _, tc := range []struct {
+		index, treeSize int64
+		expectN         int64
+		expectW         int
+	}{
+		{0, 1, 0, 1},
+		{255, 256, 0, 256},
+		{255, 300, 0, 256},
+		{256, 300, 1, 44},
+		{511, 512, 1, 256},
+	} {
+		got := bundleCoords(entryTilesLayer, tc.index, tc.treeSize)
+		if got.N != tc.expectN || got.W != tc.expectW {
+			t.Errorf("bundleCoords(%d, %d) = N %d W %d, want N %d W %d", tc.index, tc.treeSize, got.N, got.W, tc.expectN, tc.expectW)
+		}
+	}
 }
 
 func TestGetTile(t *testing.T) {
@@ -405,6 +428,41 @@ func TestLoadEmptyTree(t *testing.T) {
 	}
 }
 
+func TestLoadInvalidTreeSize(t *testing.T) {
+	// We check -256 because at multiples of 256 we don't load any tiles. Since we're testing
+	// for an error, we want to make sure it's not masked by a different error.
+	for _, size := range []int64{-1, -256, trees.MaxSize + 1} {
+		_, err := LoadFrontier(t.Context(), bs3test.New(), size, "")
+		if err == nil || !strings.Contains(err.Error(), "invalid tree size") {
+			t.Errorf("LoadFrontier(%d): got %v, want \"invalid tree size\" error", size, err)
+		}
+	}
+}
+
+// TestAppendToFullTree checks that Frontier errors once it hits trees.MaxSize.
+func TestAppendToFullTree(t *testing.T) {
+	mtcpk := testPubkey()
+
+	// Fake up an almost full Frontier.
+	f := &Frontier{treeSize: trees.MaxSize - 1}
+	_, err := f.AppendEntry(testEntry(0), mtcpk)
+	if err != nil {
+		t.Fatalf("AppendEntry to tree of size %d: %s", int64(trees.MaxSize-1), err)
+	}
+	if f.TreeSize() != trees.MaxSize {
+		t.Fatalf("TreeSize: got %d, want %d", f.TreeSize(), int64(trees.MaxSize))
+	}
+
+	want := f.Clone()
+	_, err = f.AppendEntry(testEntry(1), mtcpk)
+	if err == nil {
+		t.Errorf("AppendEntry to full tree: got nil, want error")
+	}
+	if !reflect.DeepEqual(f, want) {
+		t.Errorf("AppendEntry to full tree changed the Frontier")
+	}
+}
+
 // TestAppendMaxSizeEntry checks that a 65535-byte MTCLogEntry can be written.
 func TestAppendMaxSizeEntry(t *testing.T) {
 	body := append([]byte{0x00, 0x00, 0x00, 0x01}, bytes.Repeat([]byte{'v'}, 0xFFFF-4)...)
@@ -416,7 +474,7 @@ func TestAppendMaxSizeEntry(t *testing.T) {
 	mtcpk := testPubkey()
 
 	f := &Frontier{}
-	err = f.AppendEntry(mtcle, mtcpk)
+	_, err = f.AppendEntry(mtcle, mtcpk)
 	if err != nil {
 		t.Fatalf("AppendEntry(65535-byte entry): %s", err)
 	}
@@ -469,7 +527,7 @@ func TestRootHash(t *testing.T) {
 		mtcpk := testPubkey
 		leafHashes = append(leafHashes, tlog.RecordHash(testEntryBody(i)))
 
-		err := f.AppendEntry(mtcle, mtcpk)
+		_, err := f.AppendEntry(mtcle, mtcpk)
 		if err != nil {
 			t.Fatalf("AppendEntry(%d): %s", i, err)
 		}
@@ -510,7 +568,7 @@ func TestClone(t *testing.T) {
 	// fullHashesTiles, fullEntryTiles, and fullPubkeyTiles.
 	frontier := &Frontier{}
 	for i := range 260 {
-		err := frontier.AppendEntry(testEntry(i), testPubkey)
+		_, err := frontier.AppendEntry(testEntry(i), testPubkey)
 		if err != nil {
 			t.Fatalf("AppendEntry(%d): %s", i, err)
 		}
@@ -528,7 +586,7 @@ func TestClone(t *testing.T) {
 	// Add another full tile's worth of entries.
 	const growTo = 520
 	for i := clonedAt; i < growTo; i++ {
-		err := candidate.AppendEntry(testEntry(int(i)), testPubkey)
+		_, err := candidate.AppendEntry(testEntry(int(i)), testPubkey)
 		if err != nil {
 			t.Fatalf("AppendEntry(%d) to clone: %s", i, err)
 		}
@@ -546,7 +604,7 @@ func TestClone(t *testing.T) {
 
 	// Append the same entries to the original and check for equality.
 	for i := clonedAt; i < growTo; i++ {
-		err := frontier.AppendEntry(testEntry(int(i)), testPubkey)
+		_, err := frontier.AppendEntry(testEntry(int(i)), testPubkey)
 		if err != nil {
 			t.Fatalf("AppendEntry(%d) to original: %s", i, err)
 		}
@@ -570,7 +628,7 @@ func TestClone(t *testing.T) {
 	}
 }
 
-const testPrefix = "44947.4.1/44"
+const testPrefix = "44947.4.1/3"
 
 // publishedTree appends n null entries to an empty log in fs3 and publishes
 // it, returning the resulting tree.
@@ -578,7 +636,7 @@ func publishedTree(t *testing.T, fs3 *bs3test.FakeS3, n int64) tlog.Tree {
 	t.Helper()
 	f := &Frontier{}
 	for range n {
-		err := f.AppendEntry(&entry.MTCLogEntry{}, &pubkey.MTCPublicKey{})
+		_, err := f.AppendEntry(&entry.MTCLogEntry{}, &pubkey.MTCPublicKey{})
 		if err != nil {
 			t.Fatalf("AppendEntry: %s", err)
 		}

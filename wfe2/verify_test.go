@@ -6,6 +6,7 @@ import (
 	"crypto/dsa"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"errors"
 	"fmt"
@@ -33,21 +34,10 @@ import (
 // sigAlgForKey uses `signatureAlgorithmForKey` but fails immediately using the
 // testing object if the sig alg is unknown.
 func sigAlgForKey(t *testing.T, key any) jose.SignatureAlgorithm {
-	var sigAlg jose.SignatureAlgorithm
-	var err error
-	// Gracefully handle the case where a non-pointer public key is given where
-	// sigAlgorithmForKey always wants a pointer. It may be tempting to try and do
-	// `sigAlgorithmForKey(&jose.JSONWebKey{Key: &key})` without a type switch but this produces
-	// `*interface {}` and not the desired `*rsa.PublicKey` or `*ecdsa.PublicKey`.
-	switch k := key.(type) {
-	case rsa.PublicKey:
-		sigAlg, err = sigAlgorithmForKey(&jose.JSONWebKey{Key: &k})
-	case ecdsa.PublicKey:
-		sigAlg, err = sigAlgorithmForKey(&jose.JSONWebKey{Key: &k})
-	default:
-		sigAlg, err = sigAlgorithmForKey(&jose.JSONWebKey{Key: k})
+	sigAlg, err := sigAlgorithmForKey(&jose.JSONWebKey{Key: key})
+	if err != nil {
+		t.Fatalf("Error getting signature algorithm for key %#v: %s", key, err)
 	}
-	test.Assert(t, err == nil, fmt.Sprintf("Error getting signature algorithm for key %#v", key))
 	return sigAlg
 }
 
@@ -55,26 +45,13 @@ func sigAlgForKey(t *testing.T, key any) jose.SignatureAlgorithm {
 // Only ECDSA and RSA private keys are supported.
 func keyAlgForKey(t *testing.T, key any) string {
 	switch key.(type) {
-	case *rsa.PrivateKey, rsa.PrivateKey:
+	case *rsa.PrivateKey:
 		return "RSA"
-	case *ecdsa.PrivateKey, ecdsa.PrivateKey:
+	case *ecdsa.PrivateKey:
 		return "ECDSA"
 	}
 	t.Fatalf("Can't figure out keyAlgForKey: %#v", key)
 	return ""
-}
-
-// pubKeyForKey returns the public key of an RSA/ECDSA private key provided as
-// argument.
-func pubKeyForKey(t *testing.T, privKey any) any {
-	switch k := privKey.(type) {
-	case *rsa.PrivateKey:
-		return k.PublicKey
-	case *ecdsa.PrivateKey:
-		return k.PublicKey
-	}
-	t.Fatalf("Unable to get public key for private key %#v", privKey)
-	return nil
 }
 
 // requestSigner offers methods to sign requests that will be accepted by a
@@ -90,18 +67,14 @@ type requestSigner struct {
 // are set based on the additional arguments. A computed JWS, the corresponding
 // embedded JWK and the JWS in serialized string form are returned.
 func (rs requestSigner) embeddedJWK(
-	privateKey any,
+	privateKey crypto.Signer,
 	url string,
 	req string) (*jose.JSONWebSignature, *jose.JSONWebKey, string) {
 	// if no key is provided default to test1KeyPrivatePEM
-	var publicKey any
 	if privateKey == nil {
-		signer := loadKey(rs.t, []byte(test1KeyPrivatePEM))
-		privateKey = signer
-		publicKey = signer.Public()
-	} else {
-		publicKey = pubKeyForKey(rs.t, privateKey)
+		privateKey = loadKey(rs.t, []byte(test1KeyPrivatePEM))
 	}
+	publicKey := privateKey.Public()
 
 	signerKey := jose.SigningKey{
 		Key:       privateKey,
@@ -137,7 +110,7 @@ func (rs requestSigner) embeddedJWK(
 // embedded JWK and the JWS in serialized string form are returned.
 func (rs requestSigner) byKeyID(
 	keyID int64,
-	privateKey any,
+	privateKey crypto.Signer,
 	url string,
 	req string) (*jose.JSONWebSignature, *jose.JSONWebKey, string) {
 	// if no key is provided default to test1KeyPrivatePEM
@@ -263,7 +236,7 @@ func TestCheckAlgorithm(t *testing.T) {
 					},
 				},
 			},
-			"JWK contains unsupported key type (expected RSA, or ECDSA P-256, P-384, or P-521)",
+			"JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, P-521, or ML-DSA-44)",
 		},
 		{
 			jose.JSONWebKey{
@@ -279,7 +252,7 @@ func TestCheckAlgorithm(t *testing.T) {
 					},
 				},
 			},
-			"JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512]",
+			"JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512 ML-DSA-44]",
 		},
 		{
 			jose.JSONWebKey{
@@ -295,7 +268,7 @@ func TestCheckAlgorithm(t *testing.T) {
 					},
 				},
 			},
-			"JWK contains unsupported key type (expected RSA, or ECDSA P-256, P-384, or P-521)",
+			"JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, P-521, or ML-DSA-44)",
 		},
 		{
 			jose.JSONWebKey{
@@ -483,15 +456,15 @@ func TestEnforceJWSAuthType(t *testing.T) {
 	conflictJWSBody := `
 {
   "header": {
-    "alg": "RS256", 
+    "alg": "RS256",
     "jwk": {
-      "e": "AQAB", 
-      "kty": "RSA", 
+      "e": "AQAB",
+      "kty": "RSA",
       "n": "ppbqGaMFnnq9TeMUryR6WW4Lr5WMgp46KlBXZkNaGDNQoifWt6LheeR5j9MgYkIFU7Z8Jw5-bpJzuBeEVwb-yHGh4Umwo_qKtvAJd44iLjBmhBSxq-OSe6P5hX1LGCByEZlYCyoy98zOtio8VK_XyS5VoOXqchCzBXYf32ksVUTrtH1jSlamKHGz0Q0pRKIsA2fLqkE_MD3jP6wUDD6ExMw_tKYLx21lGcK41WSrRpDH-kcZo1QdgCy2ceNzaliBX1eHmKG0-H8tY4tPQudk-oHQmWTdvUIiHO6gSKMGDZNWv6bq74VTCsRfUEAkuWhqUhgRSGzlvlZ24wjHv5Qdlw"
     }
-  }, 
-  "protected": "eyJub25jZSI6ICJibTl1WTJVIiwgInVybCI6ICJodHRwOi8vbG9jYWxob3N0L3Rlc3QiLCAia2lkIjogInRlc3RrZXkifQ", 
-  "payload": "Zm9v", 
+  },
+  "protected": "eyJub25jZSI6ICJibTl1WTJVIiwgInVybCI6ICJodHRwOi8vbG9jYWxob3N0L3Rlc3QiLCAia2lkIjogInRlc3RrZXkifQ",
+  "payload": "Zm9v",
   "signature": "ghTIjrhiRl2pQ09vAkUUBbF5KziJdhzOTB-okM9SPRzU8Hyj0W1H5JA1Zoc-A-LuJGNAtYYHWqMw1SeZbT0l9FHcbMPeWDaJNkHS9jz5_g_Oyol8vcrWur2GDtB2Jgw6APtZKrbuGATbrF7g41Wijk6Kk9GXDoCnlfOQOhHhsrFFcWlCPLG-03TtKD6EBBoVBhmlp8DRLs7YguWRZ6jWNaEX-1WiRntBmhLqoqQFtvZxCBw_PRuaRw_RZBd1x2_BNYqEdOmVNC43UHMSJg3y_3yrPo905ur09aUTscf-C_m4Sa4M0FuDKn3bQ_pFrtz-aCCq6rcTIyxYpDqNvHMT2Q"
 }
 `
@@ -718,6 +691,69 @@ func (rs requestSigner) signExtraHeaders(
 	return parsedJWS, body
 }
 
+func TestValidPOSTURLForwardedHeaders(t *testing.T) {
+	t.Parallel()
+	wfe, _, signer := setupWFE(t)
+
+	testCases := []struct {
+		name      string
+		signedURL string
+		xHost     string
+		xProto    string
+		wantErr   bool
+	}{
+		{
+			name:      "no forwarded headers",
+			signedURL: "http://localhost/test-path",
+		},
+		{
+			name:      "forwarded host only",
+			signedURL: "http://acme.example/test-path",
+			xHost:     "acme.example",
+		},
+		{
+			name:      "forwarded proto only",
+			signedURL: "https://localhost/test-path",
+			xProto:    "https",
+		},
+		{
+			name:      "forwarded host and proto",
+			signedURL: "https://acme.example/test-path",
+			xHost:     "acme.example",
+			xProto:    "https",
+		},
+		{
+			name:      "signed for request host despite forwarded host",
+			signedURL: "http://localhost/test-path",
+			xHost:     "acme.example",
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			jws, _, body := signer.embeddedJWK(nil, tc.signedURL, "")
+			request := makePostRequestWithPath("test-path", body)
+			if tc.xHost != "" {
+				request.Header.Set("X-Forwarded-Host", tc.xHost)
+			}
+			if tc.xProto != "" {
+				request.Header.Set("X-Forwarded-Proto", tc.xProto)
+			}
+
+			err := wfe.validPOSTURL(request, jws.Signatures[0].Header)
+			if tc.wantErr {
+				test.AssertError(t, err, "validPOSTURL succeeded for a mismatched url")
+				test.AssertErrorIs(t, err, berrors.Malformed)
+				return
+			}
+			test.AssertNotError(t, err, "validPOSTURL failed")
+		})
+	}
+}
+
 func TestValidPOSTURL(t *testing.T) {
 	wfe, _, signer := setupWFE(t)
 
@@ -862,7 +898,7 @@ func TestParseJWSRequest(t *testing.T) {
     "alg": "RS256",
     "kid": "unprotected key id"
   },
-  "protected": "eyJub25jZSI6ICJibTl1WTJVIiwgInVybCI6ICJodHRwOi8vbG9jYWxob3N0L3Rlc3QiLCAia2lkIjogInRlc3RrZXkifQ", 
+  "protected": "eyJub25jZSI6ICJibTl1WTJVIiwgInVybCI6ICJodHRwOi8vbG9jYWxob3N0L3Rlc3QiLCAia2lkIjogInRlc3RrZXkifQ",
   "payload": "Zm9v",
   "signature": "PKWWclRsiHF4bm-nmpxDez6Y_3Mdtu263YeYklbGYt1EiMOLiKY_dr_EqhUUKAKEWysFLO-hQLXVU7kVkHeYWQFFOA18oFgcZgkSF2Pr3DNZrVj9e2gl0eZ2i2jk6X5GYPt1lIfok_DrL92wrxEKGcrmxqXXGm0JgP6Al2VGapKZK2HaYbCHoGvtzNmzUX9rC21sKewq5CquJRvTmvQp5bmU7Q9KeafGibFr0jl6IA3W5LBGgf6xftuUtEVEbKmKaKtaG7tXsQH1mIVOPUZZoLWz9sWJSFLmV0QSXm3ZHV0DrOhLfcADbOCoQBMeGdseBQZuUO541A3BEKGv2Aikjw"
 }
@@ -870,7 +906,7 @@ func TestParseJWSRequest(t *testing.T) {
 
 	wrongSignaturesFieldJWSBody := `
 {
-  "protected": "eyJub25jZSI6ICJibTl1WTJVIiwgInVybCI6ICJodHRwOi8vbG9jYWxob3N0L3Rlc3QiLCAia2lkIjogInRlc3RrZXkifQ", 
+  "protected": "eyJub25jZSI6ICJibTl1WTJVIiwgInVybCI6ICJodHRwOi8vbG9jYWxob3N0L3Rlc3QiLCAia2lkIjogInRlc3RrZXkifQ",
   "payload": "Zm9v",
   "signatures": ["PKWWclRsiHF4bm-nmpxDez6Y_3Mdtu263YeYklbGYt1EiMOLiKY_dr_EqhUUKAKEWysFLO-hQLXVU7kVkHeYWQFFOA18oFgcZgkSF2Pr3DNZrVj9e2gl0eZ2i2jk6X5GYPt1lIfok_DrL92wrxEKGcrmxqXXGm0JgP6Al2VGapKZK2HaYbCHoGvtzNmzUX9rC21sKewq5CquJRvTmvQp5bmU7Q9KeafGibFr0jl6IA3W5LBGgf6xftuUtEVEbKmKaKtaG7tXsQH1mIVOPUZZoLWz9sWJSFLmV0QSXm3ZHV0DrOhLfcADbOCoQBMeGdseBQZuUO541A3BEKGv2Aikjw"]
 }
@@ -929,7 +965,7 @@ func TestParseJWSRequest(t *testing.T) {
 			Name:          "JWS with an invalid algorithm",
 			Request:       makePostRequestWithPath("test-path", wrongSignatureTypeJWSBody),
 			WantErrType:   berrors.BadSignatureAlgorithm,
-			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512]",
+			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512 ML-DSA-44]",
 			WantStatType:  "JWSAlgorithmCheckFailed",
 		},
 		{
@@ -1212,6 +1248,12 @@ func TestValidJWSForKey(t *testing.T) {
 	testURL := "http://localhost/test"
 	goodJWS, goodJWK, _ := signer.embeddedJWK(nil, testURL, payload)
 
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating ML-DSA-44 key: %s", err)
+	}
+	goodJWSMLDSA, goodJWKMLDSA, _ := signer.embeddedJWK(mldsaKey, testURL, payload)
+
 	// badSigJWSBody is a JWS that has had the payload changed by 1 byte to break the signature
 	badSigJWSBody := `{"payload":"Zm9x","protected":"eyJhbGciOiJSUzI1NiIsImp3ayI6eyJrdHkiOiJSU0EiLCJuIjoicW5BUkxyVDdYejRnUmNLeUxkeWRtQ3ItZXk5T3VQSW1YNFg0MHRoazNvbjI2RmtNem5SM2ZSanM2NmVMSzdtbVBjQlo2dU9Kc2VVUlU2d0FhWk5tZW1vWXgxZE12cXZXV0l5aVFsZUhTRDdROHZCcmhSNnVJb080akF6SlpSLUNoelp1U0R0N2lITi0zeFVWc3B1NVhHd1hVX01WSlpzaFR3cDRUYUZ4NWVsSElUX09iblR2VE9VM1hoaXNoMDdBYmdaS21Xc1ZiWGg1cy1DcklpY1U0T2V4SlBndW5XWl9ZSkp1ZU9LbVR2bkxsVFY0TXpLUjJvWmxCS1oyN1MwLVNmZFZfUUR4X3lkbGU1b01BeUtWdGxBVjM1Y3lQTUlzWU53Z1VHQkNkWV8yVXppNWVYMGxUYzdNUFJ3ejZxUjFraXAtaTU5VmNHY1VRZ3FIVjZGeXF3IiwiZSI6IkFRQUIifSwia2lkIjoiIiwibm9uY2UiOiJyNHpuenZQQUVwMDlDN1JwZUtYVHhvNkx3SGwxZVBVdmpGeXhOSE1hQnVvIiwidXJsIjoiaHR0cDovL2xvY2FsaG9zdC9hY21lL25ldy1yZWcifQ","signature":"jcTdxSygm_cvD7KbXqsxgnoPApCTSkV4jolToSOd2ciRkg5W7Yl0ZKEEKwOc-dYIbQiwGiDzisyPCicwWsOUA1WSqHylKvZ3nxSMc6KtwJCW2DaOqcf0EEjy5VjiZJUrOt2c-r6b07tbn8sfOJKwlF2lsOeGi4s-rtvvkeQpAU-AWauzl9G4bv2nDUeCviAZjHx_PoUC-f9GmZhYrbDzAvXZ859ktM6RmMeD0OqPN7bhAeju2j9Gl0lnryZMtq2m0J2m1ucenQBL1g4ZkP1JiJvzd2cAz5G7Ftl2YeJJyWhqNd3qq0GVOt1P11s8PTGNaSoM0iR9QfUxT9A6jxARtg"}`
 	badJWS, err := jose.ParseSigned(badSigJWSBody, getSupportedAlgs())
@@ -1251,7 +1293,7 @@ func TestValidJWSForKey(t *testing.T) {
 			JWS:           bJSONWebSignature{wrongAlgJWS},
 			JWK:           goodJWK,
 			WantErrType:   berrors.BadSignatureAlgorithm,
-			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512]",
+			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512 ML-DSA-44]",
 			WantStatType:  "JWSAlgorithmCheckFailed",
 		},
 		{
@@ -1290,6 +1332,11 @@ func TestValidJWSForKey(t *testing.T) {
 			Name: "Good JWS and JWK",
 			JWS:  bJSONWebSignature{goodJWS},
 			JWK:  goodJWK,
+		},
+		{
+			Name: "Good JWS and JWK (MLDSA)",
+			JWS:  bJSONWebSignature{goodJWSMLDSA},
+			JWK:  goodJWKMLDSA,
 		},
 	}
 

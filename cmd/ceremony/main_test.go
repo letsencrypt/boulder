@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
 	"io/fs"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/jmhodges/clock"
 
+	"github.com/letsencrypt/boulder/revocation"
 	"github.com/letsencrypt/boulder/test"
 )
 
@@ -85,14 +89,14 @@ func TestKeyGenConfigValidate(t *testing.T) {
 		{
 			name:          "no key.type",
 			config:        keyGenConfig{},
-			expectedError: "key.type is required",
+			expectedError: "key.type is required and must be one of 'rsa', 'ecdsa', or 'mldsa'",
 		},
 		{
 			name: "bad key.type",
 			config: keyGenConfig{
 				Type: "doop",
 			},
-			expectedError: "key.type can only be 'rsa' or 'ecdsa'",
+			expectedError: "key.type is required and must be one of 'rsa', 'ecdsa', or 'mldsa'",
 		},
 		{
 			name: "bad key.rsa-mod-length",
@@ -109,7 +113,7 @@ func TestKeyGenConfigValidate(t *testing.T) {
 				RSAModLength: 2048,
 				ECDSACurve:   "bad",
 			},
-			expectedError: "if key.type = 'rsa' then key.ecdsa-curve is not used",
+			expectedError: "key.type = rsa must only have key.rsa-mod-length set",
 		},
 		{
 			name: "bad key.ecdsa-curve",
@@ -126,7 +130,80 @@ func TestKeyGenConfigValidate(t *testing.T) {
 				RSAModLength: 2048,
 				ECDSACurve:   "P-256",
 			},
-			expectedError: "if key.type = 'ecdsa' then key.rsa-mod-length is not used",
+			expectedError: "key.type = ecdsa must only have key.ecdsa-curve set",
+		},
+		{
+			name: "key.type is ecdsa but key.mldsa-parameter-set is present",
+			config: keyGenConfig{
+				Type:              "ecdsa",
+				ECDSACurve:        "P-256",
+				MLDSAParameterSet: "ML-DSA-44",
+			},
+			expectedError: "key.type = ecdsa must only have key.ecdsa-curve set",
+		},
+		{
+			name: "key.type is rsa but key.mldsa-parameter-set is present",
+			config: keyGenConfig{
+				Type:              "rsa",
+				RSAModLength:      2048,
+				MLDSAParameterSet: "ML-DSA-44",
+			},
+			expectedError: "key.type = rsa must only have key.rsa-mod-length set",
+		},
+		{
+			name: "bad key.mldsa-parameter-set",
+			config: keyGenConfig{
+				Type:              "mldsa",
+				MLDSAParameterSet: "ML-DSA-1337",
+			},
+			expectedError: "key.mldsa-parameter-set can only be 'ML-DSA-44' or 'ML-DSA-87'",
+		},
+		{
+			name: "missing key.mldsa-parameter-set",
+			config: keyGenConfig{
+				Type: "mldsa",
+			},
+			expectedError: "key.mldsa-parameter-set can only be 'ML-DSA-44' or 'ML-DSA-87'",
+		},
+		{
+			name: "disallowed key.mldsa-parameter-set",
+			config: keyGenConfig{
+				Type:              "mldsa",
+				MLDSAParameterSet: "ML-DSA-65",
+			},
+			expectedError: "key.mldsa-parameter-set can only be 'ML-DSA-44' or 'ML-DSA-87'",
+		},
+		{
+			name: "key.type is mldsa but key.rsa-mod-length is present",
+			config: keyGenConfig{
+				Type:              "mldsa",
+				MLDSAParameterSet: "ML-DSA-44",
+				RSAModLength:      2048,
+			},
+			expectedError: "key.type = mldsa must only have key.mldsa-parameter-set set",
+		},
+		{
+			name: "key.type is mldsa but key.ecdsa-curve is present",
+			config: keyGenConfig{
+				Type:              "mldsa",
+				MLDSAParameterSet: "ML-DSA-44",
+				ECDSACurve:        "P-256",
+			},
+			expectedError: "key.type = mldsa must only have key.mldsa-parameter-set set",
+		},
+		{
+			name: "good ML-DSA-44 config",
+			config: keyGenConfig{
+				Type:              "mldsa",
+				MLDSAParameterSet: "ML-DSA-44",
+			},
+		},
+		{
+			name: "good ML-DSA-87 config",
+			config: keyGenConfig{
+				Type:              "mldsa",
+				MLDSAParameterSet: "ML-DSA-87",
+			},
 		},
 		{
 			name: "good rsa config",
@@ -183,7 +260,21 @@ func TestRootConfigValidate(t *testing.T) {
 					StoreLabel: "label",
 				},
 			},
-			expectedError: "key.type is required",
+			expectedError: "key.type is required and must be one of 'rsa', 'ecdsa', or 'mldsa'",
+		},
+		{
+			name: "mldsa key",
+			config: rootConfig{
+				PKCS11: PKCS11KeyGenConfig{
+					Module:     "module",
+					StoreLabel: "label",
+				},
+				Key: keyGenConfig{
+					Type:              "mldsa",
+					MLDSAParameterSet: "ML-DSA-44",
+				},
+			},
+			expectedError: "key.type 'mldsa' is not yet supported for root ceremonies",
 		},
 		{
 			name: "no outputs.public-key-path",
@@ -928,7 +1019,7 @@ func TestKeyConfigValidate(t *testing.T) {
 					StoreLabel: "label",
 				},
 			},
-			expectedError: "key.type is required",
+			expectedError: "key.type is required and must be one of 'rsa', 'ecdsa', or 'mldsa'",
 		},
 		{
 			name: "no outputs.public-key-path",
@@ -963,6 +1054,26 @@ func TestKeyConfigValidate(t *testing.T) {
 					PKCS11ConfigPath: "path.json",
 				},
 			},
+		},
+		{
+			name: "mldsa key",
+			config: keyConfig{
+				PKCS11: PKCS11KeyGenConfig{
+					Module:     "module",
+					StoreLabel: "label",
+				},
+				Key: keyGenConfig{
+					Type:              "mldsa",
+					MLDSAParameterSet: "ML-DSA-44",
+				},
+				Outputs: struct {
+					PublicKeyPath    string `yaml:"public-key-path"`
+					PKCS11ConfigPath string `yaml:"pkcs11-config-path"`
+				}{
+					PublicKeyPath: "path",
+				},
+			},
+			expectedError: "key.type 'mldsa' is not yet supported for standalone key ceremonies",
 		},
 	}
 	for _, tc := range cases {
@@ -1308,4 +1419,125 @@ func TestPostIssuanceLinting(t *testing.T) {
 	test.AssertNotError(t, err, "unable to parse DER bytes")
 	err = postIssuanceLinting(parsedCert, nil, nil, nil)
 	test.AssertNotError(t, err, "should not have errored")
+}
+
+func TestCRLCeremony(t *testing.T) {
+	tmpdir, err := os.MkdirTemp("", "crltest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(tmpdir) })
+
+	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	template := &x509.Certificate{
+		PublicKey:             issuerKey.Public(),
+		Subject:               pkix.Name{CommonName: "example"},
+		NotBefore:             time.Date(2023, 1, 1, 1, 1, 1, 0, time.UTC),
+		NotAfter:              time.Date(2028, 1, 1, 1, 1, 1, 0, time.UTC),
+		KeyUsage:              x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLen:            1,
+		MaxPathLenZero:        false,
+	}
+	issuerCert, err := x509.CreateCertificate(rand.Reader, template, template, issuerKey.Public(), issuerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	err = pem.Encode(&buf, &pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: issuerCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Note: we only write one certificate, which is both the CRL signer and the certificate to be revoked.
+	err = os.WriteFile(path.Join(tmpdir, "issuer.cert.pem"), buf.Bytes(), os.FileMode(0644))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	config := fmt.Appendf(nil, `
+ceremony-type: crl
+pkcs11:
+  module: unused
+  pin: unused
+  signing-key-slot: 23
+  signing-key-label: unused
+inputs:
+  issuer-certificate-path: %s/issuer.cert.pem
+outputs:
+  crl-path: %s/crl-out.pem
+crl-profile:
+  this-update: 2026-09-23 18:00:00
+  next-update: 2026-12-23 23:59:59
+  number: 7654
+  revoked-certificates:
+  - certificate-path: %s/issuer.cert.pem
+    revocation-date: 2026-09-23 16:00:00
+    revocation-reason: superseded
+skip-lints:
+  # This lint thinks these CRLs contain Subscriber certs and enforces the wrong limit.
+  - e_crl_next_update_invalid
+`, tmpdir, tmpdir, tmpdir)
+	t.Logf("%s", config)
+
+	oldOpenSigner := openSigner
+	t.Cleanup(func() {
+		openSigner = oldOpenSigner
+	})
+
+	openSigner = func(cfg PKCS11SigningConfig, pubKey crypto.PublicKey) (crypto.Signer, *hsmRandReader, error) {
+		return issuerKey, nil, nil
+	}
+
+	err = crlCeremony(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile(path.Join(tmpdir, "crl-out.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	block, _ := pem.Decode(b)
+	if block == nil {
+		t.Fatal("failed to parse CRL PEM")
+	}
+
+	list, err := x509.ParseRevocationList(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(list.RevokedCertificateEntries) != 1 {
+		t.Fatalf("expected 1 entry in CRL, got %d", len(list.RevokedCertificateEntries))
+	}
+
+	entry := list.RevokedCertificateEntries[0]
+	if entry.ReasonCode != int(revocation.Superseded) {
+		t.Errorf("expected revocation reasonCode %d, got %d", revocation.Superseded, entry.ReasonCode)
+	}
+
+	issuerCertParsed, err := x509.ParseCertificate(issuerCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.SerialNumber.Cmp(issuerCertParsed.SerialNumber) != 0 {
+		t.Errorf("CRL entry 0: got serialNumber %x, want %x", issuerCertParsed.SerialNumber, entry.SerialNumber)
+	}
+
+	expectedRevocationTime := time.Date(2026, 9, 23, 16, 00, 00, 0, time.UTC)
+	if !entry.RevocationTime.Equal(expectedRevocationTime) {
+		t.Errorf("CRL entry 0: got revocationTime %s, want %s",
+			entry.RevocationTime, expectedRevocationTime)
+	}
 }

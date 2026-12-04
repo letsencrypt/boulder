@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -52,6 +54,7 @@ import (
 	"github.com/letsencrypt/boulder/metrics"
 	"github.com/letsencrypt/boulder/mocks"
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
+	mtcbpb "github.com/letsencrypt/boulder/mtcb/proto"
 	"github.com/letsencrypt/boulder/policy"
 	pubpb "github.com/letsencrypt/boulder/publisher/proto"
 	rapb "github.com/letsencrypt/boulder/ra/proto"
@@ -62,6 +65,7 @@ import (
 	"github.com/letsencrypt/boulder/test"
 	isa "github.com/letsencrypt/boulder/test/inmem/sa"
 	"github.com/letsencrypt/boulder/test/vars"
+	"github.com/letsencrypt/boulder/trees/proof"
 	"github.com/letsencrypt/boulder/va"
 	vapb "github.com/letsencrypt/boulder/va/proto"
 )
@@ -364,6 +368,12 @@ func initAuthorities(t *testing.T) (*DummyValidationAuthority, sapb.StorageAutho
 	testKeyPolicy, err := goodkey.NewPolicy(nil, nil)
 	test.AssertNotError(t, err, "making keypolicy")
 
+	testKeyPolicies := KeyPolicies{
+		Account: testKeyPolicy,
+		CA:      testKeyPolicy,
+		MTCA:    testKeyPolicy,
+	}
+
 	profiles, err := NewValidationProfiles("test", map[string]*ValidationProfileConfig{
 		"test": {
 			PendingAuthzLifetime: config.Duration{Duration: 7 * 24 * time.Hour},
@@ -379,8 +389,8 @@ func initAuthorities(t *testing.T) (*DummyValidationAuthority, sapb.StorageAutho
 
 	ra := NewRegistrationAuthorityImpl(
 		fc, log, stats,
-		1, testKeyPolicy, limiter, txnBuilder,
-		profiles, nil, 5*time.Minute, ctp, nil, profileToMTCA)
+		1, testKeyPolicies, limiter, txnBuilder,
+		profiles, nil, 5*time.Minute, ctp, nil, profileToMTCA, nil)
 	ra.SA = sa
 	ra.VA = va
 	ra.CA = ca
@@ -460,6 +470,141 @@ func TestNewRegistrationBadKey(t *testing.T) {
 	}
 	_, err = ra.NewRegistration(ctx, input)
 	test.AssertError(t, err, "Should have rejected authorization with short key")
+}
+
+// mockSAEchoesRegistration accepts any NewRegistration or
+// UpdateRegistrationKey call and returns a Registration with the provided key.
+type mockSAEchoesRegistration struct {
+	sapb.StorageAuthorityClient
+}
+
+func (sa *mockSAEchoesRegistration) NewRegistration(_ context.Context, in *corepb.Registration, _ ...grpc.CallOption) (*corepb.Registration, error) {
+	return &corepb.Registration{Id: 1, Key: in.Key}, nil
+}
+
+func (sa *mockSAEchoesRegistration) UpdateRegistrationKey(_ context.Context, in *sapb.UpdateRegistrationKeyRequest, _ ...grpc.CallOption) (*corepb.Registration, error) {
+	return &corepb.Registration{Id: in.RegistrationID, Key: in.Jwk}, nil
+}
+
+func TestAccountKeyPolicy(t *testing.T) {
+	_, _, ra, _, _, _, cleanUp := initAuthorities(t)
+	defer cleanUp()
+	ra.SA = &mockSAEchoesRegistration{}
+
+	rsaJWK, err := AccountKeyA.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshaling RSA JWK: %s", err)
+	}
+	mldsaKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating ML-DSA-44 key: %s", err)
+	}
+	mldsaJWK, err := (&jose.JSONWebKey{Key: mldsaKey.Public()}).MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshaling ML-DSA-44 JWK: %s", err)
+	}
+
+	withMLDSA := goodkey.LetsEncryptCPS()
+	withMLDSA.MLDSA44 = true
+
+	notBlocked := func(context.Context, []byte) (bool, error) { return false, nil }
+	blocked := func(context.Context, []byte) (bool, error) { return true, nil }
+	lookupFails := func(context.Context, []byte) (bool, error) {
+		return false, errors.New("blocklist lookup failed")
+	}
+
+	testCases := []struct {
+		name        string
+		allowedKeys *goodkey.AllowedKeys
+		blockedFunc goodkey.BlockedKeyCheckFunc
+		jwk         []byte
+		// wantBadKey causes the test to check for BadPublicKey.
+		wantBadKey bool
+		// wantOtherErr causes the test to check for a non-nil error that is not a BadPublicKey.
+		wantOtherErr bool
+		wantDetail   string
+	}{
+		{
+			name:        "RSA allowed",
+			blockedFunc: notBlocked,
+			jwk:         rsaJWK,
+		},
+		{
+			name:        "blocked key",
+			blockedFunc: blocked,
+			jwk:         rsaJWK,
+			wantBadKey:  true,
+			wantDetail:  "public key is forbidden",
+		},
+		{
+			name:         "blocklist lookup failure is not a bad key",
+			blockedFunc:  lookupFails,
+			jwk:          rsaJWK,
+			wantOtherErr: true,
+			wantDetail:   "blocklist lookup failed",
+		},
+		{
+			name:        "ML-DSA-44 rejected by default policy",
+			blockedFunc: notBlocked,
+			jwk:         mldsaJWK,
+			wantBadKey:  true,
+		},
+		{
+			name:        "ML-DSA-44 allowed when enabled",
+			allowedKeys: &withMLDSA,
+			blockedFunc: notBlocked,
+			jwk:         mldsaJWK,
+		},
+	}
+
+	for _, tc := range testCases {
+		policy, err := goodkey.NewPolicy(&goodkey.Config{AllowedKeys: tc.allowedKeys}, tc.blockedFunc)
+		if err != nil {
+			t.Fatalf("creating key policy: %s", err)
+		}
+		ra.keyPolicies.Account = policy
+
+		calls := map[string]func() (*corepb.Registration, error){
+			"NewRegistration": func() (*corepb.Registration, error) {
+				return ra.NewRegistration(ctx, &corepb.Registration{Key: tc.jwk})
+			},
+			"UpdateRegistrationKey": func() (*corepb.Registration, error) {
+				return ra.UpdateRegistrationKey(ctx, &rapb.UpdateRegistrationKeyRequest{
+					RegistrationID: 1,
+					Jwk:            tc.jwk,
+				})
+			},
+		}
+		for method, call := range calls {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				res, err := call()
+				switch {
+				case tc.wantBadKey:
+					if !errors.Is(err, berrors.BadPublicKey) {
+						t.Fatalf("got error %v, want BadPublicKey", err)
+					}
+				case tc.wantOtherErr:
+					if err == nil {
+						t.Fatal("got success, want an error")
+					}
+					if errors.Is(err, berrors.BadPublicKey) {
+						t.Fatalf("got BadPublicKey (%s), want a different error", err)
+					}
+				default:
+					if err != nil {
+						t.Fatalf("got error %s, want success", err)
+					}
+					if !bytes.Equal(res.Key, tc.jwk) {
+						t.Errorf("returned key: got %s, want %s", res.Key, tc.jwk)
+					}
+					return
+				}
+				if !strings.Contains(err.Error(), tc.wantDetail) {
+					t.Errorf("got error %q, want it to contain %q", err, tc.wantDetail)
+				}
+			})
+		}
+	}
 }
 
 func TestPerformValidationExpired(t *testing.T) {
@@ -568,8 +713,8 @@ func TestPerformValidationSuccess(t *testing.T) {
 		test.AssertEquals(t, authzPB.Challenges[challIdx].Type, vaRequest.Challenge.Type)
 		test.AssertEquals(t, authzPB.Challenges[challIdx].Token, vaRequest.Challenge.Token)
 
-		// Sleep so the RA has a chance to write to the SA
-		time.Sleep(100 * time.Millisecond)
+		// Wait for the RA to write to the SA.
+		ra.drainWG.Wait()
 
 		dbAuthzPB := getAuthorization(t, authzPB.Id, sa)
 		t.Log("dbAuthz:", dbAuthzPB)
@@ -784,8 +929,8 @@ func TestPerformValidationVAError(t *testing.T) {
 	test.AssertEquals(t, authzPB.Challenges[challIdx].Type, vaRequest.Challenge.Type)
 	test.AssertEquals(t, authzPB.Challenges[challIdx].Token, vaRequest.Challenge.Token)
 
-	// Sleep so the RA has a chance to write to the SA
-	time.Sleep(100 * time.Millisecond)
+	// Wait for the RA to write to the SA.
+	ra.drainWG.Wait()
 
 	dbAuthzPB := getAuthorization(t, authzPB.Id, sa)
 	t.Log("dbAuthz:", dbAuthzPB)
@@ -3349,6 +3494,200 @@ func TestIssueCertificateOuter(t *testing.T) {
 	}
 }
 
+type mockSAWithFinalizeMTC struct {
+	sapb.StorageAuthorityClient
+
+	storage struct {
+		orderID         int64
+		mtcLogID        string
+		mtcSerialNumber uint64
+		mtcSubtreeID    int64
+	}
+}
+
+func (sa *mockSAWithFinalizeMTC) FinalizeMTCOrder(_ context.Context, req *sapb.FinalizeMTCOrderRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	sa.storage.orderID = req.Id
+	sa.storage.mtcLogID = req.MtcLogID
+	sa.storage.mtcSerialNumber = req.MtcSerialNumber
+	sa.storage.mtcSubtreeID = req.MtcSubtreeID
+	return &emptypb.Empty{}, nil
+}
+
+// mockMTCA always returns fixed values in response to Issue()
+type mockMTCA struct{}
+
+func (mtca mockMTCA) Issue(_ context.Context, req *mtcapb.IssueRequest, _ ...grpc.CallOption) (*mtcapb.IssueResponse, error) {
+	return &mtcapb.IssueResponse{
+		MtcLogID:        "44947.4.1.0.3",
+		MtcSerialNumber: 56,
+		MtcSubtreeID:    34,
+	}, nil
+}
+
+func TestIssueMTC(t *testing.T) {
+	_, _, ra, _, fc, registration, cleanup := initAuthorities(t)
+	defer cleanup()
+	mockSA := &mockSAWithFinalizeMTC{}
+	ra.SA = mockSA
+	ra.profileToMTCA["mtcshortlived"] = mockMTCA{}
+
+	// Create a pubkey to issue for
+	testKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	test.AssertNotError(t, err, "generating test key")
+	testKeyBytes, err := x509.MarshalPKIXPublicKey(testKey.Public())
+	test.AssertNotError(t, err, "marshaling test key")
+
+	order := &corepb.Order{
+		Id:                     1234,
+		RegistrationID:         registration.Id,
+		Expires:                timestamppb.New(fc.Now().Add(24 * time.Hour)),
+		Identifiers:            []*corepb.Identifier{identifier.NewDNS("example.com").ToProto()},
+		CertificateProfileName: "mtcshortlived",
+	}
+
+	err = ra.issueMTC(t.Context(), order, testKeyBytes, core.NewToken())
+	if err != nil {
+		t.Fatalf("issuing MTC: %s", err)
+	}
+
+	if mockSA.storage.orderID != 1234 {
+		t.Errorf("orderID: got %d, want %d", mockSA.storage.orderID, 1234)
+	}
+	if mockSA.storage.mtcLogID != "44947.4.1.0.3" {
+		t.Errorf("mtcLogID: got %q, want %q", mockSA.storage.mtcLogID, "44947.4.1.0.3")
+	}
+	if mockSA.storage.mtcSerialNumber != 56 {
+		t.Errorf("mtcSerialNumber: got %d, want %d", mockSA.storage.mtcSerialNumber, 56)
+	}
+	if mockSA.storage.mtcSubtreeID != 34 {
+		t.Errorf("mtcSubtreeID: got %d, want %d", mockSA.storage.mtcSubtreeID, 34)
+	}
+}
+
+// mockSAWithGetOrder returns a fixed order in response to GetOrder().
+type mockSAWithGetOrder struct {
+	sapb.StorageAuthorityClient
+	order *corepb.Order
+}
+
+func (sa *mockSAWithGetOrder) GetOrder(_ context.Context, _ *sapb.OrderRequest, _ ...grpc.CallOption) (*corepb.Order, error) {
+	return proto.Clone(sa.order).(*corepb.Order), nil
+}
+
+// mockMTCBStandaloneReady returns a fixed value in response to StandaloneReady()
+// and records whether it was called.
+type mockMTCBStandaloneReady struct {
+	mtcbpb.MTCBClient
+	ready  bool
+	called bool
+}
+
+func (mtcb *mockMTCBStandaloneReady) StandaloneReady(_ context.Context, _ *mtcbpb.StandaloneReadyRequest, _ ...grpc.CallOption) (*mtcbpb.StandaloneReadyResponse, error) {
+	mtcb.called = true
+	return &mtcbpb.StandaloneReadyResponse{Ready: mtcb.ready}, nil
+}
+
+func TestGetOrder(t *testing.T) {
+	testCases := []struct {
+		name           string
+		order          *corepb.Order
+		mtcbReady      bool
+		wantStatus     core.AcmeStatus
+		wantMTCACalled bool
+	}{
+		{
+			name: "non-MTC order, not processing",
+			order: &corepb.Order{
+				Status:                 string(core.StatusReady),
+				CertificateProfileName: "test",
+			},
+			wantStatus: core.StatusReady,
+		},
+		{
+			name: "non-MTC order, processing, no serial",
+			order: &corepb.Order{
+				Status:                 string(core.StatusProcessing),
+				CertificateProfileName: "test",
+			},
+			wantStatus: core.StatusProcessing,
+		},
+		{
+			name: "non-MTC order, processing, with serial",
+			order: &corepb.Order{
+				Status:                 string(core.StatusProcessing),
+				CertificateProfileName: "test",
+				CertificateSerial:      "abcd",
+			},
+			wantStatus: core.StatusProcessing,
+		},
+		{
+			name: "MTC order, not processing",
+			order: &corepb.Order{
+				Status:                 string(core.StatusReady),
+				CertificateProfileName: "mtcshortlived",
+			},
+			wantStatus: core.StatusReady,
+		},
+		{
+			name: "MTC order, processing, not yet sequenced",
+			order: &corepb.Order{
+				Status:                 string(core.StatusProcessing),
+				CertificateProfileName: "mtcshortlived",
+			},
+			mtcbReady:  true,
+			wantStatus: core.StatusProcessing,
+		},
+		{
+			name: "MTC order, processing, sequenced, not ready",
+			order: &corepb.Order{
+				Status:                 string(core.StatusProcessing),
+				CertificateProfileName: "mtcshortlived",
+				MtcLogID:               "44947.4.1.0.3",
+				MtcSerialNumber:        56,
+				MtcSubtreeID:           34,
+			},
+			wantStatus:     core.StatusProcessing,
+			wantMTCACalled: true,
+		},
+		{
+			name: "MTC order, processing, sequenced, ready",
+			order: &corepb.Order{
+				Status:                 string(core.StatusProcessing),
+				CertificateProfileName: "mtcshortlived",
+				MtcLogID:               "44947.4.1.0.3",
+				MtcSerialNumber:        56,
+				MtcSubtreeID:           34,
+			},
+			mtcbReady:      true,
+			wantStatus:     core.StatusValid,
+			wantMTCACalled: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, ra, _, _, _, cleanup := initAuthorities(t)
+			defer cleanup()
+
+			ra.profiles.byName["mtcshortlived"] = &validationProfile{mtc: true}
+			mockMTCB := &mockMTCBStandaloneReady{ready: tc.mtcbReady}
+			ra.mtcb = mockMTCB
+			ra.SA = &mockSAWithGetOrder{order: tc.order}
+
+			got, err := ra.GetOrder(t.Context(), &rapb.GetOrderRequest{OrderID: 1234})
+			if err != nil {
+				t.Fatalf("GetOrder: %s", err)
+			}
+			if got.Status != string(tc.wantStatus) {
+				t.Errorf("Status = %q, want %q", got.Status, tc.wantStatus)
+			}
+			if mockMTCB.called != tc.wantMTCACalled {
+				t.Errorf("MTCA StandaloneReady called = %t, want %t", mockMTCB.called, tc.wantMTCACalled)
+			}
+		})
+	}
+}
+
 func TestNewOrderMaxNames(t *testing.T) {
 	_, _, ra, _, _, _, cleanUp := initAuthorities(t)
 	defer cleanUp()
@@ -3656,6 +3995,175 @@ func TestRevokeCertByApplicant_Controller(t *testing.T) {
 	})
 	test.AssertNotError(t, err, "should have succeeded")
 	test.AssertEquals(t, mockSA.revoked[core.SerialToString(cert.SerialNumber)].RevokedReason, int64(revocation.CessationOfOperation))
+}
+
+// mockMTCBGetMetadata is a mock mtcbpb.MTCBClient that knows about a single
+// entry, identified by log ID and serial, and reports that RegistrationID 456
+// issued it. For any other request it returns an error.
+type mockMTCBGetMetadata struct {
+	mtcbpb.MTCBClient
+	knownLogID  string
+	knownSerial uint64
+}
+
+func (mtcb *mockMTCBGetMetadata) GetMetadata(_ context.Context, req *mtcbpb.MetadataRequest, _ ...grpc.CallOption) (*mtcbpb.Metadata, error) {
+	if req.MtcLogID != mtcb.knownLogID || req.MtcSerialNumber != mtcb.knownSerial {
+		return nil, fmt.Errorf("unknown MTC entry %d in log %q", req.MtcSerialNumber, req.MtcLogID)
+	}
+	return &mtcbpb.Metadata{RegistrationID: 456}, nil
+}
+
+func TestGetIssuedRegID(t *testing.T) {
+	t.Parallel()
+
+	knownSerial := big.NewInt(0).SetBytes([]byte{0x7f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17})
+	mockSA := newMockSARevocation(&x509.Certificate{SerialNumber: knownSerial})
+
+	// The mockSA doesn't know this serial and will error.
+	unknownSerial := big.NewInt(0).SetBytes([]byte{0x7f, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1})
+
+	// Log number 3, index 56.
+	knownMTCSerial := big.NewInt(3<<48 | 56)
+	mockMTCB := &mockMTCBGetMetadata{knownLogID: "44947.4.1.0.3", knownSerial: knownMTCSerial.Uint64()}
+
+	// The mockMTCB doesn't know this serial and will error. Log number 3, index 57.
+	unknownMTCSerial := big.NewInt(3<<48 | 57)
+
+	// Build an MTC Issuer field. encoding/asn1 doesn't support RELATIVE-OID as
+	// of Go 1.27, so we hardcode an encoding of 44947.4.1.
+	mtcIssuer := pkix.Name{
+		Names: []pkix.AttributeTypeAndValue{
+			{
+				Type: asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 25, 3}, // id-rdna-trustAnchorID
+				Value: asn1.RawValue{
+					Tag:       13,
+					Bytes:     []byte{0x82, 0xdf, 0x13, 0x04, 0x01},
+					FullBytes: []byte{0x0d, 0x05, 0x82, 0xdf, 0x13, 0x04, 0x01},
+				},
+			},
+		},
+	}
+
+	testCases := []struct {
+		name string
+		cert *x509.Certificate
+
+		wantRegID int64
+		wantErr   bool
+	}{
+		{
+			name:      "non-MTC cert, found in SA",
+			cert:      &x509.Certificate{SerialNumber: knownSerial},
+			wantRegID: 1,
+		},
+		{
+			// The name and serial look like an MTC, but the signature algorithm isn't
+			// the MTC one. This should go to the SA, which doesn't know the serial,
+			// rather than the MTCB, which does.
+			name: "non-MTC cert with MTC-shaped serial and issuer",
+			cert: &x509.Certificate{
+				SerialNumber: knownMTCSerial,
+				Issuer:       mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name:    "non-MTC cert, SA error",
+			cert:    &x509.Certificate{SerialNumber: unknownSerial},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, found in MTCB",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          knownMTCSerial,
+				Issuer:                mtcIssuer,
+			},
+			wantRegID: 456,
+		},
+		{
+			name: "MTC cert, MTCB error",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          unknownMTCSerial,
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, serial too large for uint64",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          big.NewInt(0).Lsh(big.NewInt(1), 64),
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, negative serial",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          big.NewInt(-1),
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, zero log number in serial",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          big.NewInt(56),
+				Issuer:                mtcIssuer,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTC cert, no trust anchor ID in issuer",
+			cert: &x509.Certificate{
+				RawSignatureAlgorithm: proof.SigAlgEncoded(),
+				SerialNumber:          knownMTCSerial,
+				Issuer:                pkix.Name{CommonName: "Not an MTCA"},
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ra := &RegistrationAuthorityImpl{SA: mockSA, mtcb: mockMTCB}
+
+			regID, err := ra.getIssuedRegID(t.Context(), tc.cert)
+
+			if tc.wantErr && err == nil {
+				t.Fatalf("getIssuedRegID(): got %d, want error", regID)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("getIssuedRegID(): got %q, want nil error", err)
+			}
+			if regID != tc.wantRegID {
+				t.Errorf("getIssuedRegID(): got %d, want %d", regID, tc.wantRegID)
+			}
+		})
+	}
+
+	// An RA with no MTCB backend should return an error for an MTC cert, even
+	// one the MTCB would know about.
+	t.Run("MTC cert, no MTCB backend", func(t *testing.T) {
+		t.Parallel()
+
+		ra := &RegistrationAuthorityImpl{SA: mockSA}
+
+		regID, err := ra.getIssuedRegID(t.Context(), &x509.Certificate{
+			RawSignatureAlgorithm: proof.SigAlgEncoded(),
+			SerialNumber:          knownMTCSerial,
+			Issuer:                mtcIssuer,
+		})
+		if err == nil {
+			t.Fatalf("getIssuedRegID(): got %d, want error", regID)
+		}
+	})
 }
 
 // mockSARecordAuthzRevocation is a mock sapb.StorageAuthorityClient that simply
@@ -4250,4 +4758,75 @@ func TestAddRateLimitOverride(t *testing.T) {
 	test.AssertEquals(t, mockSA.inserted.Override.Period.AsDuration(), ov.Override.Period.AsDuration())
 	test.AssertEquals(t, mockSA.inserted.Override.Count, ov.Override.Count)
 	test.AssertEquals(t, mockSA.inserted.Override.Burst, ov.Override.Burst)
+}
+
+// mockMTCBGetStandalone returns some fixed values in response to
+// GetStandalone()
+type mockMTCBGetStandalone struct {
+	mtcbpb.MTCBClient
+}
+
+var errMockMTCBError error = errors.New("mock error")
+
+// GetStandalone in this mock always returns the same palindromic nonsense bytes
+// of primes, unless the request is for MtcSerialNumber 666, in which case an
+// empty StandaloneResponse and a mock error are returned; or Serial 667, in
+// which case an empty StandaloneResponse and a nil error are returned (which
+// would be abnormal MTCB behavior).
+func (mtcb *mockMTCBGetStandalone) GetStandalone(_ context.Context, req *mtcbpb.StandaloneRequest, _ ...grpc.CallOption) (*mtcbpb.StandaloneResponse, error) {
+	if req.MtcSerialNumber == 666 {
+		return &mtcbpb.StandaloneResponse{}, errMockMTCBError
+	}
+	if req.MtcSerialNumber == 667 {
+		// return an empty response and nil error, which would be a weird thing
+		return &mtcbpb.StandaloneResponse{}, nil
+	}
+	return &mtcbpb.StandaloneResponse{CertDER: []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2}}, nil
+}
+
+func TestGetStandalone(t *testing.T) {
+	_, _, ra, _, _, _, cleanup := initAuthorities(t)
+	defer cleanup()
+
+	// test error when the RA has no MTCB backend
+	_, err := ra.GetStandalone(ctx, &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3, MtcSubtreeID: 3})
+	test.AssertError(t, err, "expected failure")
+	test.AssertContains(t, err.Error(), "no MTCB backend")
+
+	mockMTCB := &mockMTCBGetStandalone{}
+	ra.mtcb = mockMTCB
+
+	testCases := []struct {
+		Name        string
+		Request     *rapb.StandaloneRequest
+		ExpectError error
+	}{
+		{
+			Name:        "Send Incomplete gRPC",
+			Request:     &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3},
+			ExpectError: errIncompleteGRPCRequest,
+		},
+		{
+			Name:        "Expect Mock Error",
+			Request:     &rapb.StandaloneRequest{MtcLogID: "6", MtcSerialNumber: 666, MtcSubtreeID: 3},
+			ExpectError: errMockMTCBError,
+		},
+		{
+			Name:        "Expect Incomplete gRPC",
+			Request:     &rapb.StandaloneRequest{MtcLogID: "9", MtcSerialNumber: 667, MtcSubtreeID: 3},
+			ExpectError: errIncompleteGRPCResponse,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			_, err := ra.GetStandalone(ctx, tc.Request)
+			test.AssertDeepEquals(t, err, tc.ExpectError)
+		})
+	}
+
+	// finally test a non-error case
+	resp, err := ra.GetStandalone(ctx, &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3, MtcSubtreeID: 3})
+	test.AssertNotError(t, err, "expected success")
+	test.AssertDeepEquals(t, resp.CertDER, []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2})
 }

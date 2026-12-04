@@ -184,7 +184,6 @@ func (bkr *badKeyRevoker) markRowChecked(ctx context.Context, unchecked unchecke
 func (bkr *badKeyRevoker) revokeCerts(ctx context.Context, certs []unrevokedCertificate) error {
 	for _, cert := range certs {
 		_, err := bkr.raClient.AdministrativelyRevokeCertificate(ctx, &rapb.AdministrativelyRevokeCertificateRequest{
-			Cert:      cert.DER,
 			Serial:    cert.Serial,
 			Code:      int64(revocation.KeyCompromise),
 			AdminName: "bad-key-revoker",
@@ -365,7 +364,7 @@ func main() {
 		Help: "A counter of certificates associated with rows in blockedKeys that have been revoked",
 	})
 
-	dbMap, err := sa.InitWrappedDb(config.BadKeyRevoker.DB, stats, logger)
+	dbMap, err := sa.InitDBWithSATables(config.BadKeyRevoker.DB, stats, logger)
 	cmd.FailOnError(err, "While initializing dbMap")
 
 	tlsConfig, err := config.BadKeyRevoker.TLS.Load(stats)

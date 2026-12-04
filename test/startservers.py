@@ -23,6 +23,10 @@ SERVICES = [
         8023, 9499, 'rva.boulder',
         ('./bin/boulder', 'remoteva', '--config', os.path.join(config_dir, 'remoteva-c.json'), '--addr', ':9499', '--debug-addr', ':8023'),
         None),
+    Service('remoteva-d',
+        8027, 9500, 'rva.boulder',
+        ('./bin/boulder', 'remoteva', '--config', os.path.join(config_dir, 'remoteva-d.json'), '--addr', ':9500', '--debug-addr', ':8027'),
+        None),
     Service('boulder-sa-1',
         8003, 9395, 'sa.boulder',
         ('./bin/boulder', 'boulder-sa', '--config', os.path.join(config_dir, 'sa.json'), '--addr', ':9395', '--debug-addr', ':8003'),
@@ -139,6 +143,18 @@ SERVICES = [
     Service('log-validator',
         8016, None, None,
         ('./bin/boulder', 'log-validator', '--config', os.path.join(config_dir, 'log-validator.json'), '--debug-addr', ':8016'),
+        None),
+    Service('boulder-mtca-1',
+        8010, 9396, 'mtca.boulder',
+        ('./bin/boulder', 'boulder-mtca', '--config', os.path.join(config_dir, 'mtca.json'), '--addr', ':9396', '--debug-addr', ':8010', '-init-log-for-test'),
+        None),
+    Service('boulder-mtpublisher-1',
+        8025, None, None,
+        ('./bin/boulder', 'boulder-mtpublisher', '--config', os.path.join(config_dir, 'mtpublisher.json'), '--debug-addr', ':8025'),
+        None),
+    Service('boulder-mtcb',
+        8026, 9398, 'mtcb.boulder',
+        ('./bin/boulder', 'boulder-mtcb', '--config', os.path.join(config_dir, 'mtcb.json'), '--addr', ':9398', '--debug-addr', ':8026'),
         None),
 ]
 
@@ -285,7 +301,8 @@ def startChallSrv():
         '--management', ':8055',
         '--http01', '64.112.117.122:80',
         '-https01', '64.112.117.122:443',
-        '--tlsalpn01', '64.112.117.134:443'])
+        '--tlsalpn01', '64.112.117.134:443',
+        '--ech-public-name', 'ech-public.example'])
     # Wait for the chall-test-srv management port.
     if not waitport(8055, ' '.join(challSrvProcess.args)):
         return False

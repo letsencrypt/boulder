@@ -13,8 +13,6 @@ import (
 	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"github.com/jmhodges/clock"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/filters"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -182,7 +180,6 @@ func (sb *serverBuilder) Build(tlsConfig *tls.Config, statsRegistry prometheus.R
 		grpc.Creds(creds),
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
 		grpc.ChainStreamInterceptor(streamInterceptors...),
-		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithFilter(filters.Not(filters.HealthCheck())))),
 	}
 	if sb.cfg.MaxConnectionAge.Duration > 0 {
 		options = append(options,
@@ -275,8 +272,8 @@ func (sb *serverBuilder) initLongRunningCheck(shutdownCtx context.Context, servi
 		}
 
 		if next != healthpb.HealthCheckResponse_SERVING {
-			sb.logger.Warningf("transitioning overall health from %q to %q, due to: %s", last, next, err)
-			sb.logger.Warningf("transitioning health of %q from %q to %q, due to: %s", service, last, next, err)
+			sb.logger.Warningf("transitioning overall health from %q to %q, due to health check returning: %s", last, next, err)
+			sb.logger.Warningf("transitioning health of %q from %q to %q, due to health check returning: %s", service, last, next, err)
 		} else {
 			sb.logger.Infof("transitioning overall health from %q to %q", last, next)
 			sb.logger.Infof("transitioning health of %q from %q to %q", service, last, next)

@@ -505,9 +505,8 @@ func (c *certChecker) checkCert(ctx context.Context, cert *corepb.Certificate) (
 	}
 
 	// Check the cert has the correct key usage extensions
-	serverAndClient := slices.Equal(parsedCert.ExtKeyUsage, []zX509.ExtKeyUsage{zX509.ExtKeyUsageServerAuth, zX509.ExtKeyUsageClientAuth})
 	serverOnly := slices.Equal(parsedCert.ExtKeyUsage, []zX509.ExtKeyUsage{zX509.ExtKeyUsageServerAuth})
-	if !(serverAndClient || serverOnly) {
+	if !serverOnly {
 		problems = append(problems, "Certificate has incorrect key usage extensions")
 	}
 
@@ -717,7 +716,7 @@ func main() {
 	kp, err := sagoodkey.NewPolicy(&config.CertChecker.GoodKey, nil)
 	cmd.FailOnError(err, "Unable to create key policy")
 
-	saDbMap, err := sa.InitWrappedDb(config.CertChecker.DB, prometheus.DefaultRegisterer, logger)
+	saDbMap, err := sa.InitDBWithSATables(config.CertChecker.DB, prometheus.DefaultRegisterer, logger)
 	cmd.FailOnError(err, "While initializing dbMap")
 
 	pa, err := policy.New(config.PA.Identifiers, config.PA.Challenges, logger)

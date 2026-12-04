@@ -31,7 +31,15 @@
 			"reasonNameOne": "test/reasonName-ident-policy.yaml",
 			"reasonNameTwo": "test/reasonName-ident-policy.yaml"
 		},
-		"goodkey": {},
+		"goodkeys": {
+			"Account": {},
+			"CA": {},
+			"MTCA": {
+				"AllowedKeys": {
+					"MLDSA44": true
+				}
+			}
+		},
 		"finalizeTimeout": "30s",
 		"issuerCerts": [
 			"test/certs/webpki/int-rsa-a.cert.pem",
@@ -99,6 +107,16 @@
 				"noWaitForReady": false,
 				"hostOverride": "mtca.boulder"
 			}
+		},
+		"mtcbService": {
+			"dnsAuthority": "consul.service.consul",
+			"srvLookup": {
+				"service": "mtcb",
+				"domain": "service.consul"
+			},
+			"timeout": "20s",
+			"noWaitForReady": true,
+			"hostOverride": "mtcb.boulder"
 		},
 		"vaService": {
 			"dnsAuthority": "consul.service.consul",

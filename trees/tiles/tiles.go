@@ -35,6 +35,7 @@ import (
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/mod/sumdb/tlog"
 
+	"github.com/letsencrypt/boulder/trees"
 	"github.com/letsencrypt/boulder/trees/entry"
 	"github.com/letsencrypt/boulder/trees/pubkey"
 	"github.com/letsencrypt/boulder/trees/subtree"
@@ -108,7 +109,7 @@ type Frontier struct {
 	fullEntryTiles  []*entryTile
 	fullPubkeyTiles []*pubkeyTile
 
-	// treeSize is the current size of the tree.
+	// treeSize is the current size of the tree. Guaranteed to be <= trees.MaxSize.
 	treeSize int64
 }
 
@@ -228,8 +229,8 @@ func (pk *pubkeyTile) append(val []byte) {
 //
 // Succeeds only if all the frontier tiles for that tree size exist in storage.
 func LoadFrontier(ctx context.Context, s3c simpleS3Reader, treeSize int64, prefix string) (*Frontier, error) {
-	if treeSize == 0 {
-		return nil, fmt.Errorf("can't load an empty tree")
+	if !(0 < treeSize && treeSize <= trees.MaxSize) {
+		return nil, fmt.Errorf("invalid tree size: %d", treeSize)
 	}
 
 	entryCoords := tlog.Tile{
@@ -340,6 +341,8 @@ func LoadFrontier(ctx context.Context, s3c simpleS3Reader, treeSize int64, prefi
 }
 
 // TreeSize returns the current tree size.
+//
+// The return value is guaranteed to be non-negative and at most trees.MaxSize.
 func (f *Frontier) TreeSize() int64 {
 	return f.treeSize
 }
@@ -392,11 +395,15 @@ func (f *Frontier) RootHash() tlog.Hash {
 }
 
 // AppendEntry appends a single MTCLogEntry to the entries tile and a
-// corresponding hash to the level-0 hashes tile, updating any higher
-// levels as needed.
+// corresponding hash to the level-0 hashes tile, updating any higher levels as
+// needed. It returns an index in the Frontier tree where the entry will go, or
+// an error.
 //
 // On error, the Frontier is unchanged.
-func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublicKey) error {
+func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublicKey) (int64, error) {
+	if f.treeSize >= trees.MaxSize {
+		return 0, fmt.Errorf("tree is full")
+	}
 	// First time appending to a zero Frontier, initialize it.
 	if f.entryTile == nil {
 		f.entryTile = &entryTile{
@@ -414,7 +421,7 @@ func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublic
 
 	mtcleBytes, err := mtcle.Marshal()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	mtcleBuilder := cryptobyte.NewBuilder(nil)
@@ -423,14 +430,14 @@ func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublic
 	})
 	entryBytes, err := mtcleBuilder.Bytes()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	f.entryTile.append(entryBytes)
 
 	mtcpkBytes, err := mtcpk.Marshal()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	mtcpkBuilder := cryptobyte.NewBuilder(nil)
@@ -439,7 +446,7 @@ func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublic
 	})
 	pubkeyBytes, err := mtcpkBuilder.Bytes()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	f.pubkeyTile.append(pubkeyBytes)
@@ -472,9 +479,13 @@ func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublic
 	// Add the corresponding hash to level 0 (leaf hashes).
 	f.appendHash(tlog.RecordHash(mtcleBytes), 0)
 
+	// with all append operations successful, the entry's index is the
+	// frontier's tree size *before* increment
+	entryIndex := f.treeSize
+
 	f.treeSize++
 
-	return nil
+	return entryIndex, nil
 }
 
 // appendHash appends a single hash to the given level, updating any levels
@@ -809,6 +820,34 @@ func (r *TileReader) ReadTiles(tiles []tlog.Tile) ([][]byte, error) {
 // SaveTiles is a no-op.
 func (r *TileReader) SaveTiles([]tlog.Tile, [][]byte) {}
 
+// bundleCoords returns the coordinates of the bundle on layer holding the entry
+// at index in a log of treeSize entries, partial if the bundle is not yet full.
+func bundleCoords(layer int, index, treeSize int64) tlog.Tile {
+	bundle := index / 256
+	return tlog.Tile{
+		L: layer,
+		N: bundle,
+		W: int(min(int64(256), treeSize-bundle*256)),
+	}
+}
+
+// ReadBundles reads the entry bundle and the pubkey bundle holding the entry at
+// index from a log of treeSize entries.
+func ReadBundles(ctx context.Context, s3c simpleS3Reader, index, treeSize int64, prefix string) ([]byte, []byte, error) {
+	if index < 0 || index >= treeSize {
+		return nil, nil, fmt.Errorf("invalid entry index %d for tree size %d", index, treeSize)
+	}
+	entries, err := getTile(ctx, s3c, bundleCoords(entryTilesLayer, index, treeSize), prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	pubkeys, err := getTile(ctx, s3c, bundleCoords(pubkeyTilesLayer, index, treeSize), prefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	return entries, pubkeys, nil
+}
+
 // EntriesForPackage reads the entries in [start, end) from their stored entry
 // bundle, returning them unparsed in the wire form a tlog-mirror entry package
 // requires, each entry with a big-endian uint16 length prefix.
@@ -822,11 +861,7 @@ func EntriesForPackage(ctx context.Context, s3c simpleS3Reader, start, end, tree
 	if (end-1)/256 != bundle {
 		return nil, fmt.Errorf("entry interval [%d, %d) spans multiple bundles", start, end)
 	}
-	coords := tlog.Tile{
-		L: -1, // entries layer is represented as -1.
-		N: bundle,
-		W: int(min(int64(256), treeSize-bundle*256)),
-	}
+	coords := bundleCoords(entryTilesLayer, start, treeSize)
 
 	body, err := getTile(ctx, s3c, coords, prefix)
 	if err != nil {

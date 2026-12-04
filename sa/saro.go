@@ -234,7 +234,7 @@ func (ssa *SQLStorageAuthorityRO) GetCertificate(ctx context.Context, req *sapb.
 		return nil, errIncompleteRequest
 	}
 	if !core.ValidSerial(req.Serial) {
-		return nil, fmt.Errorf("invalid certificate serial %s", req.Serial)
+		return nil, berrors.NotFoundError("invalid certificate serial %s", req.Serial)
 	}
 
 	cert, err := SelectCertificate(ctx, ssa.dbReadOnlyMap, req.Serial)
@@ -600,7 +600,10 @@ func (ssa *SQLStorageAuthorityRO) GetOrderAuthorizations(ctx context.Context, re
 		return nil, errIncompleteRequest
 	}
 
-	om, err := ssa.dbReadOnlyMap.Get(ctx, &orderModel{}, req.Id)
+	var authzIDsPacked []byte
+	err := ssa.dbReadOnlyMap.SelectOne(ctx, &authzIDsPacked,
+		`SELECT authzs FROM orders WHERE id = ?`,
+		req.Id)
 	// Nonexistent orders should return no error, with an empty list of authorizations
 	if errors.Is(err, sql.ErrNoRows) {
 		return &sapb.Authorizations{}, nil
@@ -609,17 +612,17 @@ func (ssa *SQLStorageAuthorityRO) GetOrderAuthorizations(ctx context.Context, re
 		return nil, err
 	}
 
-	order, err := modelToOrder(om.(*orderModel))
+	authzIDs, err := unpackAuthzIDs(authzIDsPacked)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(order.V2Authorizations) == 0 {
+	if len(authzIDs) == 0 {
 		return nil, fmt.Errorf("invalid order: no authorization IDs")
 	}
 
 	// Fetch the fully-hydrated Authorization objects and return them.
-	authzs, err := ssa.getAuthorizationsByID(ctx, order.V2Authorizations)
+	authzs, err := ssa.getAuthorizationsByID(ctx, authzIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -882,7 +885,10 @@ func (ssa *SQLStorageAuthorityRO) GetRevokedCertsByShard(req *sapb.GetRevokedCer
 func (ssa *SQLStorageAuthorityRO) Health(ctx context.Context) error {
 	err := ssa.dbReadOnlyMap.SelectOne(ctx, new(int), "SELECT 1")
 	if err != nil {
-		return err
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("querying read database: context deadline exceeded")
+		}
+		return fmt.Errorf("querying read database: %s", err)
 	}
 	return nil
 }

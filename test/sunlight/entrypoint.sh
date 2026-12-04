@@ -1,20 +1,20 @@
 #!/bin/sh
 set -eu
 
+# SUNLIGHT_CONFIG is the sunlight config file, whose checkpoints path names
+# this mirror's lock database. The two dev mirrors share the data volume.
+: "${SUNLIGHT_CONFIG:?SUNLIGHT_CONFIG must be set}"
+CHECKPOINTS="$(sed -n 's/^checkpoints: //p' "$SUNLIGHT_CONFIG")"
+
 until [ -f /boulder/test/certs/sunlight/seed.bin ] &&
       [ -f /boulder/test/certs/sunlight/mtc-logs.txt ]; do
   echo "waiting for generated keys and log list"
   sleep 1
 done
 
-if [ ! -f /sunlight-data/checkpoints.db ]; then
-  sqlite3 /sunlight-data/checkpoints.db \
+if [ ! -f "$CHECKPOINTS" ]; then
+  sqlite3 "$CHECKPOINTS" \
     "CREATE TABLE checkpoints (logID BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT"
 fi
 
-# "The inception date is the only date on which Sunlight will create the log if
-# it doesn't exist yet", so stamp the current date for the first boot.
-sed "s/@INCEPTION@/$(date +%Y-%m-%d)/" /boulder/test/sunlight/sunlight.yaml \
-  > /tmp/sunlight.yaml
-
-exec sunlight -c /tmp/sunlight.yaml
+exec sunlight -c "$SUNLIGHT_CONFIG"

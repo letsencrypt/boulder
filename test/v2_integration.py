@@ -148,7 +148,7 @@ def test_http_challenge_broken_redirect():
         redirect)
 
     # Expect the specialized error message
-    expectedError = "64.112.117.122: Fetching {0}: Invalid host in redirect target \"{1}.well-known\". Check webserver config for missing '/' in redirect target.".format(redirect, d)
+    expectedError = "64.112.117.122: Fetching {0}: invalid host in redirect target \"{1}.well-known\": check webserver config for missing '/' in redirect target".format(redirect, d)
 
     # NOTE(@cpu): Can't use chisel2.expect_problem here because it doesn't let
     # us interrogate the detail message easily.
@@ -772,8 +772,8 @@ def test_http_multiva_threshold_pass():
 
     # Configure a guestlist that will pass the multiVA threshold test by
     # allowing the primary VA at some, but not all, remotes.
-    # In particular, remoteva-c is missing.
-    guestlist = {"boulder": 1, "remoteva-a": 1, "remoteva-b": 1}
+    # In particular, remoteva-a is missing.
+    guestlist = {"boulder": 1, "remoteva-b": 1, "remoteva-c": 1, "remoteva-d": 1}
 
     hostname, cleanup = multiva_setup(client, guestlist)
 
@@ -789,7 +789,7 @@ def test_http_multiva_primary_fail_remote_pass():
 
     # Configure a guestlist that will fail the primary VA check but allow all of
     # the remote VAs.
-    guestlist = {"boulder": 0, "remoteva-a": 1, "remoteva-b": 1}
+    guestlist = {"boulder": 0, "remoteva-a": 1, "remoteva-b": 1, "remoteva-c": 1, "remoteva-d": 1}
 
     hostname, cleanup = multiva_setup(client, guestlist)
 

@@ -41,12 +41,15 @@ import (
 	blog "github.com/letsencrypt/boulder/log"
 	"github.com/letsencrypt/boulder/metrics"
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
+	mtcbpb "github.com/letsencrypt/boulder/mtcb/proto"
 	"github.com/letsencrypt/boulder/probs"
 	pubpb "github.com/letsencrypt/boulder/publisher/proto"
 	rapb "github.com/letsencrypt/boulder/ra/proto"
 	"github.com/letsencrypt/boulder/ratelimits"
 	"github.com/letsencrypt/boulder/revocation"
 	sapb "github.com/letsencrypt/boulder/sa/proto"
+	"github.com/letsencrypt/boulder/trees/mtx509"
+	"github.com/letsencrypt/boulder/trees/proof"
 	"github.com/letsencrypt/boulder/va"
 	vapb "github.com/letsencrypt/boulder/va/proto"
 
@@ -64,6 +67,12 @@ var (
 	caaRecheckDuration = -7 * time.Hour
 )
 
+type KeyPolicies struct {
+	Account goodkey.KeyPolicy
+	CA      goodkey.KeyPolicy
+	MTCA    goodkey.KeyPolicy
+}
+
 // RegistrationAuthorityImpl defines an RA.
 //
 // NOTE: All of the fields in RegistrationAuthorityImpl need to be
@@ -77,10 +86,11 @@ type RegistrationAuthorityImpl struct {
 	PA            core.PolicyAuthority
 	publisher     pubpb.PublisherClient
 	profileToMTCA map[string]mtcapb.MTCAClient
+	mtcb          mtcbpb.MTCBClient
 
 	clk               clock.Clock
 	log               blog.Logger
-	keyPolicy         goodkey.KeyPolicy
+	keyPolicies       KeyPolicies
 	profiles          *validationProfiles
 	maxContactsPerReg int
 	limiter           *ratelimits.Limiter
@@ -120,7 +130,7 @@ func NewRegistrationAuthorityImpl(
 	logger blog.Logger,
 	stats prometheus.Registerer,
 	maxContactsPerReg int,
-	keyPolicy goodkey.KeyPolicy,
+	keyPolicies KeyPolicies,
 	limiter *ratelimits.Limiter,
 	txnBuilder *ratelimits.TransactionBuilder,
 	profiles *validationProfiles,
@@ -129,6 +139,7 @@ func NewRegistrationAuthorityImpl(
 	ctp *ctpolicy.CTPolicy,
 	issuers []*issuance.Certificate,
 	profileToMTCA map[string]mtcapb.MTCAClient,
+	mtcb mtcbpb.MTCBClient,
 ) *RegistrationAuthorityImpl {
 	ctpolicyResults := promauto.With(stats).NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -214,10 +225,11 @@ func NewRegistrationAuthorityImpl(
 		log:                     logger,
 		profiles:                profiles,
 		maxContactsPerReg:       maxContactsPerReg,
-		keyPolicy:               keyPolicy,
+		keyPolicies:             keyPolicies,
 		limiter:                 limiter,
 		txnBuilder:              txnBuilder,
 		publisher:               pubc,
+		mtcb:                    mtcb,
 		profileToMTCA:           profileToMTCA,
 		finalizeTimeout:         finalizeTimeout,
 		ctpolicy:                ctp,
@@ -498,9 +510,12 @@ func (ra *RegistrationAuthorityImpl) NewRegistration(ctx context.Context, reques
 	if err != nil {
 		return nil, berrors.InternalServerError("failed to unmarshal account key: %s", err.Error())
 	}
-	err = ra.keyPolicy.GoodKey(ctx, key.Key)
+	err = ra.keyPolicies.Account.GoodKey(ctx, key.Key)
 	if err != nil {
-		return nil, berrors.MalformedError("invalid public key: %s", err.Error())
+		if errors.Is(err, goodkey.ErrBadKey) {
+			return nil, berrors.BadPublicKeyError("invalid account key: %s", err.Error())
+		}
+		return nil, err
 	}
 
 	// Don't populate ID or CreatedAt because those will be set by the SA.
@@ -972,6 +987,7 @@ func (ra *RegistrationAuthorityImpl) issueMTC(
 	ctx context.Context,
 	order *corepb.Order,
 	subjectPublicKeyInfo []byte,
+	eventID string,
 ) error {
 	profileName := ra.profileName(order)
 	mtca := ra.profileToMTCA[profileName]
@@ -980,16 +996,27 @@ func (ra *RegistrationAuthorityImpl) issueMTC(
 	}
 
 	resp, err := mtca.Issue(ctx, &mtcapb.IssueRequest{
-		Pubkey:      subjectPublicKeyInfo,
-		Identifiers: order.Identifiers,
-		Profile:     profileName,
+		RegistrationID: order.RegistrationID,
+		Pubkey:         subjectPublicKeyInfo,
+		Identifiers:    order.Identifiers,
+		Profile:        profileName,
+		EventID:        eventID,
 	})
-
 	if err != nil {
 		return fmt.Errorf("issuing MTC: %s", err)
 	}
 
-	ra.log.Infof("issued MTC from %s: %d", resp.MtcLogID, resp.MtcEntryIndex)
+	_, err = ra.SA.FinalizeMTCOrder(ctx, &sapb.FinalizeMTCOrderRequest{
+		Id:              order.Id,
+		MtcLogID:        resp.MtcLogID,
+		MtcSerialNumber: resp.MtcSerialNumber,
+		MtcSubtreeID:    resp.MtcSubtreeID,
+	})
+	if err != nil {
+		return fmt.Errorf("finalizing MTC order: %s", err)
+	}
+
+	ra.log.Infof("issued MTC from %s: %d, eventID: %s", resp.MtcLogID, resp.MtcSerialNumber, eventID)
 	return nil
 }
 
@@ -1062,7 +1089,14 @@ func (ra *RegistrationAuthorityImpl) validateFinalizeRequest(
 		)
 	}
 
-	err = csrlib.VerifyCSR(ctx, csr, &ra.keyPolicy, ra.PA)
+	var kp goodkey.KeyPolicy
+	if ra.isMTC(req.Order) {
+		kp = ra.keyPolicies.MTCA
+	} else {
+		kp = ra.keyPolicies.CA
+	}
+
+	err = csrlib.VerifyCSR(ctx, csr, &kp, ra.PA)
 	if err != nil {
 		// VerifyCSR returns berror instances that can be passed through as-is
 		// without wrapping.
@@ -1168,9 +1202,9 @@ func (ra *RegistrationAuthorityImpl) issueCertificateOuter(
 	}
 
 	if ra.isMTC(order) {
-		err := ra.issueMTC(ctx, order, csr.RawSubjectPublicKeyInfo)
+		err := ra.issueMTC(ctx, order, csr.RawSubjectPublicKeyInfo, logEvent.ID)
 		if err != nil {
-			ra.failOrder(ctx, order, web.ProblemDetailsForError(err, "Error finalizing order"))
+			ra.failOrder(ctx, order, web.ProblemDetailsForError(err, "Error issuing MTC"))
 			return nil, err
 		}
 
@@ -1181,7 +1215,7 @@ func (ra *RegistrationAuthorityImpl) issueCertificateOuter(
 	// Step 3: Issue the Certificate
 	profileName := ra.profileName(order)
 	cert, err := ra.issueCertificateInner(
-		ctx, csr, authzs, isRenewal, profileName, accountID(order.RegistrationID), orderID(order.Id))
+		ctx, csr, authzs, isRenewal, profileName, accountID(order.RegistrationID), orderID(order.Id), logEvent.ID)
 
 	// Step 4: Fail the order if necessary, and update metrics and log fields
 	var result string
@@ -1273,7 +1307,8 @@ func (ra *RegistrationAuthorityImpl) issueCertificateInner(
 	isRenewal bool,
 	profileName string,
 	acctID accountID,
-	oID orderID) (*x509.Certificate, error) {
+	oID orderID,
+	eventID string) (*x509.Certificate, error) {
 	// wrapError adds a prefix to an error. If the error is a boulder error then
 	// the problem detail is updated with the prefix. Otherwise a new error is
 	// returned with the message prefixed using `fmt.Errorf`
@@ -1299,6 +1334,7 @@ func (ra *RegistrationAuthorityImpl) issueCertificateInner(
 		RegistrationID:  int64(acctID),
 		OrderID:         int64(oID),
 		CertProfileName: profileName,
+		EventID:         eventID,
 	}
 
 	resp, err := ra.CA.IssueCertificate(ctx, issueReq)
@@ -1364,6 +1400,19 @@ func (ra *RegistrationAuthorityImpl) GetSCTs(ctx context.Context, sctRequest *ra
 func (ra *RegistrationAuthorityImpl) UpdateRegistrationKey(ctx context.Context, req *rapb.UpdateRegistrationKeyRequest) (*corepb.Registration, error) {
 	if core.IsAnyNilOrZero(req.RegistrationID, req.Jwk) {
 		return nil, errIncompleteGRPCRequest
+	}
+
+	var key jose.JSONWebKey
+	err := key.UnmarshalJSON(req.Jwk)
+	if err != nil {
+		return nil, berrors.InternalServerError("failed to unmarshal account key: %s", err.Error())
+	}
+	err = ra.keyPolicies.Account.GoodKey(ctx, key.Key)
+	if err != nil {
+		if errors.Is(err, goodkey.ErrBadKey) {
+			return nil, berrors.BadPublicKeyError("invalid new public key: %s", err.Error())
+		}
+		return nil, err
 	}
 
 	update, err := ra.SA.UpdateRegistrationKey(ctx, &sapb.UpdateRegistrationKeyRequest{
@@ -1769,12 +1818,12 @@ func (ra *RegistrationAuthorityImpl) RevokeCertByApplicant(ctx context.Context, 
 		ra.log.AuditInfo("Revocation request", logEvent)
 	}()
 
-	metadata, err := ra.SA.GetSerialMetadata(ctx, &sapb.Serial{Serial: serialString})
+	issuedRegID, err := ra.getIssuedRegID(ctx, cert)
 	if err != nil {
 		return nil, err
 	}
 
-	if req.RegID == metadata.RegistrationID {
+	if req.RegID == issuedRegID {
 		// The requester is the original subscriber. They can revoke for any reason.
 		logEvent.Method = "subscriber"
 	} else {
@@ -1826,16 +1875,50 @@ func (ra *RegistrationAuthorityImpl) RevokeCertByApplicant(ctx context.Context, 
 		return nil, err
 	}
 
-	// Asynchronously request to revoke authorizations for identifiers from this
-	// revoked certificate which are held by the RegID from cert metadata,
-	// confirmed above to be different than requester ID.
 	if requestAuthzRevocation {
+		// Asynchronously revoke authorizations for identifiers from this
+		// certificate which are held by the RegID from cert metadata.
 		ra.drainWG.Go(func() {
-			ra.revokeAuthorizations(ctx, cert, metadata.RegistrationID)
+			ra.revokeAuthorizations(ctx, cert, issuedRegID)
 		})
 	}
 
 	return &emptypb.Empty{}, nil
+}
+
+func (ra *RegistrationAuthorityImpl) getIssuedRegID(ctx context.Context, cert *x509.Certificate) (int64, error) {
+	if !bytes.Equal(cert.RawSignatureAlgorithm, proof.SigAlgEncoded()) {
+		metadata, err := ra.SA.GetSerialMetadata(ctx, &sapb.Serial{Serial: core.SerialToString(cert.SerialNumber)})
+		if err != nil {
+			return 0, err
+		}
+		return metadata.RegistrationID, nil
+	}
+
+	if ra.mtcb == nil {
+		return 0, fmt.Errorf("revoking MTC: MTCB backend unavailable")
+	}
+
+	if !cert.SerialNumber.IsUint64() {
+		return 0, fmt.Errorf("MTC certificate had invalid serial number")
+	}
+	serialUint64 := cert.SerialNumber.Uint64()
+	logNumber, _, err := core.DecodeMTCSerial(serialUint64)
+	if err != nil {
+		return 0, fmt.Errorf("decoding MTC serial: %s", err)
+	}
+	mtcaID, err := mtx509.MTCAID(cert.Issuer)
+	if err != nil {
+		return 0, fmt.Errorf("getting issuer MTCAID: %s", err)
+	}
+	metadata, err := ra.mtcb.GetMetadata(ctx, &mtcbpb.MetadataRequest{
+		MtcSerialNumber: serialUint64,
+		MtcLogID:        fmt.Sprintf("%s.0.%d", mtcaID, logNumber),
+	})
+	if err != nil {
+		return 0, err
+	}
+	return metadata.RegistrationID, nil
 }
 
 // crlShard extracts the CRL shard from a certificate's CRLDistributionPoint.
@@ -2022,20 +2105,7 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 	var cert *x509.Certificate
 	var issuerID issuance.NameID
 	var shard int64
-	if req.Cert != nil {
-		// If the incoming request includes a certificate body, just use that and
-		// avoid doing any database queries. This code path is deprecated and will
-		// be removed when req.Cert is removed.
-		cert, err = x509.ParseCertificate(req.Cert)
-		if err != nil {
-			return nil, err
-		}
-		issuerID = issuance.IssuerNameID(cert)
-		shard, err = crlShard(cert)
-		if err != nil {
-			return nil, err
-		}
-	} else if !req.Malformed {
+	if !req.Malformed {
 		// As long as we don't believe the cert will be malformed, we should
 		// get the precertificate so we can block its pubkey if necessary.
 		var certPB *corepb.Certificate
@@ -2413,6 +2483,44 @@ func (ra *RegistrationAuthorityImpl) NewOrder(ctx context.Context, req *rapb.New
 	return storedOrder, nil
 }
 
+// GetOrder returns an order object from the SA. If the SA returns an order in "processing" state,
+// this method will return the same order but with "valid" state if (a) it is an MTC order and (b)
+// a call to an MTCB indicates that sufficient signatures are available to produce a standalone certificate.
+func (ra *RegistrationAuthorityImpl) GetOrder(ctx context.Context, req *rapb.GetOrderRequest) (*corepb.Order, error) {
+	order, err := ra.SA.GetOrder(ctx, &sapb.OrderRequest{Id: req.OrderID})
+	if err != nil {
+		return nil, err
+	}
+
+	if order.Status != string(core.StatusProcessing) {
+		return order, nil
+	}
+
+	if ra.isMTC(order) {
+		if ra.mtcb == nil {
+			return nil, fmt.Errorf("handling GetOrder for an MTC order: no MTCB backend")
+		}
+		if order.MtcSubtreeID == 0 {
+			// Order is processing but not yet sequenced.
+			return order, nil
+		}
+
+		resp, err := ra.mtcb.StandaloneReady(ctx, &mtcbpb.StandaloneReadyRequest{
+			MtcLogID:        order.MtcLogID,
+			MtcSerialNumber: order.MtcSerialNumber,
+			MtcSubtreeID:    order.MtcSubtreeID,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("checking whether order %d is ready: %w", order.Id, err)
+		}
+		if resp.Ready {
+			order.Status = string(core.StatusValid)
+		}
+	}
+
+	return order, nil
+}
+
 // wildcardOverlap takes a slice of identifiers and returns an error if any of
 // them is a non-wildcard FQDN that overlaps with a wildcard domain in the map.
 func wildcardOverlap(idents identifier.ACMEIdentifiers) error {
@@ -2513,6 +2621,32 @@ func (ra *RegistrationAuthorityImpl) AddRateLimitOverride(ctx context.Context, r
 		Inserted: resp.Inserted,
 		Enabled:  resp.Enabled,
 		Existing: existing,
+	}, nil
+}
+
+func (ra *RegistrationAuthorityImpl) GetStandalone(ctx context.Context, req *rapb.StandaloneRequest) (*rapb.StandaloneResponse, error) {
+	if core.IsAnyNilOrZero(req.MtcLogID, req.MtcSerialNumber, req.MtcSubtreeID) {
+		return nil, errIncompleteGRPCRequest
+	}
+
+	if ra.mtcb == nil {
+		return nil, fmt.Errorf("handling GetStandalone for an MTC order: no MTCB backend")
+	}
+
+	mtcbResp, err := ra.mtcb.GetStandalone(ctx, &mtcbpb.StandaloneRequest{
+		MtcLogID:        req.MtcLogID,
+		MtcSerialNumber: req.MtcSerialNumber,
+		MtcSubtreeID:    req.MtcSubtreeID,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if core.IsAnyNilOrZero(mtcbResp.CertDER) {
+		return nil, errIncompleteGRPCResponse
+	}
+	return &rapb.StandaloneResponse{
+		CertDER: mtcbResp.CertDER,
 	}, nil
 }
 

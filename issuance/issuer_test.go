@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"fmt"
 	"math/big"
 	"os"
@@ -29,7 +30,7 @@ func defaultProfileConfig() ProfileConfig {
 		MaxValidityBackdate: config.Duration{Duration: time.Hour},
 		IgnoredLints: []string{
 			// Ignore the two SCT lints because these tests don't get SCTs.
-			"w_ct_sct_policy_count_unsatisfied",
+			"n_ct_sct_policy_count_unsatisfied",
 			"e_scts_from_same_operator",
 			// Ignore the warning about including the SubjectKeyIdentifier extension:
 			// we include it on purpose, but plan to remove it soon.
@@ -69,6 +70,63 @@ func TestMain(m *testing.M) {
 	cmd.FailOnError(err, "failed to parse test issuer")
 	issuerCert = &Certificate{Certificate: cert}
 	os.Exit(m.Run())
+}
+
+func TestMTCAID(t *testing.T) {
+	t.Parallel()
+	certBytes, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(`
+MIIBejCCAWegAwIBAgIRAc1YHteQnORnRvS5J4H+VFIwCgYIKwYBBQUHBiQwFTET
+MBEGCCsGAQUFBxkDDQWC3xMEATAeFw0yNTA3MDEwMDAwMDBaFw0zNTA3MDEyMzU5
+NTlaMBUxEzARBggrBgEFBQcZAw0Fgt8TBAEwWTATBgcqhkjOPQIBBggqhkjOPQMB
+BwNCAAR7H9Hp7K7dF0cQbxFDRkMWTXWRzD6BuR55OQn7mCAVjyqsY6g7v6ZSQCSA
+DLe5LKUhwhQKCbSWC+1sNcApd8Buo4GXMIGUMA4GA1UdDwEB/wQEAwIBBjASBgNV
+HRMBAf8ECDAGAQH/AgEAMA4GA1UdDgQHBAWC3xMEATAvBggrBgEFBQcBJgEB/wQg
+MB4wCgYIKoZIzj0EAwICBwEAAAAAAAACBwX///////8wLQYKKwYBBAGD+j0CAgQf
+MB0WG2h0dHBzOi8vaWdub3JlZC5leGFtcGxlLmNvbTAKBggrBgEFBQcGJAMBAA==
+`, "\n", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cert, err := x509.ParseCertificate(certBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ic, err := NewCertificate(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ic.IsMTC() {
+		t.Fatal("IsMTC(): got false, want true")
+	}
+	caID := ic.MTCAID()
+
+	expected := "44947.4.1"
+	if caID.String() != expected {
+		t.Errorf("MTCAID(): got %s, want %s", caID, expected)
+	}
+	// MTC issuers have no CommonName, so Name() falls back to the CA ID.
+	if ic.Name() != expected {
+		t.Errorf("Name(): got %q, want %q", ic.Name(), expected)
+	}
+}
+
+func TestNonMTCCertificate(t *testing.T) {
+	t.Parallel()
+	ic, err := LoadCertificate("../test/hierarchy/int-e1.cert.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ic.IsMTC() {
+		t.Error("IsMTC(): got true, want false")
+	}
+	if ic.MTCAID() != nil {
+		t.Errorf("MTCAID(): got %s, want nil", ic.MTCAID())
+	}
+	expected := "(TEST) Elegant Elephant E1"
+	if ic.Name() != expected {
+		t.Errorf("Name(): got %q, want %q", ic.Name(), expected)
+	}
 }
 
 func TestLoadCertificate(t *testing.T) {

@@ -68,6 +68,21 @@ func (m *WrappedMap) TableFor(t reflect.Type, checkPK bool) (*borp.TableMap, err
 	return m.dbMap.TableFor(t, checkPK)
 }
 
+// AddTableWithName has the same behavior as AddTable, but sets table.TableName to name.
+func (m *WrappedMap) AddTableWithName(i any, name string) *borp.TableMap {
+	return m.dbMap.AddTableWithName(i, name)
+}
+
+// AddTable registers the given interface type with borp. The table name will be
+// given the name of the TypeOf(i). You must call this function, or
+// AddTableWithName, for any struct type you wish to persist with the given WrappedMap.
+//
+// This operation is idempotent. If i's type is already mapped, the existing
+// *TableMap is returned.
+func (m *WrappedMap) AddTable(i any) *borp.TableMap {
+	return m.dbMap.AddTable(i)
+}
+
 func (m *WrappedMap) Get(ctx context.Context, holder any, keys ...any) (any, error) {
 	return WrappedExecutor{sqlExecutor: m.dbMap}.Get(ctx, holder, keys...)
 }
@@ -192,7 +207,7 @@ type WrappedExecutor struct {
 }
 
 func errForOp(operation string, err error, list []any) ErrDatabaseOp {
-	table := "unknown"
+	var table string
 	if len(list) > 0 {
 		table = fmt.Sprintf("%T", list[0])
 	}
@@ -208,13 +223,8 @@ func errForQuery(query, operation string, err error, list []any) ErrDatabaseOp {
 	table := tableFromQuery(query)
 	if table == "" && len(list) > 0 {
 		// If there's no table from the query but there was a list of holder types,
-		// use the type from the first element of the list and indicate we failed to
-		// extract a table from the query.
-		table = fmt.Sprintf("%T (unknown table)", list[0])
-	} else if table == "" {
-		// If there's no table from the query and no list of holders then all we can
-		// say is that the table is unknown.
-		table = "unknown table"
+		// use the type from the first element of the list.
+		table = fmt.Sprintf("%T", list[0])
 	}
 
 	return ErrDatabaseOp{
