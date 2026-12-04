@@ -83,11 +83,13 @@ service StorageAuthority {
   rpc NewOrderAndAuthzs(NewOrderAndAuthzsRequest) returns (core.Order) {}
   rpc NewRegistration(core.Registration) returns (core.Registration) {}
   rpc RevokeCertificate(RevokeCertificateRequest) returns (google.protobuf.Empty) {}
+  rpc RevokeMTC(RevokeCertificateRequest) returns (google.protobuf.Empty) {}
   rpc SetAuthzProcessing(AuthorizationID2) returns (google.protobuf.Empty) {}
   rpc SetOrderError(SetOrderErrorRequest) returns (google.protobuf.Empty) {}
   rpc SetOrderProcessing(OrderRequest) returns (google.protobuf.Empty) {}
   rpc UpdateRegistrationKey(UpdateRegistrationKeyRequest) returns (core.Registration) {}
   rpc UpdateRevokedCertificate(RevokeCertificateRequest) returns (google.protobuf.Empty) {}
+  rpc UpdateRevokedMTC(RevokeCertificateRequest) returns (google.protobuf.Empty) {}
   rpc LeaseCRLShard(LeaseCRLShardRequest) returns (LeaseCRLShardResponse) {}
   rpc UpdateCRLShard(UpdateCRLShardRequest) returns (google.protobuf.Empty) {}
   rpc PauseIdentifiers(PauseRequest) returns (PauseIdentifiersResponse) {}
@@ -309,7 +311,7 @@ message AuthorizationID2 {
 }
 
 message RevokeCertificateRequest {
-  // Next unused field number: 10
+  // Next unused field number: 11
   string serial = 1;
   int64 reason = 2;
   reserved 3; // Previously dateNS
@@ -319,6 +321,7 @@ message RevokeCertificateRequest {
   bytes response = 4;
   int64 issuerID = 6;
   int64 shardIdx = 7;
+  google.protobuf.Timestamp certificateNotAfter = 10;
 }
 
 message FinalizeAuthorizationRequest {

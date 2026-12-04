@@ -44,6 +44,7 @@ import (
 	"github.com/letsencrypt/boulder/revocation"
 	sapb "github.com/letsencrypt/boulder/sa/proto"
 	emailpb "github.com/letsencrypt/boulder/salesforce/email/proto"
+	"github.com/letsencrypt/boulder/trees/mtx509"
 	"github.com/letsencrypt/boulder/unpause"
 	"github.com/letsencrypt/boulder/web"
 )
@@ -991,9 +992,18 @@ func (wfe *WebFrontEndImpl) parseRevocation(
 	if !ok || issuerCert == nil {
 		return nil, 0, berrors.NotFoundError("Certificate from unrecognized issuer")
 	}
-	err = parsedCertificate.CheckSignatureFrom(issuerCert.Certificate)
-	if err != nil {
-		return nil, 0, berrors.NotFoundError("No such certificate")
+
+	if !mtx509.IsMTC(parsedCertificate) {
+		// We only check signatures on non-MTC certificates. For MTC
+		// certificates, validation of landmark-relative certificates would
+		// require knowledge we don't have in the WFE (trusted subtrees).
+		// Checking the signature is saves us a little work on bogus submissions
+		// but is okay to skip.  We won't add a certificate to
+		// revokedCertificates unless it actually exists.
+		err = parsedCertificate.CheckSignatureFrom(issuerCert.Certificate)
+		if err != nil {
+			return nil, 0, berrors.NotFoundError("No such certificate")
+		}
 	}
 	logEvent.Identifiers = identifier.FromCert(parsedCertificate)
 
@@ -2333,12 +2343,12 @@ func (wfe *WebFrontEndImpl) determineARIWindow(ctx context.Context, serial strin
 	}
 
 	// Check if the serial is revoked.
-	status, err := wfe.sa.GetCertificateStatus(ctx, &sapb.Serial{Serial: serial})
+	status, err := wfe.sa.GetRevocationStatus(ctx, &sapb.Serial{Serial: serial})
 	if err != nil {
 		return core.RenewalInfo{}, fmt.Errorf("checking if existing certificate has been revoked: %w", err)
 	}
 
-	if status.Status == string(core.OCSPStatusRevoked) {
+	if status.Status == core.RevocationStatusRevoked {
 		// The existing certificate is revoked, renew immediately.
 		return core.RenewalInfoImmediate(wfe.clk.Now(), ""), nil
 	}

@@ -99,6 +99,8 @@ type Config struct {
 		// not request a specific chain.
 		Chains [][]string `validate:"required,min=1,dive,min=2,dive,required"`
 
+		MTCIssuers []string
+
 		Features features.Config
 
 		// DirectoryCAAIdentity is the CA's issuer domain name, used for:
@@ -351,6 +353,12 @@ func main() {
 		// only truly important content here is the public key to verify other
 		// certs.
 		issuerCerts[id] = issuer
+	}
+
+	for _, file := range c.WFE.MTCIssuers {
+		cert, err := issuance.LoadCertificate(file)
+		cmd.FailOnError(err, "Fail to load MTC issuer")
+		issuerCerts[cert.NameID()] = cert
 	}
 
 	stats, logger, oTelShutdown := cmd.StatsAndLogging(c.Syslog, c.OpenTelemetry, c.WFE.DebugAddr)

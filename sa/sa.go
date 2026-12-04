@@ -947,27 +947,20 @@ func (ssa *SQLStorageAuthority) FinalizeAuthorization2(ctx context.Context, req 
 	return &emptypb.Empty{}, nil
 }
 
-// addRevokedCertificate is a helper used by both RevokeCertificate and
-// UpdateRevokedCertificate. It inserts a new row into the revokedCertificates
-// table based on the contents of the input request. The second argument must be
-// a transaction object so that it is safe to conduct multiple queries with a
-// consistent view of the database. It must only be called when the request
-// specifies a non-zero ShardIdx.
-func addRevokedCertificate(ctx context.Context, tx db.Executor, req *sapb.RevokeCertificateRequest, revokedDate time.Time) error {
+// addRevokedCertificate inserts a new row into the revokedCertificates
+// table. The second argument must be a transaction object.
+func addRevokedCertificate(
+	ctx context.Context,
+	tx db.Executor,
+	req *sapb.RevokeCertificateRequest,
+	revokedDate time.Time,
+	certificateNotAfter time.Time,
+) error {
 	if req.ShardIdx == 0 {
 		return errors.New("cannot add revoked certificate with shard index 0")
 	}
 
-	var serial struct {
-		Expires time.Time
-	}
-	err := tx.SelectOne(
-		ctx, &serial, `SELECT expires FROM serials WHERE serial = ?`, req.Serial)
-	if err != nil {
-		return fmt.Errorf("retrieving revoked certificate expiration: %w", err)
-	}
-
-	err = tx.Insert(ctx, &revokedCertModel{
+	err := tx.Insert(ctx, &revokedCertModel{
 		IssuerID:      req.IssuerID,
 		Serial:        req.Serial,
 		ShardIdx:      req.ShardIdx,
@@ -975,9 +968,15 @@ func addRevokedCertificate(ctx context.Context, tx db.Executor, req *sapb.Revoke
 		RevokedReason: revocation.Reason(req.Reason),
 		// Round the notAfter up to the next hour, to reduce index size while still
 		// ensuring we correctly serve revocation info past the actual expiration.
-		NotAfterHour: serial.Expires.Add(time.Hour).Truncate(time.Hour),
+		NotAfterHour: certificateNotAfter.Add(time.Hour).Truncate(time.Hour),
 	})
 	if err != nil {
+		if db.IsDuplicate(err) {
+			// An attempted duplicate insert means that this certificate was already
+			// revoked. The RA has special logic for that case, so use the specific
+			// error for it.
+			return berrors.AlreadyRevokedError("certificate already revoked")
+		}
 		return fmt.Errorf("inserting revoked certificate row: %w", err)
 	}
 
@@ -986,9 +985,6 @@ func addRevokedCertificate(ctx context.Context, tx db.Executor, req *sapb.Revoke
 
 // RevokeCertificate stores revocation information about a certificate. It will only store this
 // information if the certificate is not already marked as revoked.
-//
-// If ShardIdx is non-zero, RevokeCertificate also writes an entry for this certificate to
-// the revokedCertificates table, with the provided shard number.
 func (ssa *SQLStorageAuthority) RevokeCertificate(ctx context.Context, req *sapb.RevokeCertificateRequest) (*emptypb.Empty, error) {
 	if core.IsAnyNilOrZero(req.Serial, req.IssuerID, req.Date, req.ShardIdx) {
 		return nil, errIncompleteRequest
@@ -1021,8 +1017,26 @@ func (ssa *SQLStorageAuthority) RevokeCertificate(ctx context.Context, req *sapb
 		if rows == 0 {
 			return nil, berrors.AlreadyRevokedError("no certificate with serial %s and status other than %s", req.Serial, string(core.OCSPStatusRevoked))
 		}
+		return nil, nil
+	})
+	if overallError != nil {
+		return nil, overallError
+	}
 
-		err = addRevokedCertificate(ctx, tx, req, revokedDate)
+	return &emptypb.Empty{}, nil
+}
+
+// RevokeMTC stores revocation information about a certificate. It will only store this
+// information if the certificate is not already marked as revoked.
+func (ssa *SQLStorageAuthority) RevokeMTC(ctx context.Context, req *sapb.RevokeCertificateRequest) (*emptypb.Empty, error) {
+	if core.IsAnyNilOrZero(req.Serial, req.IssuerID, req.Date, req.ShardIdx) {
+		return nil, errIncompleteRequest
+	}
+
+	_, overallError := db.WithTransaction(ctx, ssa.dbMap, func(tx db.Executor) (any, error) {
+		revokedDate := req.Date.AsTime()
+
+		err := addRevokedCertificate(ctx, tx, req, revokedDate, req.CertificateNotAfter.AsTime())
 		if err != nil {
 			return nil, err
 		}
@@ -1095,6 +1109,56 @@ func (ssa *SQLStorageAuthority) UpdateRevokedCertificate(ctx context.Context, re
 		}
 
 		rows, err = res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if rows == 0 {
+			// InternalServerError because we expected this serial / shardIdx to exist.
+			return nil, berrors.InternalServerError("no certificate with serial %s in CRL shard %d",
+				req.Serial, req.ShardIdx)
+		}
+
+		return nil, nil
+	})
+	if overallError != nil {
+		return nil, overallError
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+func (ssa *SQLStorageAuthority) UpdateRevokedMTC(ctx context.Context, req *sapb.RevokeCertificateRequest) (*emptypb.Empty, error) {
+	if core.IsAnyNilOrZero(req.Serial, req.IssuerID, req.Date, req.Backdate, req.ShardIdx) {
+		return nil, errIncompleteRequest
+	}
+	if revocation.Reason(req.Reason) != revocation.KeyCompromise {
+		return nil, fmt.Errorf("cannot update revocation for any reason other than keyCompromise (1); got: %d", req.Reason)
+	}
+
+	_, overallError := db.WithTransaction(ctx, ssa.dbMap, func(tx db.Executor) (any, error) {
+		// Note: this query MUST be updated to enforce the same preconditions as
+		// the "UPDATE certificateStatus SET revokedReason..." above if this
+		// query ever becomes the first or only query in this transaction. We are
+		// currently relying on the query above to exit early if the certificate
+		// does not have an appropriate status and revocation reason.
+		res, err := tx.ExecContext(ctx,
+			`UPDATE revokedCertificates
+			 SET revokedReason = :keyCompromise
+			 WHERE serial = :serial
+			 AND revokedReason != :keyCompromise
+			 AND revokedDate = :backdate
+			 AND shardIdx = :shardIdx`,
+			map[string]any{
+				"keyCompromise": revocation.KeyCompromise,
+				"serial":        req.Serial,
+				"backdate":      req.Backdate,
+				"shardIdx":      req.ShardIdx,
+			})
+		if err != nil {
+			return nil, fmt.Errorf("updating revoked certificate row: %w", err)
+		}
+
+		rows, err := res.RowsAffected()
 		if err != nil {
 			return nil, err
 		}

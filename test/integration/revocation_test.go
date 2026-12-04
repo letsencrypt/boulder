@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
@@ -46,51 +47,63 @@ func isPrecert(cert *x509.Certificate) bool {
 // Returns a map from issuer SKID (hex) to a list of that issuer's CRLs.
 func getAllCRLs(t *testing.T) map[string][]*x509.RevocationList {
 	t.Helper()
-	b, err := os.ReadFile(path.Join(os.Getenv("BOULDER_CONFIG_DIR"), "ca.json"))
-	if err != nil {
-		t.Fatalf("reading CA config: %s", err)
-	}
+	ret := make(map[string][]*x509.RevocationList)
 
-	var conf struct {
-		CA struct {
-			Issuance struct {
-				Issuers []struct {
-					CRLURLBase string
-					Location   struct {
-						CertFile string
+	for _, issuerType := range []string{"ca", "mtca"} {
+		b, err := os.ReadFile(path.Join(os.Getenv("BOULDER_CONFIG_DIR"), issuerType+".json"))
+		if err != nil {
+			t.Fatalf("reading CA config: %s", err)
+		}
+
+		var conf struct {
+			CA struct {
+				Issuance struct {
+					Issuers []struct {
+						CRLURLBase string
+						Location   struct {
+							CertFile string
+						}
+					}
+				}
+			}
+			MTCA struct {
+				Issuance struct {
+					Issuers []struct {
+						CRLURLBase string
+						Location   struct {
+							CertFile string
+						}
 					}
 				}
 			}
 		}
-	}
 
-	err = json.Unmarshal(b, &conf)
-	if err != nil {
-		t.Fatalf("unmarshaling CA config: %s", err)
-	}
-
-	ret := make(map[string][]*x509.RevocationList)
-
-	for _, issuer := range conf.CA.Issuance.Issuers {
-		issuerPEMBytes, err := os.ReadFile(issuer.Location.CertFile)
+		err = json.Unmarshal(b, &conf)
 		if err != nil {
-			t.Fatalf("reading CRL issuer: %s", err)
+			t.Fatalf("unmarshaling CA config: %s", err)
 		}
 
-		block, _ := pem.Decode(issuerPEMBytes)
-		issuerCert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			t.Fatalf("parsing CRL issuer: %s", err)
-		}
+		for _, issuer := range slices.Concat(conf.CA.Issuance.Issuers, conf.MTCA.Issuance.Issuers) {
+			issuerPEMBytes, err := os.ReadFile(issuer.Location.CertFile)
+			if err != nil {
+				t.Fatalf("reading CRL issuer: %s", err)
+			}
 
-		issuerSKID := hex.EncodeToString(issuerCert.SubjectKeyId)
+			block, _ := pem.Decode(issuerPEMBytes)
+			issuerCert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				t.Fatalf("parsing CRL issuer: %s", err)
+			}
 
-		// 10 is the number of shards configured in test/config*/crl-updater.json
-		for i := range 10 {
-			crlURL := fmt.Sprintf("%s%d.crl", issuer.CRLURLBase, i+1)
-			list := getCRL(t, crlURL, issuerCert)
+			issuerSKID := hex.EncodeToString(issuerCert.SubjectKeyId)
 
-			ret[issuerSKID] = append(ret[issuerSKID], list)
+			// 10 is the number of shards configured in test/config*/crl-updater.json
+			for i := range 10 {
+				crlURL := fmt.Sprintf("%s%d.crl", issuer.CRLURLBase, i+1)
+				list := getCRL(t, crlURL, issuerCert)
+
+				ret[issuerSKID] = append(ret[issuerSKID], list)
+			}
 		}
 	}
 	return ret
@@ -259,6 +272,7 @@ func TestRevocation(t *testing.T) {
 
 	type certKind string
 	var (
+		mtc       certKind = "mtc"
 		finalcert certKind = "cert"
 		precert   certKind = "precert"
 	)
@@ -269,27 +283,40 @@ func TestRevocation(t *testing.T) {
 		kind   certKind
 	}
 
-	issueAndRevoke := func(tc testCase) *x509.Certificate {
+	issueAndRevoke := func(t *testing.T, tc testCase) *x509.Certificate {
 		issueClient, err := makeClient()
 		test.AssertNotError(t, err, "creating acme client")
 
-		certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		test.AssertNotError(t, err, "creating random cert key")
-
 		domain := random_domain()
+
+		var certKey crypto.Signer
 
 		// Try to issue a certificate for the name.
 		var cert *x509.Certificate
 		switch tc.kind {
+		case mtc:
+			certKey, err = mldsa.GenerateKey(mldsa.MLDSA44())
+			test.AssertNotError(t, err, "creating random cert key")
+
+			res, err := authAndIssue(issueClient, certKey, []acme.Identifier{{Type: "dns", Value: domain}}, true, "mtcshortlived")
+			test.AssertNotError(t, err, "authAndIssue failed")
+			cert = res.certs[0]
+
 		case finalcert:
+			certKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			test.AssertNotError(t, err, "creating random cert key")
+
 			res, err := authAndIssue(issueClient, certKey, []acme.Identifier{{Type: "dns", Value: domain}}, true, "")
 			test.AssertNotError(t, err, "authAndIssue failed")
 			cert = res.certs[0]
 
 		case precert:
+			certKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			test.AssertNotError(t, err, "creating random cert key")
+
 			// Make sure the ct-test-srv will reject generating SCTs for the domain,
 			// so we only get a precert and no final cert.
-			err := ctAddRejectHost(domain)
+			err = ctAddRejectHost(domain)
 			test.AssertNotError(t, err, "adding ct-test-srv reject host")
 
 			_, err = authAndIssue(issueClient, certKey, []acme.Identifier{{Type: "dns", Value: domain}}, true, "")
@@ -386,7 +413,7 @@ func TestRevocation(t *testing.T) {
 	var revocationChecks []revocationCheck
 	var rcMu sync.Mutex
 
-	for _, kind := range []certKind{precert, finalcert} {
+	for _, kind := range []certKind{mtc, finalcert, precert} {
 		for _, reason := range []revocation.Reason{revocation.Unspecified, revocation.KeyCompromise, revocation.Superseded} {
 			// We only schedule four work items at a time because vttestserver only supports 4 concurrent transactions.
 			// If there are more than that, they will hang, timeout, and error.
@@ -395,39 +422,44 @@ func TestRevocation(t *testing.T) {
 			var wg sync.WaitGroup
 			for _, method := range []authMethod{byAccount, byAuth, byKey, byAdmin} {
 				wg.Go(func() {
-					cert := issueAndRevoke(testCase{
-						method: method,
-						reason: reason,
-						kind:   kind,
-						// We do not expect any of these revocation requests to error.
-						// The ones done byAccount will succeed as requested, but will not
-						// result in the key being blocked for future issuance.
-						// The ones done byAuth will succeed, but will be overwritten to have
-						// reason code 5 (cessationOfOperation).
-						// The ones done byKey will succeed, but will be overwritten to have
-						// reason code 1 (keyCompromise), and will block the key.
+					t.Run(fmt.Sprintf("%s/%s/%s", method, reason, kind), func(t *testing.T) {
+						if method == byAdmin && kind == mtc {
+							t.Skip("admin revocation of MTCs not yet supported #9206")
+						}
+						cert := issueAndRevoke(t, testCase{
+							method: method,
+							reason: reason,
+							kind:   kind,
+							// We do not expect any of these revocation requests to error.
+							// The ones done byAccount will succeed as requested, but will not
+							// result in the key being blocked for future issuance.
+							// The ones done byAuth will succeed, but will be overwritten to have
+							// reason code 5 (cessationOfOperation).
+							// The ones done byKey will succeed, but will be overwritten to have
+							// reason code 1 (keyCompromise), and will block the key.
+						})
+
+						// If the request was made by demonstrating control over the
+						// names, the reason should be overwritten to CessationOfOperation (5),
+						// and if the request was made by key, then the reason should be set to
+						// KeyCompromise (1).
+						expectedReason := reason
+						switch method {
+						case byAuth:
+							expectedReason = revocation.CessationOfOperation
+						case byKey:
+							expectedReason = revocation.KeyCompromise
+						default:
+						}
+
+						check := func(t *testing.T, allCRLs map[string][]*x509.RevocationList) {
+							checkRevoked(t, allCRLs, cert, expectedReason)
+						}
+
+						rcMu.Lock()
+						revocationChecks = append(revocationChecks, check)
+						rcMu.Unlock()
 					})
-
-					// If the request was made by demonstrating control over the
-					// names, the reason should be overwritten to CessationOfOperation (5),
-					// and if the request was made by key, then the reason should be set to
-					// KeyCompromise (1).
-					expectedReason := reason
-					switch method {
-					case byAuth:
-						expectedReason = revocation.CessationOfOperation
-					case byKey:
-						expectedReason = revocation.KeyCompromise
-					default:
-					}
-
-					check := func(t *testing.T, allCRLs map[string][]*x509.RevocationList) {
-						checkRevoked(t, allCRLs, cert, expectedReason)
-					}
-
-					rcMu.Lock()
-					revocationChecks = append(revocationChecks, check)
-					rcMu.Unlock()
 				})
 			}
 			wg.Wait()

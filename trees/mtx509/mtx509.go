@@ -20,6 +20,10 @@ import (
 	"github.com/letsencrypt/boulder/trees/subtree"
 )
 
+func IsMTC(cert *x509.Certificate) bool {
+	return bytes.Equal(cert.RawSignatureAlgorithm, proof.SigAlgEncoded())
+}
+
 // IDMTCCASHA256 returns the extension OID for id-pe-mtcCertificationAuthority-SHA256.
 //
 // https://ietf-plants-wg.github.io/merkle-tree-certs/draft-ietf-plants-merkle-tree-certs.html#section-5.5
