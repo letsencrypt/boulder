@@ -758,7 +758,7 @@ func (m *mtca) checkpointNote(tree tlog.Tree, mtcaCosignatureLine []byte) ([]byt
 	if err != nil {
 		uv, ok := errors.AsType[*note.UnverifiedNoteError](err)
 		if ok {
-			if len(uv.Note.UnverifiedSigs) > 1 {
+			if len(uv.Note.UnverifiedSigs) != 1 {
 				return nil, fmt.Errorf("%d unverified sigs; expected 1 verified sig", len(uv.Note.Sigs))
 			}
 			return nil, fmt.Errorf("verifying checkpoint of tree size %d: no signature verified. "+
