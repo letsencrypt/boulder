@@ -131,6 +131,11 @@ func (c *Cosigner) Origin() string {
 	return c.origin
 }
 
+// KeyID returns the key ID of the cosigner.
+func (c *Cosigner) KeyID() uint32 {
+	return c.keyID
+}
+
 func (c *Cosigner) sign(message []byte) ([]byte, error) {
 	signature, err := c.signer.Sign(nil, message, nil)
 	if err != nil {
