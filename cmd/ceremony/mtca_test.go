@@ -82,7 +82,7 @@ func testMTCAConfig(pubKeyPath, dir string) mtcaConfig {
 	config.CertProfile.MTCAID = "32473.1"
 	config.CertProfile.NotBefore = "2026-01-01 00:00:00"
 	config.CertProfile.NotAfter = "2035-12-31 23:59:59"
-	config.CertProfile.TlogPrefix = "https://example.com/tlog"
+	config.CertProfile.TlogPrefix = "https://example.com/tlog/32473.1"
 	return config
 }
 
@@ -312,9 +312,18 @@ func TestMTCATemplateErrors(t *testing.T) {
 			wantErr: "invalid tlog-prefix url",
 		},
 		{
-			name:    "tlog-prefix not https",
-			mutate:  func(c *mtcaConfig) { c.CertProfile.TlogPrefix = "http://example.com/tlog" },
-			wantErr: "tlog-prefix must be an https:// url",
+			name:    "tlog-prefix not https or http",
+			mutate:  func(c *mtcaConfig) { c.CertProfile.TlogPrefix = "ftp://example.com/tlog/32473.1" },
+			wantErr: "tlog-prefix must be an https:// or http:// url",
+		},
+		{
+			name:   "tlog-prefix is http",
+			mutate: func(c *mtcaConfig) { c.CertProfile.TlogPrefix = "http://example.com/tlog/32473.1" },
+		},
+		{
+			name:    "tlog-prefix does not end with mtcaid",
+			mutate:  func(c *mtcaConfig) { c.CertProfile.TlogPrefix = "https://example.com/tlog" },
+			wantErr: `last component of tlog-prefix must be "32473.1"`,
 		},
 	}
 	for _, tc := range testCases {
@@ -438,7 +447,7 @@ certificate-profile:
   mtcaid: 32473.1
   not-before: 2026-01-01 00:00:00
   not-after: 2035-12-31 23:59:59
-  tlog-prefix: https://example.com/tlog
+  tlog-prefix: https://example.com/tlog/32473.1
 skip-lints:
   # CQRP Policy, Section 2.4.3.1, exempts MTC CA certificates from the BRs'
   # algorithm restrictions when using ML-DSA.
@@ -527,7 +536,7 @@ skip-lints:
 	if err != nil {
 		t.Fatalf("mtcaExtension() = %v, want success", err)
 	}
-	tlogPrefixExt, err := tlogPrefixExtension("https://example.com/tlog")
+	tlogPrefixExt, err := tlogPrefixExtension("https://example.com/tlog/32473.1")
 	if err != nil {
 		t.Fatalf("tlogPrefixExtension() = %v, want success", err)
 	}
@@ -588,7 +597,7 @@ certificate-profile:
   mtcaid: 32473.1
   not-before: 2026-01-01 00:00:00
   not-after: 2035-12-31 23:59:59
-  tlog-prefix: https://example.com/tlog
+  tlog-prefix: https://example.com/tlog/32473.1
 `, pubKeyPath, certPath)
 
 			err := mtcaCeremony(config)
