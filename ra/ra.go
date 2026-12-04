@@ -2629,6 +2629,8 @@ func (ra *RegistrationAuthorityImpl) AddRateLimitOverride(ctx context.Context, r
 	}, nil
 }
 
+// GetStandalone is deprecated, call GetStandaloneForOrder instead.
+// TODO(#9170): Remove this.
 func (ra *RegistrationAuthorityImpl) GetStandalone(ctx context.Context, req *rapb.StandaloneRequest) (*rapb.StandaloneResponse, error) {
 	if core.IsAnyNilOrZero(req.MtcLogID, req.MtcSerialNumber, req.MtcSubtreeID) {
 		return nil, errIncompleteGRPCRequest
@@ -2652,6 +2654,97 @@ func (ra *RegistrationAuthorityImpl) GetStandalone(ctx context.Context, req *rap
 	}
 	return &rapb.StandaloneResponse{
 		CertDER: mtcbResp.CertDER,
+	}, nil
+}
+
+// GetStandaloneForOrder returns the standalone MTC which was issued as a result
+// of finalizing the given order. It returns an error if the requested order
+// does not belong to the requested account, or if the requsted MTC does not
+// belong to the requested order. It also returns an error if the MTC is not yet
+// ready.
+func (ra *RegistrationAuthorityImpl) GetStandaloneForOrder(ctx context.Context, req *rapb.GetMTCForOrderRequest) (*rapb.MTCResponse, error) {
+	if core.IsAnyNilOrZero(req.RegID, req.OrderID, req.MtcLogID, req.MtcSerialNumber) {
+		return nil, errIncompleteGRPCRequest
+	}
+
+	if ra.mtcb == nil {
+		return nil, fmt.Errorf("handling GetStandalone for an MTC order: no MTCB backend")
+	}
+
+	order, err := ra.GetOrder(ctx, &rapb.GetOrderRequest{OrderID: req.OrderID})
+	if err != nil {
+		return nil, err
+	}
+
+	if (order.RegistrationID != req.RegID) ||
+		(order.Status != string(core.StatusValid)) ||
+		(order.Expires.AsTime().Before(ra.clk.Now())) {
+		return nil, berrors.NotFoundError("No order with ID %d", req.OrderID)
+	}
+
+	if core.IsAnyNilOrZero(order.MtcLogID, order.MtcSerialNumber, order.MtcSubtreeID) {
+		return nil, berrors.NotFoundError("No MTC for order with ID %d", req.OrderID)
+	}
+
+	if order.MtcLogID != req.MtcLogID || order.MtcSerialNumber != req.MtcSerialNumber {
+		return nil, berrors.MalformedError("Mismatch between requested and stored MTC serial")
+	}
+
+	mtcbResp, err := ra.mtcb.GetStandalone(ctx, &mtcbpb.StandaloneRequest{
+		MtcLogID:        order.MtcLogID,
+		MtcSerialNumber: order.MtcSerialNumber,
+		MtcSubtreeID:    order.MtcSubtreeID,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &rapb.MTCResponse{
+		CertDER:      mtcbResp.CertDER,
+		CertPropList: []byte{0, 0}, // TODO(#9170): fill this out.
+	}, nil
+}
+
+// GetLandmarkRelativeForOrder returns the landmark-relative MTC which can be
+// constructed as a result of finalizing the given order and waiting for the
+// next landmark to be cut. It returns an error if the requested order does not
+// belong to the requested account, or if the requsted MTC does not belong to
+// the requested order. If the landmark relative cert is not yet ready, it
+// instead returns a retry-after date at which it might be ready.
+func (ra *RegistrationAuthorityImpl) GetLandmarkRelativeForOrder(ctx context.Context, req *rapb.GetMTCForOrderRequest) (*rapb.LandmarkRelativeResponse, error) {
+	if core.IsAnyNilOrZero(req.RegID, req.OrderID, req.MtcLogID, req.MtcSerialNumber) {
+		return nil, errIncompleteGRPCRequest
+	}
+
+	if ra.mtcb == nil {
+		return nil, fmt.Errorf("handling GetStandalone for an MTC order: no MTCB backend")
+	}
+
+	order, err := ra.GetOrder(ctx, &rapb.GetOrderRequest{OrderID: req.OrderID})
+	if err != nil {
+		return nil, err
+	}
+
+	if (order.RegistrationID != req.RegID) ||
+		(order.Status != string(core.StatusValid)) ||
+		(order.Expires.AsTime().Before(ra.clk.Now())) {
+		return nil, berrors.NotFoundError("No order with ID %d", req.OrderID)
+	}
+
+	if core.IsAnyNilOrZero(order.MtcLogID, order.MtcSerialNumber, order.MtcSubtreeID) {
+		return nil, berrors.NotFoundError("No MTC for order with ID %d", req.OrderID)
+	}
+
+	if order.MtcLogID != req.MtcLogID || order.MtcSerialNumber != req.MtcSerialNumber {
+		return nil, berrors.MalformedError("Mismatch between requested and stored MTC serial")
+	}
+
+	// For now, landmark-relative certs are *never* ready.
+	// TODO: Hook this up to mtcb.LandmarkReady and mtcb.GetLandmarkRelative.
+	return &rapb.LandmarkRelativeResponse{
+		Payload: &rapb.LandmarkRelativeResponse_RetryAfter{
+			RetryAfter: durationpb.New(24 * time.Hour),
+		},
 	}, nil
 }
 

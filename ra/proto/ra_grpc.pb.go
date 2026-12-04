@@ -36,6 +36,8 @@ const (
 	RegistrationAuthority_UnpauseAccount_FullMethodName                    = "/ra.RegistrationAuthority/UnpauseAccount"
 	RegistrationAuthority_AddRateLimitOverride_FullMethodName              = "/ra.RegistrationAuthority/AddRateLimitOverride"
 	RegistrationAuthority_GetStandalone_FullMethodName                     = "/ra.RegistrationAuthority/GetStandalone"
+	RegistrationAuthority_GetStandaloneForOrder_FullMethodName             = "/ra.RegistrationAuthority/GetStandaloneForOrder"
+	RegistrationAuthority_GetLandmarkRelativeForOrder_FullMethodName       = "/ra.RegistrationAuthority/GetLandmarkRelativeForOrder"
 )
 
 // RegistrationAuthorityClient is the client API for RegistrationAuthority service.
@@ -57,6 +59,8 @@ type RegistrationAuthorityClient interface {
 	UnpauseAccount(ctx context.Context, in *UnpauseAccountRequest, opts ...grpc.CallOption) (*UnpauseAccountResponse, error)
 	AddRateLimitOverride(ctx context.Context, in *AddRateLimitOverrideRequest, opts ...grpc.CallOption) (*AddRateLimitOverrideResponse, error)
 	GetStandalone(ctx context.Context, in *StandaloneRequest, opts ...grpc.CallOption) (*StandaloneResponse, error)
+	GetStandaloneForOrder(ctx context.Context, in *GetMTCForOrderRequest, opts ...grpc.CallOption) (*MTCResponse, error)
+	GetLandmarkRelativeForOrder(ctx context.Context, in *GetMTCForOrderRequest, opts ...grpc.CallOption) (*LandmarkRelativeResponse, error)
 }
 
 type registrationAuthorityClient struct {
@@ -217,6 +221,26 @@ func (c *registrationAuthorityClient) GetStandalone(ctx context.Context, in *Sta
 	return out, nil
 }
 
+func (c *registrationAuthorityClient) GetStandaloneForOrder(ctx context.Context, in *GetMTCForOrderRequest, opts ...grpc.CallOption) (*MTCResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MTCResponse)
+	err := c.cc.Invoke(ctx, RegistrationAuthority_GetStandaloneForOrder_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *registrationAuthorityClient) GetLandmarkRelativeForOrder(ctx context.Context, in *GetMTCForOrderRequest, opts ...grpc.CallOption) (*LandmarkRelativeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LandmarkRelativeResponse)
+	err := c.cc.Invoke(ctx, RegistrationAuthority_GetLandmarkRelativeForOrder_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RegistrationAuthorityServer is the server API for RegistrationAuthority service.
 // All implementations must embed UnimplementedRegistrationAuthorityServer
 // for forward compatibility.
@@ -236,6 +260,8 @@ type RegistrationAuthorityServer interface {
 	UnpauseAccount(context.Context, *UnpauseAccountRequest) (*UnpauseAccountResponse, error)
 	AddRateLimitOverride(context.Context, *AddRateLimitOverrideRequest) (*AddRateLimitOverrideResponse, error)
 	GetStandalone(context.Context, *StandaloneRequest) (*StandaloneResponse, error)
+	GetStandaloneForOrder(context.Context, *GetMTCForOrderRequest) (*MTCResponse, error)
+	GetLandmarkRelativeForOrder(context.Context, *GetMTCForOrderRequest) (*LandmarkRelativeResponse, error)
 	mustEmbedUnimplementedRegistrationAuthorityServer()
 }
 
@@ -290,6 +316,12 @@ func (UnimplementedRegistrationAuthorityServer) AddRateLimitOverride(context.Con
 }
 func (UnimplementedRegistrationAuthorityServer) GetStandalone(context.Context, *StandaloneRequest) (*StandaloneResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetStandalone not implemented")
+}
+func (UnimplementedRegistrationAuthorityServer) GetStandaloneForOrder(context.Context, *GetMTCForOrderRequest) (*MTCResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetStandaloneForOrder not implemented")
+}
+func (UnimplementedRegistrationAuthorityServer) GetLandmarkRelativeForOrder(context.Context, *GetMTCForOrderRequest) (*LandmarkRelativeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetLandmarkRelativeForOrder not implemented")
 }
 func (UnimplementedRegistrationAuthorityServer) mustEmbedUnimplementedRegistrationAuthorityServer() {}
 func (UnimplementedRegistrationAuthorityServer) testEmbeddedByValue()                               {}
@@ -582,6 +614,42 @@ func _RegistrationAuthority_GetStandalone_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RegistrationAuthority_GetStandaloneForOrder_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetMTCForOrderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RegistrationAuthorityServer).GetStandaloneForOrder(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RegistrationAuthority_GetStandaloneForOrder_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RegistrationAuthorityServer).GetStandaloneForOrder(ctx, req.(*GetMTCForOrderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RegistrationAuthority_GetLandmarkRelativeForOrder_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetMTCForOrderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RegistrationAuthorityServer).GetLandmarkRelativeForOrder(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RegistrationAuthority_GetLandmarkRelativeForOrder_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RegistrationAuthorityServer).GetLandmarkRelativeForOrder(ctx, req.(*GetMTCForOrderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RegistrationAuthority_ServiceDesc is the grpc.ServiceDesc for RegistrationAuthority service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -648,6 +716,14 @@ var RegistrationAuthority_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetStandalone",
 			Handler:    _RegistrationAuthority_GetStandalone_Handler,
+		},
+		{
+			MethodName: "GetStandaloneForOrder",
+			Handler:    _RegistrationAuthority_GetStandaloneForOrder_Handler,
+		},
+		{
+			MethodName: "GetLandmarkRelativeForOrder",
+			Handler:    _RegistrationAuthority_GetLandmarkRelativeForOrder_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

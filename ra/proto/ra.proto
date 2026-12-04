@@ -23,6 +23,8 @@ service RegistrationAuthority {
   rpc UnpauseAccount(UnpauseAccountRequest) returns (UnpauseAccountResponse) {}
   rpc AddRateLimitOverride(AddRateLimitOverrideRequest) returns (AddRateLimitOverrideResponse) {}
   rpc GetStandalone(StandaloneRequest) returns (StandaloneResponse) {}
+  rpc GetStandaloneForOrder(GetMTCForOrderRequest) returns (MTCResponse) {}
+  rpc GetLandmarkRelativeForOrder(GetMTCForOrderRequest) returns (LandmarkRelativeResponse) {}
 }
 
 service SCTProvider {
@@ -165,4 +167,26 @@ message StandaloneRequest {
 message StandaloneResponse {
   // Next unused field number: 2
   bytes certDER = 1;
+}
+
+message GetMTCForOrderRequest {
+  // Next unused field number: 2
+  int64 regID = 1;
+  int64 orderID = 2;
+  string mtcLogID = 3;
+  uint64 mtcSerialNumber = 4;
+}
+
+message MTCResponse {
+  // Next unused field number: 3
+  bytes certDER = 1;
+  bytes certPropList = 2;
+}
+
+message LandmarkRelativeResponse {
+  // Next unused field number: 3
+  oneof payload {
+    MTCResponse mtcResponse = 1;
+    google.protobuf.Duration retryAfter = 2;
+  }
 }
