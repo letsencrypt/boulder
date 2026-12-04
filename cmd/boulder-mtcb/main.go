@@ -82,7 +82,7 @@ func main() {
 	s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
 	cmd.FailOnError(err, "Loading S3 config")
 
-	mtcbImpl, err := mtcb.New(issuers, treedb.New(dbMap), s3c, slogger, clk)
+	mtcbImpl, err := mtcb.New(issuers, treedb.New(dbMap), s3c, slogger, scope, clk)
 	cmd.FailOnError(err, "Building MTCB")
 
 	srv := bgrpc.NewServer(c.MTCB.GRPCMTCB, logger).Add(
