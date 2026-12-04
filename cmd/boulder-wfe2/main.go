@@ -97,6 +97,11 @@ type Config struct {
 		// not request a specific chain.
 		Chains [][]string `validate:"required,min=1,dive,min=2,dive,required"`
 
+		// MTCIssuers is a list of certificate filenames for MTC issuers. Because
+		// MTCs don't use certificate chains, they are not included in the `Chains`
+		// list.
+		MTCIssuers []string
+
 		Features features.Config
 
 		// DirectoryCAAIdentity is the CA's issuer domain name, used for:
@@ -338,6 +343,10 @@ func main() {
 		issuer, chain, err := loadChain(files)
 		cmd.FailOnError(err, "Failed to load chain")
 
+		if issuer.IsMTC() {
+			cmd.Fail(fmt.Sprintf("non-MTC issuer %q in Chains config", issuer.Issuer))
+		}
+
 		id := issuer.NameID()
 		certChains[id] = append(certChains[id], chain)
 		// This may overwrite a previously-set issuerCert (e.g. if there are two
@@ -346,6 +355,15 @@ func main() {
 		// only truly important content here is the public key to verify other
 		// certs.
 		issuerCerts[id] = issuer
+	}
+
+	for _, file := range c.WFE.MTCIssuers {
+		cert, err := issuance.LoadCertificate(file)
+		cmd.FailOnError(err, "Fail to load MTC issuer")
+		if !cert.IsMTC() {
+			cmd.Fail(fmt.Sprintf("non-MTC issuer %q in MTCIssuers config", cert.Issuer))
+		}
+		issuerCerts[cert.NameID()] = cert
 	}
 
 	stats, logger, oTelShutdown := cmd.StatsAndLogging(c.Syslog, c.OpenTelemetry, c.WFE.DebugAddr)
