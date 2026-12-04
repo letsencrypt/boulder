@@ -22,7 +22,6 @@ import (
 
 	"github.com/letsencrypt/boulder/core"
 	berrors "github.com/letsencrypt/boulder/errors"
-	"github.com/letsencrypt/boulder/goodkey"
 	"github.com/letsencrypt/boulder/grpc"
 	nb "github.com/letsencrypt/boulder/grpc/noncebalancer"
 	nbv1 "github.com/letsencrypt/boulder/grpc/noncebalancerv1"
@@ -554,10 +553,9 @@ func (wfe *WebFrontEndImpl) lookupJWK(
 
 // validJWSForKey checks a provided JWS for a given HTTP request validates
 // correctly using the provided JWK. If the JWS verifies the protected payload
-// is returned. The key/JWS algorithms are verified and
-// the JWK is checked against the keyPolicy before any signature validation is
-// done. If the JWS signature validates correctly then the JWS nonce value
-// and the JWS URL are verified to ensure that they are correct.
+// is returned. The key/JWS algorithms are verified before any signature
+// validation is done. If the JWS signature validates correctly then the JWS
+// nonce value and the JWS URL are verified to ensure that they are correct.
 func (wfe *WebFrontEndImpl) validJWSForKey(
 	ctx context.Context,
 	jws *bJSONWebSignature,
@@ -713,8 +711,7 @@ func (wfe *WebFrontEndImpl) validSelfAuthenticatedJWS(
 }
 
 // validSelfAuthenticatedPOST checks that a given POST request has a valid JWS
-// using `validSelfAuthenticatedJWS`. It enforces that the JWK abides by our
-// goodkey policies (key algorithm, length, blocklist, etc).
+// using `validSelfAuthenticatedJWS`.
 func (wfe *WebFrontEndImpl) validSelfAuthenticatedPOST(
 	ctx context.Context,
 	request *http.Request) ([]byte, *jose.JSONWebKey, error) {
@@ -728,16 +725,6 @@ func (wfe *WebFrontEndImpl) validSelfAuthenticatedPOST(
 	payload, pubKey, err := wfe.validSelfAuthenticatedJWS(ctx, jws, request)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	// If the key doesn't meet the GoodKey policy return a error
-	err = wfe.keyPolicy.GoodKey(ctx, pubKey.Key)
-	if err != nil {
-		if errors.Is(err, goodkey.ErrBadKey) {
-			wfe.stats.joseErrorCount.With(prometheus.Labels{"type": "JWKRejectedByGoodKey"}).Inc()
-			return nil, nil, berrors.BadPublicKeyError("invalid request signing key: %s", err.Error())
-		}
-		return nil, nil, berrors.InternalServerError("internal error while checking JWK: %s", err)
 	}
 
 	return payload, pubKey, nil
@@ -777,7 +764,6 @@ type rolloverOperation struct {
 // account) and that the account field of the rollover object matches the
 // account that verified the outer JWS.
 func (wfe *WebFrontEndImpl) validKeyRollover(
-	ctx context.Context,
 	outerJWS *bJSONWebSignature,
 	innerJWS *bJSONWebSignature,
 	oldKey *jose.JSONWebKey) (*rolloverOperation, error) {
@@ -786,13 +772,6 @@ func (wfe *WebFrontEndImpl) validKeyRollover(
 	innerJWK, err := wfe.extractJWK(innerJWS.Signatures[0].Header)
 	if err != nil {
 		return nil, err
-	}
-
-	// If the key doesn't meet the GoodKey policy return a error immediately
-	err = wfe.keyPolicy.GoodKey(ctx, innerJWK.Key)
-	if err != nil {
-		wfe.stats.joseErrorCount.With(prometheus.Labels{"type": "KeyRolloverJWKRejectedByGoodKey"}).Inc()
-		return nil, berrors.BadPublicKeyError("invalid request signing key: %s", err.Error())
 	}
 
 	// Check that the public key and JWS algorithms match expected
@@ -805,6 +784,9 @@ func (wfe *WebFrontEndImpl) validKeyRollover(
 	// NOTE(@cpu): We do not use `wfe.validJWSForKey` here because the inner JWS
 	// of a key rollover operation is special (e.g. has no nonce, doesn't have an
 	// HTTP request to match the URL to)
+	// NOTE: This verification happens before we run goodkey checks on the new key.
+	// A large RSA key could cause excess work during signature verification. We
+	// rely on go-jose's default size limit for RSA keys to prevent that.
 	innerPayload, err := innerJWS.Verify(innerJWK)
 	if err != nil {
 		wfe.stats.joseErrorCount.With(prometheus.Labels{"type": "KeyRolloverJWSVerifyFailed"}).Inc()

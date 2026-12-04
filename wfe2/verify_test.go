@@ -22,7 +22,6 @@ import (
 	"github.com/letsencrypt/boulder/core"
 	corepb "github.com/letsencrypt/boulder/core/proto"
 	berrors "github.com/letsencrypt/boulder/errors"
-	"github.com/letsencrypt/boulder/goodkey"
 	bgrpc "github.com/letsencrypt/boulder/grpc"
 	"github.com/letsencrypt/boulder/grpc/noncebalancer"
 	noncepb "github.com/letsencrypt/boulder/nonce/proto"
@@ -1558,40 +1557,6 @@ func TestValidPOSTForAccountSwappedKey(t *testing.T) {
 	test.AssertError(t, err, "No error returned for request signed by wrong key")
 	test.AssertErrorIs(t, err, berrors.Malformed)
 	test.AssertContains(t, err.Error(), "JWS verification error")
-}
-
-func TestValidSelfAuthenticatedPOSTGoodKeyErrors(t *testing.T) {
-	wfe, _, signer := setupWFE(t)
-
-	timeoutErrCheckFunc := func(ctx context.Context, keyHash []byte) (bool, error) {
-		return false, context.DeadlineExceeded
-	}
-
-	kp, err := goodkey.NewPolicy(nil, timeoutErrCheckFunc)
-	test.AssertNotError(t, err, "making key policy")
-
-	wfe.keyPolicy = kp
-
-	_, _, validJWSBody := signer.embeddedJWK(nil, "http://localhost/test", `{"test":"passed"}`)
-	request := makePostRequestWithPath("test", validJWSBody)
-
-	_, _, err = wfe.validSelfAuthenticatedPOST(context.Background(), request)
-	test.AssertErrorIs(t, err, berrors.InternalServer)
-
-	badKeyCheckFunc := func(ctx context.Context, keyHash []byte) (bool, error) {
-		return false, fmt.Errorf("oh no: %w", goodkey.ErrBadKey)
-	}
-
-	kp, err = goodkey.NewPolicy(nil, badKeyCheckFunc)
-	test.AssertNotError(t, err, "making key policy")
-
-	wfe.keyPolicy = kp
-
-	_, _, validJWSBody = signer.embeddedJWK(nil, "http://localhost/test", `{"test":"passed"}`)
-	request = makePostRequestWithPath("test", validJWSBody)
-
-	_, _, err = wfe.validSelfAuthenticatedPOST(context.Background(), request)
-	test.AssertErrorIs(t, err, berrors.BadPublicKey)
 }
 
 func TestValidSelfAuthenticatedPOST(t *testing.T) {
