@@ -2659,7 +2659,7 @@ func (ra *RegistrationAuthorityImpl) GetStandalone(ctx context.Context, req *rap
 
 // GetStandaloneForOrder returns the standalone MTC which was issued as a result
 // of finalizing the given order. It returns an error if the requested order
-// does not belong to the requested account, or if the requsted MTC does not
+// does not belong to the requested account, or if the requested MTC does not
 // belong to the requested order. It also returns an error if the MTC is not yet
 // ready.
 func (ra *RegistrationAuthorityImpl) GetStandaloneForOrder(ctx context.Context, req *rapb.GetMTCForOrderRequest) (*rapb.MTCResponse, error) {
@@ -2668,7 +2668,7 @@ func (ra *RegistrationAuthorityImpl) GetStandaloneForOrder(ctx context.Context, 
 	}
 
 	if ra.mtcb == nil {
-		return nil, fmt.Errorf("handling GetStandalone for an MTC order: no MTCB backend")
+		return nil, fmt.Errorf("no MTCB backend")
 	}
 
 	order, err := ra.GetOrder(ctx, &rapb.GetOrderRequest{OrderID: req.OrderID})
@@ -2708,7 +2708,7 @@ func (ra *RegistrationAuthorityImpl) GetStandaloneForOrder(ctx context.Context, 
 // GetLandmarkRelativeForOrder returns the landmark-relative MTC which can be
 // constructed as a result of finalizing the given order and waiting for the
 // next landmark to be cut. It returns an error if the requested order does not
-// belong to the requested account, or if the requsted MTC does not belong to
+// belong to the requested account, or if the requested MTC does not belong to
 // the requested order. If the landmark relative cert is not yet ready, it
 // instead returns a retry-after date at which it might be ready.
 func (ra *RegistrationAuthorityImpl) GetLandmarkRelativeForOrder(ctx context.Context, req *rapb.GetMTCForOrderRequest) (*rapb.LandmarkRelativeResponse, error) {
@@ -2717,7 +2717,7 @@ func (ra *RegistrationAuthorityImpl) GetLandmarkRelativeForOrder(ctx context.Con
 	}
 
 	if ra.mtcb == nil {
-		return nil, fmt.Errorf("handling GetStandalone for an MTC order: no MTCB backend")
+		return nil, fmt.Errorf("no MTCB backend")
 	}
 
 	order, err := ra.GetOrder(ctx, &rapb.GetOrderRequest{OrderID: req.OrderID})
