@@ -2629,34 +2629,6 @@ func (ra *RegistrationAuthorityImpl) AddRateLimitOverride(ctx context.Context, r
 	}, nil
 }
 
-// GetStandalone is deprecated, call GetStandaloneForOrder instead.
-// TODO(#9170): Remove this.
-func (ra *RegistrationAuthorityImpl) GetStandalone(ctx context.Context, req *rapb.StandaloneRequest) (*rapb.StandaloneResponse, error) {
-	if core.IsAnyNilOrZero(req.MtcLogID, req.MtcSerialNumber, req.MtcSubtreeID) {
-		return nil, errIncompleteGRPCRequest
-	}
-
-	if ra.mtcb == nil {
-		return nil, fmt.Errorf("handling GetStandalone for an MTC order: no MTCB backend")
-	}
-
-	mtcbResp, err := ra.mtcb.GetStandalone(ctx, &mtcbpb.StandaloneRequest{
-		MtcLogID:        req.MtcLogID,
-		MtcSerialNumber: req.MtcSerialNumber,
-		MtcSubtreeID:    req.MtcSubtreeID,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if core.IsAnyNilOrZero(mtcbResp.CertDER) {
-		return nil, errIncompleteGRPCResponse
-	}
-	return &rapb.StandaloneResponse{
-		CertDER: mtcbResp.CertDER,
-	}, nil
-}
-
 // GetStandaloneForOrder returns the standalone MTC which was issued as a result
 // of finalizing the given order. It returns an error if the requested order
 // does not belong to the requested account, or if the requested MTC does not

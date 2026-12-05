@@ -4757,75 +4757,16 @@ func TestAddRateLimitOverride(t *testing.T) {
 	test.AssertEquals(t, mockSA.inserted.Override.Burst, ov.Override.Burst)
 }
 
-// mockMTCBGetStandalone returns some fixed values in response to
-// GetStandalone()
-type mockMTCBGetStandalone struct {
+// fakeMTCBWithStandalone returns the configured response from GetStandalone,
+// regardless of the request.
+type fakeMTCBWithStandalone struct {
 	mtcbpb.MTCBClient
+	standalone    *mtcbpb.StandaloneResponse
+	standaloneErr error
 }
 
-var errMockMTCBError error = errors.New("mock error")
-
-// GetStandalone in this mock always returns the same palindromic nonsense bytes
-// of primes, unless the request is for MtcSerialNumber 666, in which case an
-// empty StandaloneResponse and a mock error are returned; or Serial 667, in
-// which case an empty StandaloneResponse and a nil error are returned (which
-// would be abnormal MTCB behavior).
-func (mtcb *mockMTCBGetStandalone) GetStandalone(_ context.Context, req *mtcbpb.StandaloneRequest, _ ...grpc.CallOption) (*mtcbpb.StandaloneResponse, error) {
-	if req.MtcSerialNumber == 666 {
-		return &mtcbpb.StandaloneResponse{}, errMockMTCBError
-	}
-	if req.MtcSerialNumber == 667 {
-		// return an empty response and nil error, which would be a weird thing
-		return &mtcbpb.StandaloneResponse{}, nil
-	}
-	return &mtcbpb.StandaloneResponse{CertDER: []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2}}, nil
-}
-
-func TestGetStandalone(t *testing.T) {
-	_, _, ra, _, _, _, cleanup := initAuthorities(t)
-	defer cleanup()
-
-	// test error when the RA has no MTCB backend
-	_, err := ra.GetStandalone(ctx, &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3, MtcSubtreeID: 3})
-	test.AssertError(t, err, "expected failure")
-	test.AssertContains(t, err.Error(), "no MTCB backend")
-
-	mockMTCB := &mockMTCBGetStandalone{}
-	ra.mtcb = mockMTCB
-
-	testCases := []struct {
-		Name        string
-		Request     *rapb.StandaloneRequest
-		ExpectError error
-	}{
-		{
-			Name:        "Send Incomplete gRPC",
-			Request:     &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3},
-			ExpectError: errIncompleteGRPCRequest,
-		},
-		{
-			Name:        "Expect Mock Error",
-			Request:     &rapb.StandaloneRequest{MtcLogID: "6", MtcSerialNumber: 666, MtcSubtreeID: 3},
-			ExpectError: errMockMTCBError,
-		},
-		{
-			Name:        "Expect Incomplete gRPC",
-			Request:     &rapb.StandaloneRequest{MtcLogID: "9", MtcSerialNumber: 667, MtcSubtreeID: 3},
-			ExpectError: errIncompleteGRPCResponse,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.Name, func(t *testing.T) {
-			_, err := ra.GetStandalone(ctx, tc.Request)
-			test.AssertDeepEquals(t, err, tc.ExpectError)
-		})
-	}
-
-	// finally test a non-error case
-	resp, err := ra.GetStandalone(ctx, &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3, MtcSubtreeID: 3})
-	test.AssertNotError(t, err, "expected success")
-	test.AssertDeepEquals(t, resp.CertDER, []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2})
+func (mtcb *fakeMTCBWithStandalone) GetStandalone(_ context.Context, _ *mtcbpb.StandaloneRequest, _ ...grpc.CallOption) (*mtcbpb.StandaloneResponse, error) {
+	return mtcb.standalone, mtcb.standaloneErr
 }
 
 func TestGetMTCForOrderErrors(t *testing.T) {
@@ -4920,7 +4861,7 @@ func TestGetMTCForOrderErrors(t *testing.T) {
 			ra := &RegistrationAuthorityImpl{
 				clk:      fc,
 				SA:       &mockSAWithGetOrder{order: tc.order},
-				mtcb:     &mockMTCBGetStandalone{},
+				mtcb:     &fakeMTCBWithStandalone{},
 				profiles: &validationProfiles{},
 			}
 			if tc.noMTCB {
@@ -4957,40 +4898,35 @@ func TestGetStandaloneForOrder(t *testing.T) {
 
 	fc := clock.NewFake()
 	ra := &RegistrationAuthorityImpl{
-		clk:      fc,
-		mtcb:     &mockMTCBGetStandalone{},
+		clk: fc,
+		SA: &mockSAWithGetOrder{order: &corepb.Order{
+			RegistrationID:  1,
+			Status:          string(core.StatusValid),
+			Expires:         timestamppb.New(fc.Now().Add(24 * time.Hour)),
+			MtcLogID:        "44947.4.1.0.3",
+			MtcSerialNumber: 56,
+			MtcSubtreeID:    34,
+		}},
 		profiles: &validationProfiles{},
 	}
+	req := &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56}
 
-	// The mock MTCB returns an error for serial 666.
-	ra.SA = &mockSAWithGetOrder{order: &corepb.Order{
-		RegistrationID:  1,
-		Status:          string(core.StatusValid),
-		Expires:         timestamppb.New(fc.Now().Add(24 * time.Hour)),
-		MtcLogID:        "44947.4.1.0.3",
-		MtcSerialNumber: 666,
-		MtcSubtreeID:    34,
-	}}
-	_, err := ra.GetStandaloneForOrder(context.Background(), &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 666})
-	if !errors.Is(err, errMockMTCBError) {
-		t.Errorf("got error %v, want %v", err, errMockMTCBError)
+	errFakeMTCB := errors.New("fake error")
+	ra.mtcb = &fakeMTCBWithStandalone{standaloneErr: errFakeMTCB}
+	_, err := ra.GetStandaloneForOrder(context.Background(), req)
+	if !errors.Is(err, errFakeMTCB) {
+		t.Errorf("got error %v, want %v", err, errFakeMTCB)
 	}
 
-	ra.SA = &mockSAWithGetOrder{order: &corepb.Order{
-		RegistrationID:  1,
-		Status:          string(core.StatusValid),
-		Expires:         timestamppb.New(fc.Now().Add(24 * time.Hour)),
-		MtcLogID:        "44947.4.1.0.3",
-		MtcSerialNumber: 56,
-		MtcSubtreeID:    34,
-	}}
-	resp, err := ra.GetStandaloneForOrder(context.Background(), &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56})
+	ra.mtcb = &fakeMTCBWithStandalone{standalone: &mtcbpb.StandaloneResponse{CertDER: []byte{1, 2, 3}}}
+	resp, err := ra.GetStandaloneForOrder(context.Background(), req)
 	if err != nil {
 		t.Fatalf("GetStandaloneForOrder: %s", err)
 	}
-	test.AssertDeepEquals(t, resp.CertDER, []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2})
+	test.AssertDeepEquals(t, resp.CertDER, []byte{1, 2, 3})
 
-	// TODO(#9170): Test the certificate property list once the MTCB provides it.
+	// TODO(#9170): Test the certificate property list once the RA forwards it
+	// from the MTCB.
 }
 
 func TestGetLandmarkRelativeForOrder(t *testing.T) {
@@ -5007,7 +4943,7 @@ func TestGetLandmarkRelativeForOrder(t *testing.T) {
 			MtcSerialNumber: 56,
 			MtcSubtreeID:    34,
 		}},
-		mtcb:     &mockMTCBGetStandalone{},
+		mtcb:     &fakeMTCBWithStandalone{},
 		profiles: &validationProfiles{},
 	}
 
