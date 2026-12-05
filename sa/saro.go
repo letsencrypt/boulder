@@ -307,7 +307,7 @@ func (ssa *SQLStorageAuthorityRO) GetRevocationStatus(ctx context.Context, req *
 		return nil, errIncompleteRequest
 	}
 	if !core.ValidSerial(req.Serial) {
-		return nil, fmt.Errorf("invalid certificate serial %s", req.Serial)
+		return nil, berrors.NotFoundError("invalid certificate serial %s", req.Serial)
 	}
 
 	var model revokedCertModel
