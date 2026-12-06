@@ -11,6 +11,10 @@ on:
     - 'sa/db-next/**/*.sql'
     - 'sa/db/**/*.sql'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check-changes:
     runs-on: ubuntu-latest
