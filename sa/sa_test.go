@@ -535,6 +535,14 @@ func TestGetCertificateInvalidSerial(t *testing.T) {
 	}
 }
 
+func TestGetRevocationStatusInvalidSerial(t *testing.T) {
+	sa, _ := initSA(t)
+	_, err := sa.GetRevocationStatus(ctx, &sapb.Serial{Serial: "123"})
+	if err == nil || !errors.Is(err, berrors.NotFound) {
+		t.Errorf("GetRevocationStatus(123): got %v, want NotFound error", err)
+	}
+}
+
 func TestAddCertificate(t *testing.T) {
 	sa, clk := initSA(t)
 
