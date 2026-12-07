@@ -20,6 +20,7 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jmhodges/clock"
+	"golang.org/x/mod/sumdb/note"
 	"golang.org/x/mod/sumdb/tlog"
 
 	"github.com/letsencrypt/boulder/blog"
@@ -250,7 +251,7 @@ func (m *mtca) Preflight(ctx context.Context) error {
 	tree := tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}
 	signedNote, err := m.checkpointNote(tree, latest.MTCASignature)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading checkpoint state from DB: %s", err)
 	}
 	return m.serveCheckpoint(ctx, tree, signedNote)
 }
@@ -755,6 +756,18 @@ func (m *mtca) checkpointNote(tree tlog.Tree, mtcaCosignatureLine []byte) ([]byt
 	// Verify the checkpoint note.
 	_, _, err = checkpoint.Open(signedNote, m.verifier)
 	if err != nil {
+		uv, ok := errors.AsType[*note.UnverifiedNoteError](err)
+		if ok {
+			if len(uv.Note.UnverifiedSigs) != 1 {
+				return nil, fmt.Errorf("%d unverified sigs; expected 1 verified sig", len(uv.Note.Sigs))
+			}
+			return nil, fmt.Errorf("verifying checkpoint of tree size %d: no signature verified. "+
+				"1 unverified sig with key name %q and key ID %08x, want sig from key name %q and key ID %08x",
+				tree.N,
+				uv.Note.UnverifiedSigs[0].Name, uv.Note.UnverifiedSigs[0].Hash,
+				m.logID.CACosignerName(), m.cosigner.KeyID())
+
+		}
 		return nil, fmt.Errorf("verifying checkpoint of tree size %d: %s", tree.N, err)
 	}
 	return signedNote, nil

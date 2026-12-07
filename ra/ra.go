@@ -1676,11 +1676,12 @@ func (ra *RegistrationAuthorityImpl) revokeCertificate(ctx context.Context, cert
 	}
 
 	_, err = ra.SA.RevokeCertificate(ctx, &sapb.RevokeCertificateRequest{
-		Serial:   serialString,
-		Reason:   int64(reason),
-		Date:     timestamppb.New(ra.clk.Now()),
-		IssuerID: int64(issuerID),
-		ShardIdx: shardIdx,
+		Serial:              serialString,
+		Reason:              int64(reason),
+		Date:                timestamppb.New(ra.clk.Now()),
+		IssuerID:            int64(issuerID),
+		ShardIdx:            shardIdx,
+		CertificateNotAfter: timestamppb.New(cert.NotAfter),
 	})
 	if err != nil {
 		return err
@@ -2105,6 +2106,7 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 	var cert *x509.Certificate
 	var issuerID issuance.NameID
 	var shard int64
+	var certificateNotAfter time.Time
 	if !req.Malformed {
 		// As long as we don't believe the cert will be malformed, we should
 		// get the precertificate so we can block its pubkey if necessary.
@@ -2125,6 +2127,7 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 		if err != nil {
 			return nil, err
 		}
+		certificateNotAfter = cert.NotAfter
 	} else {
 		// But if the cert is malformed, we at least still need its IssuerID.
 		var status *corepb.CertificateStatus
@@ -2134,6 +2137,7 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 		}
 		issuerID = issuance.NameID(status.IssuerID)
 		shard = req.CrlShard
+		certificateNotAfter = status.NotAfter.AsTime()
 	}
 
 	// We revoke the cert before adding it to the blocked keys list, to avoid a
@@ -2141,11 +2145,12 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 	// from this operation until after we add the key to the blocked keys list,
 	// since that addition needs to happen no matter what.
 	_, revokeErr := ra.SA.RevokeCertificate(ctx, &sapb.RevokeCertificateRequest{
-		Serial:   req.Serial,
-		Reason:   int64(reasonCode),
-		Date:     timestamppb.New(ra.clk.Now()),
-		IssuerID: int64(issuerID),
-		ShardIdx: shard,
+		Serial:              req.Serial,
+		Reason:              int64(reasonCode),
+		Date:                timestamppb.New(ra.clk.Now()),
+		IssuerID:            int64(issuerID),
+		ShardIdx:            shard,
+		CertificateNotAfter: timestamppb.New(certificateNotAfter),
 	})
 
 	// Failing to add the key to the blocked keys list is a worse failure than
