@@ -7,7 +7,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.32.38
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.107.3
 	github.com/aws/smithy-go v1.27.9
-	github.com/eggsampler/acme/v3 v3.8.1
+	github.com/eggsampler/acme/v3 v3.8.3-0.20261202113229-de96cf9e2a9d
 	github.com/go-jose/go-jose/v4 v4.1.8
 	github.com/go-sql-driver/mysql v1.9.1
 	github.com/golang/groupcache v0.0.0-20210331224755-41bb18bfe9da
@@ -27,7 +27,7 @@ require (
 	github.com/redis/go-redis/extra/redisotel/v9 v9.5.3
 	github.com/redis/go-redis/v9 v9.20.1
 	github.com/titanous/rocacheck v0.0.0-20171023193734-afe73141d399
-	github.com/weppos/publicsuffix-go v0.50.4-0.20261018191641-fa5685825dd4
+	github.com/weppos/publicsuffix-go v0.50.4
 	github.com/zmap/zcrypto v0.0.0-20261120153550-cc58b1c3510f
 	github.com/zmap/zlint/v3 v3.7.3-rc1
 	go.opentelemetry.io/otel v1.47.0

@@ -12,6 +12,8 @@ service MTCB {
   rpc GetStandalone(StandaloneRequest) returns (StandaloneResponse) {}
   // GetLandmarkRelative returns a landmark-relative certificate.
   rpc GetLandmarkRelative(LandmarkRelativeRequest) returns (LandmarkRelativeResponse) {}
+  // GetMetadata returns metadata about a given certificate.
+  rpc GetMetadata(MetadataRequest) returns (Metadata) {}
 }
 
 message StandaloneReadyRequest {
@@ -48,4 +50,13 @@ message LandmarkRelativeResponse {
   // Next unused field number: 3
   bytes certDER = 1;
   bytes certPropList = 2;
+}
+
+message MetadataRequest {
+  string mtcLogID = 1;
+  uint64 mtcSerialNumber = 2;
+}
+
+message Metadata {
+  int64 registrationID = 1;
 }

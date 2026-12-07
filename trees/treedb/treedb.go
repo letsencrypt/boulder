@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/letsencrypt/boulder/db"
+	berrors "github.com/letsencrypt/boulder/errors"
 	"github.com/letsencrypt/boulder/trees"
 )
 
@@ -385,4 +386,20 @@ func (tx txImpl) AddSerials(ctx context.Context, inputs []*SerialMetadataModel) 
 	}
 
 	return mi.Insert(ctx, tx.tx)
+}
+
+func (i *Impl) GetSerialMetadata(ctx context.Context, mtcLogID string, mtcSerialNumber uint64) (*SerialMetadataModel, error) {
+	res, err := i.db.Get(ctx, &SerialMetadataModel{}, mtcLogID, mtcSerialNumber)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, berrors.NotFoundError("no metadata for serial %d in log %q", mtcSerialNumber, mtcLogID)
+		}
+		return nil, err
+	}
+
+	sm, ok := res.(*SerialMetadataModel)
+	if !ok {
+		return nil, fmt.Errorf("incorrect type %T from Get()", res)
+	}
+	return sm, nil
 }

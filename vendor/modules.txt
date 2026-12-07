@@ -140,8 +140,8 @@ github.com/beorn7/perks/quantile
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
-# github.com/eggsampler/acme/v3 v3.8.1
-## explicit; go 1.11
+# github.com/eggsampler/acme/v3 v3.8.3-0.20261202113229-de96cf9e2a9d
+## explicit; go 1.26
 github.com/eggsampler/acme/v3
 # github.com/fsnotify/fsnotify v1.6.0
 ## explicit; go 1.16
@@ -278,7 +278,7 @@ github.com/redis/go-redis/v9/push
 # github.com/titanous/rocacheck v0.0.0-20171023193734-afe73141d399
 ## explicit
 github.com/titanous/rocacheck
-# github.com/weppos/publicsuffix-go v0.50.4-0.20261018191641-fa5685825dd4
+# github.com/weppos/publicsuffix-go v0.50.4
 ## explicit; go 1.24.0
 github.com/weppos/publicsuffix-go/publicsuffix
 # github.com/zmap/zcrypto v0.0.0-20261120153550-cc58b1c3510f

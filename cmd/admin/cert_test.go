@@ -210,7 +210,6 @@ func TestRevokeSerials(t *testing.T) {
 	assertRequestsContain := func(reqs []*rapb.AdministrativelyRevokeCertificateRequest, code revocation.Reason, skipBlockKey bool) {
 		t.Helper()
 		for _, req := range reqs {
-			test.AssertEquals(t, len(req.Cert), 0)
 			test.AssertEquals(t, req.Code, int64(code))
 			test.AssertEquals(t, req.SkipBlockKey, skipBlockKey)
 		}

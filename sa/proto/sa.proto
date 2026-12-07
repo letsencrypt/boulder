@@ -309,7 +309,7 @@ message AuthorizationID2 {
 }
 
 message RevokeCertificateRequest {
-  // Next unused field number: 10
+  // Next unused field number: 11
   string serial = 1;
   int64 reason = 2;
   reserved 3; // Previously dateNS
@@ -319,6 +319,7 @@ message RevokeCertificateRequest {
   bytes response = 4;
   int64 issuerID = 6;
   int64 shardIdx = 7;
+  google.protobuf.Timestamp certificateNotAfter = 10;
 }
 
 message FinalizeAuthorizationRequest {
