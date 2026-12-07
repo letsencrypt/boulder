@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -212,11 +213,9 @@ func (n staticNonce) Nonce() (string, error) {
 	return string(n), nil
 }
 
-// postAsGET signs an empty-payload POST-as-GET (RFC 8555 Section 6.3) to the
-// given URL as the client's account, sends it with the given Accept header if
-// non-empty, and returns the response and its body. Unlike the acme library's
-// methods, it exposes the response's status and headers and accepts any status.
-func postAsGET(c *client, requestURL string, accept string) (*http.Response, []byte, error) {
+// fetchWithAccept is like eggsampler's acme.Client.Fetch (which does a
+// POST-as-GET), except that it allows us to specify an Accept: header.
+func fetchWithAccept(c *client, requestURL string, accept string) (*http.Response, []byte, error) {
 	nonceResp, err := http.Head(c.Directory().NewNonce)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetching nonce: %w", err)
@@ -227,9 +226,19 @@ func postAsGET(c *client, requestURL string, accept string) (*http.Response, []b
 		return nil, nil, fmt.Errorf("no Replay-Nonce header from %s", c.Directory().NewNonce)
 	}
 
+	var alg jose.SignatureAlgorithm
+	switch c.Account.PrivateKey.(type) {
+	case *ecdsa.PrivateKey:
+		alg = jose.ES256
+	case *mldsa.PrivateKey:
+		alg = jose.MLDSA44
+	default:
+		return nil, nil, fmt.Errorf("unsupported account key type %T", c.Account.PrivateKey)
+	}
+
 	signer, err := jose.NewSigner(
 		jose.SigningKey{
-			Algorithm: jose.ES256,
+			Algorithm: alg,
 			Key:       &jose.JSONWebKey{Key: c.Account.PrivateKey, KeyID: c.Account.URL},
 		},
 		&jose.SignerOptions{

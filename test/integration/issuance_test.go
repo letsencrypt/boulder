@@ -231,7 +231,7 @@ func TestIssuanceMTC(t *testing.T) {
 	// with the Accept header that draft-ietf-plants-merkle-tree-certs-07
 	// Section 9.2 says MTC-aware clients send, and expect a response of that
 	// type: a CertificatePropertyList block followed by the certificate.
-	resp, body, err := postAsGET(client, ir.Certificate, "application/pem-certificate-chain-with-properties")
+	resp, body, err := fetchWithAccept(client, ir.Certificate, "application/pem-certificate-chain-with-properties")
 	if err != nil {
 		t.Fatalf("fetching standalone certificate: %s", err)
 	}
@@ -257,7 +257,7 @@ func TestIssuanceMTC(t *testing.T) {
 	if lrURL == "" {
 		t.Fatalf("no acme-optional-alternate Link header on standalone certificate response: %v", resp.Header)
 	}
-	resp, body, err = postAsGET(client, lrURL, "")
+	resp, body, err = fetchWithAccept(client, lrURL, "")
 	if err != nil {
 		t.Fatalf("fetching landmark-relative certificate: %s", err)
 	}
