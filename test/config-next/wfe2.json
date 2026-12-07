@@ -79,6 +79,9 @@
 		"nonceHMACKey": {
 			"keyFile": "test/secrets/nonce_prefix_key"
 		},
+		"mtcIssuers": [
+			"test/certs/webpki/mtca-1.cert.pem"
+		],
 		"chains": [
 			[
 				"test/certs/webpki/int-rsa-a.cert.pem",
