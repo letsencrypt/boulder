@@ -24,10 +24,17 @@ type Config struct {
 
 		GRPCMTCB *cmd.GRPCServerConfig
 
-		DB cmd.DBConfig `validate:"required"`
-		S3 bs3.Config   `validate:"required"`
+		DB cmd.DBConfig `validate:"optional"`
 
-		IssuerCerts []string `validate:"min=1,dive,required"`
+		S3 bs3.Config `validate:"optional"`
+
+		IssuerCerts []string `validate:"min=1,dive,optional"`
+
+		Issuers []struct {
+			DB       cmd.DBConfig `validate:"required"`
+			S3       bs3.Config   `validate:"required"`
+			CertFile string       `validate:"required"`
+		} `validate:"optional"`
 	}
 
 	Syslog        blog.Config
@@ -69,20 +76,46 @@ func main() {
 
 	clk := clock.New()
 
-	var issuers []*issuance.Certificate
-	for _, issuerPath := range c.MTCB.IssuerCerts {
-		issuer, err := issuance.LoadCertificate(issuerPath)
+	var mtcIssuers []mtcb.IssuerData
+	if len(c.MTCB.Issuers) == 0 {
+		if len(c.MTCB.IssuerCerts) != 1 {
+			cmd.Fail("two many issuers in 'IssuerCerts'; try 'Issuers' instead")
+		}
+
+		issuer, err := issuance.LoadCertificate(c.MTCB.IssuerCerts[0])
 		cmd.FailOnError(err, "Loading issuers")
-		issuers = append(issuers, issuer)
+
+		dbMap, err := sa.InitDB(c.MTCB.DB, scope, logger)
+		cmd.FailOnError(err, "Opening DB")
+
+		s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
+		cmd.FailOnError(err, "Loading S3 config")
+
+		mtcIssuers = append(mtcIssuers, mtcb.IssuerData{
+			Cert:        issuer,
+			DBConn:      treedb.New(dbMap),
+			TileStorage: s3c,
+		})
+	} else {
+		for _, conf := range c.MTCB.Issuers {
+			issuer, err := issuance.LoadCertificate(conf.CertFile)
+			cmd.FailOnError(err, "Loading issuers")
+
+			dbMap, err := sa.InitDB(c.MTCB.DB, scope, logger)
+			cmd.FailOnError(err, "Opening DB")
+
+			s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
+			cmd.FailOnError(err, "Loading S3 config")
+
+			mtcIssuers = append(mtcIssuers, mtcb.IssuerData{
+				Cert:        issuer,
+				DBConn:      treedb.New(dbMap),
+				TileStorage: s3c,
+			})
+		}
 	}
 
-	dbMap, err := sa.InitDB(c.MTCB.DB, scope, logger)
-	cmd.FailOnError(err, "Opening DB")
-
-	s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
-	cmd.FailOnError(err, "Loading S3 config")
-
-	mtcbImpl, err := mtcb.New(issuers, treedb.New(dbMap), s3c, slogger, clk)
+	mtcbImpl, err := mtcb.New(mtcIssuers, slogger, clk)
 	cmd.FailOnError(err, "Building MTCB")
 
 	srv := bgrpc.NewServer(c.MTCB.GRPCMTCB, logger).Add(
