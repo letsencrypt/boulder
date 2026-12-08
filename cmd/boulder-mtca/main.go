@@ -165,6 +165,7 @@ func main() {
 		treedb.New(dbMap),
 		s3c,
 		slogger,
+		scope,
 		clk)
 	cmd.FailOnError(err, "Building MTCA")
 

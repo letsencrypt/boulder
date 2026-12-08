@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -20,6 +21,8 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jmhodges/clock"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"golang.org/x/mod/sumdb/tlog"
 
 	"github.com/letsencrypt/boulder/blog"
@@ -37,11 +40,93 @@ import (
 	"github.com/letsencrypt/boulder/trees/treedb"
 )
 
+// maximum pool size, and upper bound for associated metric buckets
+const maxPoolSize int = 100
+
 var ErrIssuanceLogAlreadyInitialized = errors.New("issuance log already initialized")
 var ErrCheckpointNotReady = errors.New("not ready - no mirror signature")
 var ErrCheckpointChanged = errors.New("served checkpoint is not the one this MTCA last wrote")
 
 var _ mtcapb.MTCAServer = &mtca{}
+
+type mtcaMetrics struct {
+	issueAttempts           *prometheus.CounterVec
+	lastSeqSuccessTimestamp prometheus.Gauge
+	sequenceBatchSize       prometheus.Histogram
+	sequenceDuration        *prometheus.HistogramVec
+	sequenceTxDuration      *prometheus.HistogramVec
+	signatureDuration       prometheus.Histogram
+	signatureErrors         prometheus.Counter
+	tileStoreDurations      *prometheus.HistogramVec
+	treeSize                prometheus.Gauge
+}
+
+func roundedExponentialBucketsRange(min, max float64, count, decimals int) []float64 {
+	buckets := prometheus.ExponentialBucketsRange(min, max, count)
+	scale := math.Pow(10, float64(decimals))
+
+	rounded := make([]float64, 0, len(buckets))
+	for _, b := range buckets {
+		val := math.Round(b*scale) / scale
+		if len(rounded) == 0 || val > rounded[len(rounded)-1] {
+			rounded = append(rounded, val)
+		}
+	}
+	return rounded
+}
+
+func newMTCAMetrics(register prometheus.Registerer) *mtcaMetrics {
+	issueAttempts := promauto.With(register).NewCounterVec(prometheus.CounterOpts{
+		Name: "mtca_issue_attempts_total",
+		Help: "Total count of Issue attempts, with result as success, or a selection of error reasons",
+	}, []string{"result"})
+	lastSeqSuccessTimestamp := promauto.With(register).NewGauge(prometheus.GaugeOpts{
+		Name: "mtca_last_sequence_success_timestamp_seconds",
+		Help: "Timestamp of last sequence success",
+	})
+	sequenceBatchBuckets := roundedExponentialBucketsRange(1, float64(maxPoolSize), 8, 0)
+	sequenceBatchSize := promauto.With(register).NewHistogram(prometheus.HistogramOpts{
+		Name:    "mtca_sequence_batch_size",
+		Buckets: sequenceBatchBuckets,
+		Help:    "Histogram of observations of batch sizes taken during sequence passes",
+	})
+	sequenceDuration := promauto.With(register).NewHistogramVec(prometheus.HistogramOpts{
+		Name: "mtca_sequence_pass_duration_seconds",
+		Help: "Histogram of observations of complete sequence passes including the DB transaction and HSM signing operation",
+	}, []string{"result"})
+	sequenceTxDuration := promauto.With(register).NewHistogramVec(prometheus.HistogramOpts{
+		Name: "mtca_sequence_transaction_duration_seconds",
+		Help: "Histogram of observations DB transaction duration while sequencing",
+	}, []string{"result"})
+	signatureDuration := promauto.With(register).NewHistogram(prometheus.HistogramOpts{
+		Name: "mtca_signature_duration_seconds",
+		Help: "Histogram of observations of HSM signing operation while sequencing",
+	})
+	signatureErrors := promauto.With(register).NewCounter(prometheus.CounterOpts{
+		Name: "mtca_signature_errors",
+		Help: "Counter of signature errors by issuer",
+	})
+	tileStoreDurations := promauto.With(register).NewHistogramVec(prometheus.HistogramOpts{
+		Name: "mtca_tile_store_duration_seconds",
+		Help: "Observations of tile store operation durations",
+	}, []string{"operation", "result"})
+	treeSize := promauto.With(register).NewGauge(prometheus.GaugeOpts{
+		Name: "mtca_tree_size",
+		Help: "Current merkle tree size",
+	})
+
+	return &mtcaMetrics{
+		issueAttempts,
+		lastSeqSuccessTimestamp,
+		sequenceBatchSize,
+		sequenceDuration,
+		sequenceTxDuration,
+		signatureDuration,
+		signatureErrors,
+		tileStoreDurations,
+		treeSize,
+	}
+}
 
 // New creates a new MTCA service.
 func New(
@@ -52,6 +137,7 @@ func New(
 	treeDB checkpointDB,
 	s3c simpleS3,
 	logger blog.Logger,
+	registry *prometheus.Registry,
 	clk clock.Clock,
 ) (*mtca, error) {
 	if !issuer.Cert.IsMTC() {
@@ -69,14 +155,18 @@ func New(
 		issuer:   issuer,
 		profiles: profiles,
 		logID:    logID,
-		pool:     &pool{maxSize: 100},
+		pool:     &pool{maxSize: maxPoolSize},
 
 		sequencingPeriod: sequencingPeriod,
 
 		treedb: treeDB,
 		s3c:    s3c,
 		log:    logger,
-		clk:    clk,
+		// A consistent "issuer" label (as the string of the CA relative OID)
+		// makes every MTCA metric more ergonomic versus, for example, a
+		// deployment instance ID.
+		metrics: newMTCAMetrics(prometheus.WrapRegistererWith(prometheus.Labels{"issuer": logID.CAID().String()}, registry)),
+		clk:     clk,
 	}
 
 	cosigner, err := cosignature.NewCosigner(logID.CAID(), logID.Origin(), issuer.Signer)
@@ -125,10 +215,11 @@ type mtca struct {
 
 	// TODO: decide whether we want to route this through the SA or an SA-like object,
 	// or keep a direct DB connection from the MTCA.
-	treedb checkpointDB
-	s3c    simpleS3
-	log    blog.Logger
-	clk    clock.Clock
+	treedb  checkpointDB
+	s3c     simpleS3
+	log     blog.Logger
+	metrics *mtcaMetrics
+	clk     clock.Clock
 }
 
 // checkpointDB is the subset of treedb.Impl the MTCA uses, so tests can
@@ -245,6 +336,9 @@ func (m *mtca) Preflight(ctx context.Context) error {
 			tileBasedHash)
 	}
 
+	// Preflight observation of tree size
+	m.metrics.treeSize.Set(float64(latest.TreeSize))
+
 	m.frontier = frontier
 
 	tree := tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}
@@ -311,15 +405,18 @@ type issuanceNotification struct {
 // Safe for concurrent calls. Implements a gRPC method.
 func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.IssueResponse, error) {
 	if core.IsAnyNilOrZero(req.Pubkey, req.Identifiers, req.Profile, req.EventID, req.RegistrationID) {
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: invalid request"}).Inc()
 		return nil, fmt.Errorf("invalid request")
 	}
 	key, err := x509.ParsePKIXPublicKey(req.Pubkey)
 	if err != nil {
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: pubkey parsing"}).Inc()
 		return nil, fmt.Errorf("parsing public key: %s", err)
 	}
 
 	profile, ok := m.profiles[req.Profile]
 	if !ok {
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: unrecognized profile"}).Inc()
 		return nil, fmt.Errorf("unrecognized profile name: %q", req.Profile)
 	}
 
@@ -327,6 +424,7 @@ func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.Iss
 
 	dnsNames, ipAddresses, err := identifier.FromProtoSlice(req.Identifiers).ToValues()
 	if err != nil {
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: identifier values"}).Inc()
 		return nil, err
 	}
 
@@ -342,16 +440,19 @@ func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.Iss
 		IPAddresses: ipAddresses,
 	})
 	if err != nil {
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: prepare"}).Inc()
 		return nil, fmt.Errorf("preparing x509 certificate: %s", err)
 	}
 
 	mtcle, err := entry.FromX509(lintCertBytes, crypto.SHA256)
 	if err != nil {
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: generating MTCLogEntry"}).Inc()
 		return nil, fmt.Errorf("generating MTCLogEntry: %s", err)
 	}
 
 	mtcpk, err := pubkey.FromCryptoPubkey(key)
 	if err != nil {
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: generating MTCPubkey"}).Inc()
 		return nil, fmt.Errorf("generating MTCPubkey: %s", err)
 	}
 
@@ -367,16 +468,21 @@ func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.Iss
 		ch:             ch,
 	})
 	if err != nil {
+		// pool.append has just one error case, a full pool
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: pool full"}).Inc()
 		return nil, err
 	}
 
 	select {
 	case <-ctx.Done():
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: timed out"}).Inc()
 		return nil, ctx.Err()
 	case res := <-ch:
 		if res.errored {
+			m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: sequencing"}).Inc()
 			return nil, fmt.Errorf("error during sequencing")
 		}
+		m.metrics.issueAttempts.With(prometheus.Labels{"result": "success"}).Inc()
 		return &mtcapb.IssueResponse{
 			MtcLogID:        m.logID.String(),
 			MtcSerialNumber: res.serialNumber,
@@ -393,25 +499,17 @@ func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.Iss
 // there are no inflight RPCs from clients, which in turn ensures that we have sequenced everything
 // had in the pool.
 func (m *mtca) Loop(ctx context.Context) {
-	since := time.Now()
+	since := m.clk.Now()
 	ticker := time.NewTicker(m.sequencingPeriod)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			err := m.sequence(ctx)
+			err := m.sequenceWithMetrics(ctx, since)
 			if err != nil {
-				if errors.Is(err, ErrCheckpointNotReady) {
-					if time.Since(since) > 10*m.sequencingPeriod {
-						m.log.Error(ctx, "can't sequence, latest checkpoint lacks mirror cosignature", err,
-							slog.Duration("wait", time.Since(since).Round(time.Millisecond)))
-					}
-				} else {
-					m.log.Error(ctx, "Sequence failed", err)
-				}
 				continue
 			}
-			since = time.Now()
+			since = m.clk.Now()
 		case <-ctx.Done():
 			// Given the structure of main(), this context will only be cancelled once
 			// GracefulStop has finished. That means all in-flight RPCs have returned,
@@ -426,6 +524,31 @@ func (m *mtca) Loop(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// sequenceWithMetrics is a wrapper around the primary sequence() call to
+// facilitate collection and testability of metrics.
+func (m *mtca) sequenceWithMetrics(ctx context.Context, since time.Time) error {
+	// sequence pass duration measurement (via `start``) is distinct from total
+	// sequencing period timeout measurement (via parameter `since`)
+	start := m.clk.Now()
+	err := m.sequence(ctx)
+	if err != nil {
+		if errors.Is(err, ErrCheckpointNotReady) {
+			if m.clk.Since(since) > 10*m.sequencingPeriod {
+				m.log.Error(ctx, "can't sequence, latest checkpoint lacks mirror cosignature", err,
+					slog.Duration("wait", m.clk.Since(since).Round(time.Millisecond)))
+				m.metrics.sequenceDuration.With(prometheus.Labels{"result": "timeout"}).Observe(m.clk.Since(start).Seconds())
+			}
+		} else {
+			m.log.Error(ctx, "Sequence failed", err)
+			m.metrics.sequenceDuration.With(prometheus.Labels{"result": "failed"}).Observe(m.clk.Since(start).Seconds())
+		}
+		return err
+	}
+	m.metrics.lastSeqSuccessTimestamp.Set(float64(m.clk.Now().Unix()))
+	m.metrics.sequenceDuration.With(prometheus.Labels{"result": "success"}).Observe(m.clk.Since(start).Seconds())
+	return nil
 }
 
 // sequence takes all entries from the pool, writes them to tile storage, signs
@@ -466,9 +589,13 @@ func (m *mtca) sequence(ctx context.Context) error {
 
 	// Pull the contents of the pool.
 	entries := m.pool.take()
-	if len(entries) == 0 {
+	entriesCount := len(entries)
+	if entriesCount == 0 {
 		return nil
 	}
+
+	// add an observation of the size of the batch taken
+	m.metrics.sequenceBatchSize.Observe(float64(entriesCount))
 
 	// Since we've taken ownership of the previously-pooled entries, make sure we notify
 	// the waiting RPCs of either a success or a failure.
@@ -544,14 +671,17 @@ func (m *mtca) sequence(ctx context.Context) error {
 		)
 	}
 
+	observationStart := m.clk.Now()
 	// First stage to a pending area. After signing and storing to the DB
 	// (but before publishing a new checkpoint signed note), we will flush
 	// to the live location. This ensures we've persisted the tiles before
 	// committing to a tree hash by signing it.
 	err = candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
 	if err != nil {
+		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "stage_candidate", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
 		return fmt.Errorf("staging candidate tiles: %s", err)
 	}
+	m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "stage_candidate", "result": "success"}).Observe(m.clk.Since(observationStart).Seconds())
 
 	newCheckpoint := &treedb.CheckpointModel{
 		ID:              0,
@@ -583,6 +713,7 @@ func (m *mtca) sequence(ctx context.Context) error {
 
 	var caSig []byte
 	var signedNote []byte
+	txStart := m.clk.Now()
 	_, err = m.treedb.WithTransaction(ctx, func(tx treedb.Tx) (any, error) {
 		// Lock the latestCheckpoint row for this mtcLogID.
 		latestID, err := tx.SelectLatestForUpdate(ctx, m.logID.String())
@@ -599,12 +730,15 @@ func (m *mtca) sequence(ctx context.Context) error {
 			return nil, err
 		}
 
+		observationStart := m.clk.Now()
 		// Note that we're doing HSM work while holding a database lock. That's intentional; the database lock
 		// is to prevent the possibility of a concurrent signer on the same tree.
 		caSig, signedNote, err = m.signCheckpoint(newCheckpoint)
 		if err != nil {
+			m.metrics.signatureErrors.Inc()
 			return nil, err
 		}
+		m.metrics.signatureDuration.Observe(m.clk.Since(observationStart).Seconds())
 
 		err = tx.AddMTCASignature(ctx, newCheckpoint.ID, caSig, m.logID.String())
 		if err != nil {
@@ -619,11 +753,16 @@ func (m *mtca) sequence(ctx context.Context) error {
 		return nil, nil
 	})
 	if err != nil {
+		m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "failed"}).Observe(m.clk.Since(txStart).Seconds())
 		return err
 	}
+	m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "success"}).Observe(m.clk.Since(txStart).Seconds())
 
 	m.frontier = candidate
+	// make an observation of tree size
+	m.metrics.treeSize.Set(float64(m.frontier.TreeSize()))
 
+	observationStart = m.clk.Now()
 	// Write the tiles to a live serving location.
 	//
 	// TODO(#8902): This should include indefinite retries on error. We've committed to the
@@ -632,8 +771,10 @@ func (m *mtca) sequence(ctx context.Context) error {
 	// the next sequencing pass serves a newer one.
 	err = m.frontier.Publish(ctx, m.s3c, m.logID.TilePrefix())
 	if err != nil {
+		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "publish_frontier", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
 		return fmt.Errorf("publishing tiles: %s", err)
 	}
+	m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "publish_frontier", "result": "success"}).Observe(m.clk.Since(observationStart).Seconds())
 
 	coveringSubtrees, err := subtree.FindCoveringSubtrees(latest.TreeSize, m.frontier.TreeSize())
 	if err != nil {
@@ -669,10 +810,13 @@ func (m *mtca) sequence(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("hashing subtree: %s", err)
 		}
+		observationStart := m.clk.Now()
 		subtreeSig, err := m.cosigner.CosignSubtree(s.Start, s.End, subtreeHash)
 		if err != nil {
+			m.metrics.signatureErrors.Inc()
 			return fmt.Errorf("signing subtree: %s", err)
 		}
+		m.metrics.signatureDuration.Observe(m.clk.Since(observationStart).Seconds())
 		subtreeID, err := m.treedb.InsertSubtree(ctx, &treedb.SubtreeModel{
 			MTCLogID:        m.logID.String(),
 			MTCASignature:   subtreeSig,
@@ -763,7 +907,16 @@ func (m *mtca) checkpointNote(tree tlog.Tree, mtcaCosignatureLine []byte) ([]byt
 // serveCheckpoint writes signedNote, the verified checkpoint of tree, to tile
 // storage. It must be called only after the tiles the tree covers are
 // published.
-func (m *mtca) serveCheckpoint(ctx context.Context, tree tlog.Tree, signedNote []byte) error {
+func (m *mtca) serveCheckpoint(ctx context.Context, tree tlog.Tree, signedNote []byte) (err error) {
+	start := m.clk.Now()
+	defer func() {
+		// This func closes over the named value `err`, so can reference it
+		result := "success"
+		if err != nil {
+			result = "failed"
+		}
+		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "serve_checkpoint", "result": result}).Observe(m.clk.Since(start).Seconds())
+	}()
 	etag, err := m.writeCheckpoint(ctx, signedNote, m.servedCheckpointETag)
 	if errors.Is(err, ErrCheckpointChanged) {
 		// The served checkpoint may be a valid earlier one of ours, from before a
