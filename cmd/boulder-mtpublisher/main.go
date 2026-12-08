@@ -120,6 +120,7 @@ func main() {
 	realmMirrors, err := cosignerList.ForRealm(c.MTPublisher.Cosigners.Realm)
 	cmd.FailOnError(err, "Selecting the mirrors for this realm")
 
+	metrics := mtpublisher.NewMTPubMetrics(scope)
 	src := mtpublisher.NewSource(s3c, logID.TilePrefix())
 	cosigningMirrors := realmMirrors.ForPurpose(cosigners.PurposeIssuance, logID.CAID())
 	if len(cosigningMirrors) == 0 {
@@ -127,18 +128,18 @@ func main() {
 	}
 	var cosigning []mtpublisher.Mirror
 	for _, mirror := range cosigningMirrors {
-		client, err := mtpublisher.NewMirrorClient(mirror.SubmissionPrefix, mirror.MonitoringPrefix, src, mirror.BaseID.String(), mirror.PublicKey, c.MTPublisher.MirrorTimeout.Duration)
+		client, err := mtpublisher.NewMirrorClient(mirror.SubmissionPrefix, mirror.MonitoringPrefix, src, mirror.BaseID.String(), mirror.PublicKey, c.MTPublisher.MirrorTimeout.Duration, metrics)
 		cmd.FailOnError(err, fmt.Sprintf("Creating client for mirror %s (%s)", mirror.BaseID, mirror.FriendlyName))
 		cosigning = append(cosigning, client)
 	}
 	var submitOnly []mtpublisher.Mirror
 	for _, mirror := range realmMirrors.ForPurpose(cosigners.PurposeSubmissionOnly, logID.CAID()) {
-		client, err := mtpublisher.NewMirrorClient(mirror.SubmissionPrefix, mirror.MonitoringPrefix, src, mirror.BaseID.String(), mirror.PublicKey, c.MTPublisher.MirrorTimeout.Duration)
+		client, err := mtpublisher.NewMirrorClient(mirror.SubmissionPrefix, mirror.MonitoringPrefix, src, mirror.BaseID.String(), mirror.PublicKey, c.MTPublisher.MirrorTimeout.Duration, metrics)
 		cmd.FailOnError(err, fmt.Sprintf("Creating client for mirror %s (%s)", mirror.BaseID, mirror.FriendlyName))
 		submitOnly = append(submitOnly, client)
 	}
 
-	publisher, err := mtpublisher.New(treedb.New(dbMap), c.MTPublisher.PollInterval.Duration, logID, caVerifier, cosigning, submitOnly, slogger)
+	publisher, err := mtpublisher.New(treedb.New(dbMap), c.MTPublisher.PollInterval.Duration, logID, caVerifier, cosigning, submitOnly, metrics, slogger)
 	cmd.FailOnError(err, "Failed to create MTPublisher")
 
 	ctx, cancel := context.WithCancel(context.Background())

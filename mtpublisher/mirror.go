@@ -11,10 +11,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/mod/sumdb/tlog"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/letsencrypt/boulder/core/reloid"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
@@ -55,6 +58,7 @@ type MirrorClient struct {
 	src              *Source
 	mirrorID         string
 	verifier         *cosignature.Verifier
+	metrics          *MTPubMetrics
 
 	// oldSize is the tree size of the mirror's latest cosigned checkpoint, the
 	// old size of the next add-checkpoint request.
@@ -69,7 +73,7 @@ type MirrorClient struct {
 // NewMirrorClient returns a MirrorClient that submits to the mirror's endpoints
 // under submissionPrefix and reads its checkpoint under monitoringPrefix,
 // giving each request timeout to complete.
-func NewMirrorClient(submissionPrefix, monitoringPrefix string, src *Source, mirrorID string, mirrorPublicKey *mldsa.PublicKey, timeout time.Duration) (*MirrorClient, error) {
+func NewMirrorClient(submissionPrefix, monitoringPrefix string, src *Source, mirrorID string, mirrorPublicKey *mldsa.PublicKey, timeout time.Duration, metrics *MTPubMetrics) (*MirrorClient, error) {
 	if submissionPrefix == "" {
 		return nil, errors.New("empty mirror submission prefix")
 	}
@@ -94,6 +98,7 @@ func NewMirrorClient(submissionPrefix, monitoringPrefix string, src *Source, mir
 		src:              src,
 		mirrorID:         mirrorID,
 		verifier:         verifier,
+		metrics:          metrics,
 	}, nil
 }
 
@@ -132,16 +137,30 @@ func (m *MirrorClient) post(ctx context.Context, path, contentType string, compr
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	return m.doClientReq(req, strings.TrimPrefix(path, "/"))
+}
+
+// doClientReq uses the MirrorClient http client to send request `req` and
+// returns the response status and body, recording the request's duration,
+// response code, and endpoint.
+func (m *MirrorClient) doClientReq(req *http.Request, endpoint string) (int, []byte, error) {
+	observationStart := time.Now()
+	defer func() {
+		m.metrics.requestDurations.With(prometheus.Labels{"mirror": m.mirrorID, "endpoint": endpoint}).Observe(time.Since(observationStart).Seconds())
+	}()
 	resp, err := m.client.Do(req)
 	if err != nil {
+		m.metrics.httpResponses.With(prometheus.Labels{"mirror": m.mirrorID, "endpoint": endpoint, "code": "request_failed"}).Inc()
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(http.MaxBytesReader(nil, resp.Body, maxMirrorResponseSize))
 	if err != nil {
+		m.metrics.httpResponses.With(prometheus.Labels{"mirror": m.mirrorID, "endpoint": endpoint, "code": "parse_failed"}).Inc()
 		return 0, nil, fmt.Errorf("reading mirror response: %s", err)
 	}
+	m.metrics.httpResponses.With(prometheus.Labels{"mirror": m.mirrorID, "endpoint": endpoint, "code": strconv.Itoa(resp.StatusCode)}).Inc()
 	return resp.StatusCode, respBody, nil
 }
 
@@ -215,11 +234,19 @@ func (m *MirrorClient) addEntries(ctx context.Context, origin string, tree tlog.
 		if err != nil {
 			return nil, err
 		}
+		// Count only the entries this request carried: a mirror that already
+		// holds entries can advertise progress past what was sent.
+		sentUploadStart := m.nextEntry
+		sentUploadEnd := sentUploadStart
+		if len(packages) > 0 {
+			sentUploadEnd = packages[len(packages)-1].End
+		}
 		switch status {
 		case http.StatusOK:
 			if len(respBody) == 0 {
 				return nil, errors.New("mirror returned no cosignature lines")
 			}
+			m.metrics.entriesUploaded.With(prometheus.Labels{"mirror": m.mirrorID}).Add(float64(sentUploadEnd - sentUploadStart))
 			m.nextEntry = tree.N
 			m.ticket = nil
 			return respBody, nil
@@ -240,11 +267,14 @@ func (m *MirrorClient) addEntries(ctx context.Context, origin string, tree tlog.
 			if info.NextEntry > tree.N {
 				return nil, fmt.Errorf("mirror wants upload_start %d, checkpoint size is %d", info.NextEntry, tree.N)
 			}
-			sentUploadStart := m.nextEntry
 			m.nextEntry = info.NextEntry
 			m.ticket = bytes.Clone(info.Ticket)
 			if info.NextEntry <= sentUploadStart {
 				return nil, fmt.Errorf("mirror made no progress from upload_start %d, wants %d", sentUploadStart, info.NextEntry)
+			}
+			if status == http.StatusAccepted {
+				// Only 202 reflects entries the mirror accepted from this upload.
+				m.metrics.entriesUploaded.With(prometheus.Labels{"mirror": m.mirrorID}).Add(float64(min(info.NextEntry, sentUploadEnd) - sentUploadStart))
 			}
 
 		default:
@@ -322,17 +352,12 @@ func (m *MirrorClient) LatestCheckpoint(ctx context.Context, origin string) (*ch
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, err := m.client.Do(req)
+	status, body, err := m.doClientReq(req, "checkpoint")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("fetching mirror checkpoint: %w", err)
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(http.MaxBytesReader(nil, resp.Body, maxMirrorResponseSize))
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading mirror checkpoint: %s", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("mirror returned status %d for its checkpoint: %s", resp.StatusCode, errorBody(body))
+	if status != http.StatusOK {
+		return nil, nil, fmt.Errorf("mirror returned status %d for its checkpoint: %s", status, errorBody(body))
 	}
 
 	mirrored, n, err := checkpoint.Open(body, m.verifier)

@@ -11,6 +11,8 @@ import (
 
 	"golang.org/x/mod/sumdb/tlog"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/letsencrypt/boulder/blog"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
@@ -62,6 +64,7 @@ type mtpublisher struct {
 	logID      *issuancelog.ID
 	mirrors    []*publisherMirror
 	caVerifier *cosignature.Verifier
+	metrics    *MTPubMetrics
 	log        blog.Logger
 	wg         sync.WaitGroup
 }
@@ -69,8 +72,9 @@ type mtpublisher struct {
 // New returns a publisher for the issuance log logID. It reconstructs each
 // checkpoint's signed note from the stored MTCA signature, verified with
 // caVerifier, and submits it to every mirror. It stores cosignatures from the
-// cosigner mirrors only.
-func New(checkpointDB checkpointDB, interval time.Duration, logID *issuancelog.ID, caVerifier *cosignature.Verifier, cosigners, submitOnly []Mirror, log blog.Logger) (*mtpublisher, error) {
+// cosigner mirrors only. metrics should be shared between Publisher and
+// MirrorClient instances.
+func New(checkpointDB checkpointDB, interval time.Duration, logID *issuancelog.ID, caVerifier *cosignature.Verifier, cosigners, submitOnly []Mirror, metrics *MTPubMetrics, log blog.Logger) (*mtpublisher, error) {
 	if interval <= 0 {
 		return nil, fmt.Errorf("interval must be positive, got %s", interval)
 	}
@@ -95,6 +99,7 @@ func New(checkpointDB checkpointDB, interval time.Duration, logID *issuancelog.I
 		logID:      logID,
 		mirrors:    publisherMirrors,
 		caVerifier: caVerifier,
+		metrics:    metrics,
 		log:        log,
 	}, nil
 }
@@ -171,16 +176,30 @@ func (p *mtpublisher) publishCheckpoint(ctx context.Context) error {
 	return nil
 }
 
+// recordMirrorHasLatest wraps metrics updates together with an indicator update
+// to mirror declaring latest.ID has been sent to the mirror, so subsequent
+// passes skip it.
+func (p *mtpublisher) recordMirrorHasLatest(mirror *publisherMirror, latest *treedb.CheckpointModel, result string) {
+	mirror.completed = latest.ID
+	p.metrics.mirrorSubmitTreeSize.With(prometheus.Labels{"mirror": mirror.ID()}).Set(float64(latest.TreeSize))
+	p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirror.ID(), "operation": "submit_checkpoint", "result": result}).Inc()
+	p.metrics.lastCheckpointCosigned.With(prometheus.Labels{"mirror": mirror.ID()}).SetToCurrentTime()
+}
+
 // submitCheckpoint submits the latest checkpoint to mirror and, if it is a
 // cosigner mirror, stores the returned signature line.
 func (p *mtpublisher) submitCheckpoint(ctx context.Context, mirror *publisherMirror, latest *treedb.CheckpointModel, cp *checkpoint.Checkpoint, signedNoteForMirror []byte) error {
+	mirrorID := mirror.ID()
 	if mirror.completed == latest.ID {
 		return nil
 	}
 
+	observationStart := time.Now()
 	// Submit the signed checkpoint to the mirror for cosigning.
 	checkpointCosignatureLine, err := mirror.SubmitCheckpoint(ctx, cp, signedNoteForMirror)
 	if err != nil {
+		p.metrics.submitDurations.With(prometheus.Labels{"mirror": mirrorID, "result": "failed"}).Observe(time.Since(observationStart).Seconds())
+		p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "submit_checkpoint", "result": "failed"}).Inc()
 		return fmt.Errorf("publishing checkpoint %d (%s size %d): %w", latest.ID, latest.MTCLogID, latest.TreeSize, err)
 	}
 	p.log.Info(ctx, "Published checkpoint to mirror",
@@ -188,23 +207,29 @@ func (p *mtpublisher) submitCheckpoint(ctx context.Context, mirror *publisherMir
 		slog.Int64("id", latest.ID),
 		slog.Int64("treesize", latest.TreeSize),
 	)
+	p.metrics.submitDurations.With(prometheus.Labels{"mirror": mirrorID, "result": "success"}).Observe(time.Since(observationStart).Seconds())
 	if !mirror.cosigner {
+		// submitOnly mirrors do not need to report a lastCheckpointCosigned
+		// metric, so don't use recordMirrorHasLatest.
 		mirror.completed = latest.ID
+		p.metrics.mirrorSubmitTreeSize.With(prometheus.Labels{"mirror": mirrorID}).Set(float64(latest.TreeSize))
+		p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "submit_checkpoint", "result": "success"}).Inc()
 		return nil
 	}
 
 	// Store the mirror's cosignature in the database.
-	err = p.treedb.AddMirrorSignature(ctx, latest.ID, mirror.ID(), checkpointCosignatureLine, p.logID.String())
+	err = p.treedb.AddMirrorSignature(ctx, latest.ID, mirrorID, checkpointCosignatureLine, p.logID.String())
 	if errors.Is(err, treedb.ErrAlreadyCosigned) {
 		p.log.Info(ctx, "Received checkpoint cosignature from mirror",
 			blog.MTCLogID(latest.MTCLogID),
 			slog.Int64("id", latest.ID),
 			slog.Int64("treesize", latest.TreeSize),
 		)
-		mirror.completed = latest.ID
+		p.recordMirrorHasLatest(mirror, latest, "already_cosigned")
 		return nil
 	}
 	if err != nil {
+		p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "submit_checkpoint", "result": "store_failed"}).Inc()
 		return fmt.Errorf("storing checkpoint %d cosignature (%s size %d): %w", latest.ID, latest.MTCLogID, latest.TreeSize, err)
 	}
 	p.log.Info(ctx, "Received and stored checkpoint cosignature from mirror",
@@ -212,7 +237,7 @@ func (p *mtpublisher) submitCheckpoint(ctx context.Context, mirror *publisherMir
 		slog.Int64("id", latest.ID),
 		slog.Int64("treesize", latest.TreeSize),
 	)
-	mirror.completed = latest.ID
+	p.recordMirrorHasLatest(mirror, latest, "success")
 	return nil
 }
 
@@ -228,6 +253,7 @@ func (p *mtpublisher) cosignSubtrees(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("selecting the unsigned subtrees of %s: %w", p.logID, err)
 	}
+	p.metrics.unsignedSubtrees.Set(float64(len(subtrees)))
 	if len(subtrees) == 0 {
 		return nil
 	}
@@ -258,10 +284,14 @@ func (p *mtpublisher) cosignSubtrees(ctx context.Context) error {
 // signSubtrees stores mirror's signature on each of subtrees that its
 // checkpoint includes.
 func (p *mtpublisher) signSubtrees(ctx context.Context, mirror *publisherMirror, subtrees []*treedb.SubtreeModel) error {
+	mirrorID := mirror.ID()
 	mirrored, mirrorLine, err := mirror.LatestCheckpoint(ctx, p.logID.Origin())
 	if err != nil {
+		p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "fetch_checkpoint", "result": "failed"}).Inc()
 		return fmt.Errorf("fetching the mirror's checkpoint of %s: %w", p.logID, err)
 	}
+	p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "fetch_checkpoint", "result": "success"}).Inc()
+	p.metrics.mirrorServedTreeSize.With(prometheus.Labels{"mirror": mirrorID}).Set(float64(mirrored.Tree.N))
 	for _, subtree := range subtrees {
 		if subtree.SubtreeEnd > mirrored.Tree.N {
 			continue
@@ -269,9 +299,10 @@ func (p *mtpublisher) signSubtrees(ctx context.Context, mirror *publisherMirror,
 
 		subtreeSignature, err := mirror.CosignSubtree(ctx, mirrored, mirrorLine, subtree.SubtreeStart, subtree.SubtreeEnd, tlog.Hash(subtree.SubtreeHash))
 		if err != nil {
+			p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "sign_subtree", "result": "failed"}).Inc()
 			return fmt.Errorf("cosigning subtree %d (%s [%d, %d)): %w", subtree.ID, subtree.MTCLogID, subtree.SubtreeStart, subtree.SubtreeEnd, err)
 		}
-		err = p.treedb.AddSubtreeMirrorSignature(ctx, subtree.ID, mirror.ID(), subtreeSignature, p.logID.String())
+		err = p.treedb.AddSubtreeMirrorSignature(ctx, subtree.ID, mirrorID, subtreeSignature, p.logID.String())
 		if errors.Is(err, treedb.ErrAlreadyCosigned) {
 			p.log.Info(ctx, "Received mirror signature for subtree",
 				blog.MTCLogID(subtree.MTCLogID),
@@ -280,9 +311,12 @@ func (p *mtpublisher) signSubtrees(ctx context.Context, mirror *publisherMirror,
 					slog.Int64("start", subtree.SubtreeStart),
 					slog.Int64("end", subtree.SubtreeEnd)),
 			)
+			p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "sign_subtree", "result": "already_cosigned"}).Inc()
+			p.metrics.lastSubtreeSigned.With(prometheus.Labels{"mirror": mirrorID}).SetToCurrentTime()
 			continue
 		}
 		if err != nil {
+			p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "sign_subtree", "result": "store_failed"}).Inc()
 			return fmt.Errorf("storing subtree %d cosignature (%s [%d, %d)): %w", subtree.ID, subtree.MTCLogID, subtree.SubtreeStart, subtree.SubtreeEnd, err)
 		}
 		p.log.Info(ctx, "Received and stored mirror signature for subtree",
@@ -292,6 +326,8 @@ func (p *mtpublisher) signSubtrees(ctx context.Context, mirror *publisherMirror,
 				slog.Int64("start", subtree.SubtreeStart),
 				slog.Int64("end", subtree.SubtreeEnd)),
 		)
+		p.metrics.lastSubtreeSigned.With(prometheus.Labels{"mirror": mirrorID}).SetToCurrentTime()
+		p.metrics.operationsTotal.With(prometheus.Labels{"mirror": mirrorID, "operation": "sign_subtree", "result": "success"}).Inc()
 	}
 	return nil
 }
