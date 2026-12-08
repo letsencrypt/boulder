@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	googlect "github.com/google/certificate-transparency-go"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/letsencrypt/boulder/core"
@@ -135,7 +134,7 @@ func setup(t *testing.T) (*Impl, *x509.Certificate, *ecdsa.PrivateKey) {
 	test.AssertNotError(t, err, "failed to load chain3.")
 
 	// Create an example issuerNameID to CT bundle mapping
-	issuerBundles := map[issuance.NameID][]googlect.ASN1Cert{
+	issuerBundles := map[issuance.NameID][][]byte{
 		chain1[0].NameID(): GetCTBundleForChain(chain1),
 		chain2[0].NameID(): GetCTBundleForChain(chain2),
 		chain3[0].NameID(): GetCTBundleForChain(chain3),
@@ -166,7 +165,7 @@ func addLog(t *testing.T, port int, pubKey *ecdsa.PublicKey) *Log {
 	return newLog
 }
 
-func makePrecert(k *ecdsa.PrivateKey) (map[issuance.NameID][]googlect.ASN1Cert, []byte, error) {
+func makePrecert(k *ecdsa.PrivateKey) (map[issuance.NameID][][]byte, []byte, error) {
 	rootTmpl := x509.Certificate{
 		SerialNumber:          big.NewInt(0),
 		Subject:               pkix.Name{CommonName: "root"},
@@ -196,9 +195,9 @@ func makePrecert(k *ecdsa.PrivateKey) (map[issuance.NameID][]googlect.ASN1Cert, 
 		return nil, nil, err
 	}
 	precertIssuerNameID := issuance.IssuerNameID(precertX509)
-	bundles := map[issuance.NameID][]googlect.ASN1Cert{
+	bundles := map[issuance.NameID][][]byte{
 		precertIssuerNameID: {
-			googlect.ASN1Cert{Data: rootBytes},
+			rootBytes,
 		},
 	}
 	return bundles, precert, err
@@ -448,14 +447,14 @@ func Test_GetCTBundleForChain(t *testing.T) {
 		"../test/hierarchy/root-x1.cert.pem",
 	})
 	test.AssertNotError(t, err, "Failed to load chain.")
-	expect := []googlect.ASN1Cert{{Data: chain[0].Raw}}
+	expect := [][]byte{chain[0].Raw}
 	type args struct {
 		chain []*issuance.Certificate
 	}
 	tests := []struct {
 		name string
 		args args
-		want []googlect.ASN1Cert
+		want [][]byte
 	}{
 		{"Create a ct bundle with a single intermediate", args{chain}, expect},
 	}

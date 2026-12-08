@@ -340,6 +340,13 @@ func TestSubmitRejectsBadSCTs(t *testing.T) {
 			wantErr: "verifying SCT signature",
 		},
 		{
+			name: "short log ID",
+			handler: mangle(func(sct map[string]any, _ ctSubmissionRequest) {
+				sct["id"] = "AAAA"
+			}),
+			wantErr: "SCT log ID is 3 bytes long",
+		},
+		{
 			name: "unknown SCT version",
 			handler: mangle(func(sct map[string]any, _ ctSubmissionRequest) {
 				sct["sct_version"] = 1

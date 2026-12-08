@@ -13,9 +13,6 @@ import (
 	"strconv"
 	"time"
 
-	googlect "github.com/google/certificate-transparency-go"
-	googletls "github.com/google/certificate-transparency-go/tls"
-
 	"github.com/letsencrypt/boulder/ct"
 )
 
@@ -76,15 +73,15 @@ func (e responseError) Unwrap() error {
 // unable to help us (408, 429, and 503) are retried, with backoff, until the
 // context expires. Callers must therefore provide a context with a deadline.
 // Any other non-200 response is returned immediately as a responseError.
-func (l *Log) submit(ctx context.Context, chain []googlect.ASN1Cert, precert bool) (*ct.SignedCertificateTimestamp, error) {
-	path, entryType := addChainPath, googlect.X509LogEntryType
+func (l *Log) submit(ctx context.Context, chain [][]byte, precert bool) (*ct.SignedCertificateTimestamp, error) {
+	path := addChainPath
 	if precert {
-		path, entryType = addPreChainPath, googlect.PrecertLogEntryType
+		path = addPreChainPath
 	}
 
 	var req ctSubmissionRequest
 	for _, cert := range chain {
-		req.Chain = append(req.Chain, base64.StdEncoding.EncodeToString(cert.Data))
+		req.Chain = append(req.Chain, base64.StdEncoding.EncodeToString(cert))
 	}
 	reqBody, err := json.Marshal(req)
 	if err != nil {
@@ -100,7 +97,7 @@ func (l *Log) submit(ctx context.Context, chain []googlect.ASN1Cert, precert boo
 				return nil, err
 			}
 		case statusCode == http.StatusOK:
-			sct, err := l.parseAndVerify(respBody, entryType, chain)
+			sct, err := l.parseAndVerify(respBody, chain, precert)
 			if err != nil {
 				return nil, responseError{err: err, statusCode: statusCode, body: respBody}
 			}
@@ -179,64 +176,50 @@ func parseRetryAfter(val string) time.Duration {
 
 // parseAndVerify turns the body of a successful add-chain or add-pre-chain
 // response into an SCT, and checks that it is a valid SCT from this log for
-// the given chain.
-func (l *Log) parseAndVerify(body []byte, entryType googlect.LogEntryType, chain []googlect.ASN1Cert) (*ct.SignedCertificateTimestamp, error) {
+// the first certificate in the given chain. If precert is true, that
+// certificate is treated as a precertificate, and the second certificate in
+// the chain must be its issuer.
+func (l *Log) parseAndVerify(body []byte, chain [][]byte, precert bool) (*ct.SignedCertificateTimestamp, error) {
 	var resp ctSubmissionResponse
 	err := json.Unmarshal(body, &resp)
 	if err != nil {
 		return nil, fmt.Errorf("parsing response: %w", err)
 	}
 
-	if !bytes.Equal(resp.ID, l.keyID[:]) {
-		return nil, fmt.Errorf("SCT log ID %x does not match expected log ID %x", resp.ID, l.keyID)
-	}
-
 	if resp.SCTVersion != 0 {
 		return nil, fmt.Errorf("unsupported SCT version %d", resp.SCTVersion)
 	}
 
-	sig, err := ct.ParseDigitallySigned(resp.Signature)
+	sct := &ct.SignedCertificateTimestamp{
+		Timestamp:  resp.Timestamp,
+		Extensions: resp.Extensions,
+	}
+
+	if len(resp.ID) != len(sct.LogID) {
+		return nil, fmt.Errorf("SCT log ID is %d bytes long, want %d", len(resp.ID), len(sct.LogID))
+	}
+	copy(sct.LogID[:], resp.ID)
+
+	sct.Signature, err = ct.ParseDigitallySigned(resp.Signature)
 	if err != nil {
 		return nil, fmt.Errorf("parsing SCT signature: %w", err)
 	}
 
-	sct := &ct.SignedCertificateTimestamp{
-		LogID:      l.keyID,
-		Timestamp:  resp.Timestamp,
-		Extensions: resp.Extensions,
-		Signature:  sig,
+	switch {
+	case len(chain) == 0:
+		err = errors.New("no certificate to verify against")
+	case !precert:
+		err = l.verifier.VerifyCertificate(*sct, chain[0])
+	case len(chain) < 2:
+		err = errors.New("no issuer certificate available for precertificate")
+	default:
+		err = l.verifier.VerifyPrecertificate(*sct, chain[0], chain[1])
 	}
-
-	err = l.verify(sct, entryType, chain)
 	if err != nil {
 		return nil, fmt.Errorf("verifying SCT signature: %w", err)
 	}
 
 	return sct, nil
-}
-
-// verify checks that the SCT's signature is a valid signature by this log
-// over the SCT's contents and the first certificate in the given chain.
-func (l *Log) verify(sct *ct.SignedCertificateTimestamp, entryType googlect.LogEntryType, chain []googlect.ASN1Cert) error {
-	leaf, err := googlect.MerkleTreeLeafFromRawChain(chain, entryType, sct.Timestamp)
-	if err != nil {
-		return fmt.Errorf("building merkle tree leaf: %w", err)
-	}
-	leaf.TimestampedEntry.Extensions = sct.Extensions
-
-	return l.verifier.VerifySCTSignature(googlect.SignedCertificateTimestamp{
-		SCTVersion: googlect.V1,
-		LogID:      googlect.LogID{KeyID: sct.LogID},
-		Timestamp:  sct.Timestamp,
-		Extensions: sct.Extensions,
-		Signature: googlect.DigitallySigned{
-			Algorithm: googletls.SignatureAndHashAlgorithm{
-				Hash:      googletls.HashAlgorithm(sct.Signature.HashAlgorithm),
-				Signature: googletls.SignatureAlgorithm(sct.Signature.SignatureAlgorithm),
-			},
-			Signature: sct.Signature.Signature,
-		},
-	}, googlect.LogEntry{Leaf: *leaf})
 }
 
 // checkRedirect allows the HTTP client to follow only those redirects which

@@ -7,19 +7,16 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	googlect "github.com/google/certificate-transparency-go"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
@@ -37,10 +34,8 @@ type Log struct {
 	logID string
 	// uri is the log's base URL, with no trailing slash.
 	uri string
-	// keyID is the SHA-256 hash of the log's DER-encoded public key, which is
-	// how the log identifies itself in the SCTs it issues.
-	keyID      [sha256.Size]byte
-	verifier   *googlect.SignatureVerifier
+	// verifier checks that SCTs really were issued by this log.
+	verifier   *ct.Verifier
 	userAgent  string
 	httpClient *http.Client
 }
@@ -107,11 +102,7 @@ func NewLog(uri, b64PK, userAgent string) (*Log, error) {
 		return nil, err
 	}
 
-	pk, err := x509.ParsePKIXPublicKey(derPK)
-	if err != nil {
-		return nil, fmt.Errorf("parsing CT log public key: %w", err)
-	}
-	verifier, err := googlect.NewSignatureVerifier(pk)
+	verifier, err := ct.NewVerifier(derPK)
 	if err != nil {
 		return nil, fmt.Errorf("making CT log signature verifier: %w", err)
 	}
@@ -155,7 +146,6 @@ func NewLog(uri, b64PK, userAgent string) (*Log, error) {
 	return &Log{
 		logID:      b64PK,
 		uri:        url.String(),
-		keyID:      sha256.Sum256(derPK),
 		verifier:   verifier,
 		userAgent:  userAgent,
 		httpClient: httpClient,
@@ -192,9 +182,12 @@ func initMetrics(stats prometheus.Registerer) *pubMetrics {
 // Impl defines a Publisher
 type Impl struct {
 	pubpb.UnsafePublisherServer
-	log           blog.Logger
-	userAgent     string
-	issuerBundles map[issuance.NameID][]googlect.ASN1Cert
+	log       blog.Logger
+	userAgent string
+	// issuerBundles maps each issuer to the DER encodings of the certificates
+	// which should be submitted to logs alongside anything it issues: the
+	// issuer itself, followed by the rest of its chain.
+	issuerBundles map[issuance.NameID][][]byte
 	ctLogsCache   logCache
 	metrics       *pubMetrics
 }
@@ -204,7 +197,7 @@ var _ pubpb.PublisherServer = (*Impl)(nil)
 // New creates a Publisher that will submit certificates
 // to requested CT logs
 func New(
-	bundles map[issuance.NameID][]googlect.ASN1Cert,
+	bundles map[issuance.NameID][][]byte,
 	userAgent string,
 	logger blog.Logger,
 	stats prometheus.Registerer,
@@ -233,7 +226,7 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 		return nil, err
 	}
 
-	chain := []googlect.ASN1Cert{{Data: req.Der}}
+	chain := [][]byte{req.Der}
 	id := issuance.IssuerNameID(cert)
 	issuerBundle, ok := pub.issuerBundles[id]
 	if !ok {
@@ -280,7 +273,7 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 
 func (pub *Impl) singleLogSubmit(
 	ctx context.Context,
-	chain []googlect.ASN1Cert,
+	chain [][]byte,
 	kind pubpb.SubmissionType,
 	ctLog *Log,
 ) (*ct.SignedCertificateTimestamp, error) {
@@ -336,52 +329,55 @@ func (pub *Impl) singleLogSubmit(
 // CreateTestingSignedSCT is used by both the publisher tests and ct-test-serv, which is
 // why it is exported. It creates a signed SCT based on the provided chain.
 func CreateTestingSignedSCT(req []string, k *ecdsa.PrivateKey, precert bool, timestamp time.Time) []byte {
-	chain := make([]googlect.ASN1Cert, len(req))
+	chain := make([][]byte, len(req))
 	for i, str := range req {
 		b, err := base64.StdEncoding.DecodeString(str)
 		if err != nil {
 			panic("cannot decode chain")
 		}
-		chain[i] = googlect.ASN1Cert{Data: b}
+		chain[i] = b
+	}
+	if len(chain) == 0 {
+		panic("chain is empty")
 	}
 
-	// Generate the internal leaf entry for the SCT
-	etype := googlect.X509LogEntryType
-	if precert {
-		etype = googlect.PrecertLogEntryType
-	}
-	leaf, err := googlect.MerkleTreeLeafFromRawChain(chain, etype, 0)
-	if err != nil {
-		panic(fmt.Sprintf("failed to create leaf: %s", err))
-	}
-
-	// Sign the SCT
 	rawKey, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	logID := sha256.Sum256(rawKey)
 	timestampMillis := uint64(timestamp.UnixMilli())
-	serialized, _ := googlect.SerializeSCTSignatureInput(googlect.SignedCertificateTimestamp{
-		SCTVersion: googlect.V1,
-		LogID:      googlect.LogID{KeyID: logID},
-		Timestamp:  timestampMillis,
-	}, googlect.LogEntry{Leaf: *leaf})
-	hashed := sha256.Sum256(serialized)
-	var ecdsaSig struct {
-		R, S *big.Int
+	sct := ct.SignedCertificateTimestamp{
+		LogID:     logID,
+		Timestamp: timestampMillis,
 	}
-	ecdsaSig.R, ecdsaSig.S, _ = ecdsa.Sign(rand.Reader, k, hashed[:])
-	sig, _ := asn1.Marshal(ecdsaSig)
 
-	// The googlect.SignedCertificateTimestamp object doesn't have the needed
-	// `json` tags to properly marshal so we need to transform in into
-	// a struct that does before we can send it off
-	var jsonSCTObj struct {
-		SCTVersion googlect.Version `json:"sct_version"`
-		ID         string           `json:"id"`
-		Timestamp  uint64           `json:"timestamp"`
-		Extensions string           `json:"extensions"`
-		Signature  string           `json:"signature"`
+	// Compute the data which the SCT's signature covers.
+	var serialized []byte
+	var err error
+	if precert {
+		if len(chain) < 2 {
+			panic("no issuer cert available for precert")
+		}
+		serialized, err = sct.SignatureInputForPrecertificate(chain[0], chain[1])
+	} else {
+		serialized, err = sct.SignatureInputForCertificate(chain[0])
 	}
-	jsonSCTObj.SCTVersion = googlect.V1
+	if err != nil {
+		panic(fmt.Sprintf("failed to create signature input: %s", err))
+	}
+
+	// Sign the SCT
+	hashed := sha256.Sum256(serialized)
+	sig, _ := ecdsa.SignASN1(rand.Reader, k, hashed[:])
+
+	// Build the JSON form of the SCT, as returned by a log's add-chain and
+	// add-pre-chain endpoints.
+	var jsonSCTObj struct {
+		SCTVersion uint8  `json:"sct_version"`
+		ID         string `json:"id"`
+		Timestamp  uint64 `json:"timestamp"`
+		Extensions string `json:"extensions"`
+		Signature  string `json:"signature"`
+	}
+	jsonSCTObj.SCTVersion = 0
 	jsonSCTObj.ID = base64.StdEncoding.EncodeToString(logID[:])
 	jsonSCTObj.Timestamp = timestampMillis
 	ds, _ := ct.DigitallySigned{
@@ -395,13 +391,12 @@ func CreateTestingSignedSCT(req []string, k *ecdsa.PrivateKey, precert bool, tim
 	return jsonSCT
 }
 
-// GetCTBundleForChain takes a slice of *issuance.Certificate(s)
-// representing a certificate chain and returns a slice of
-// googlect.ASN1Cert(s) in the same order
-func GetCTBundleForChain(chain []*issuance.Certificate) []googlect.ASN1Cert {
-	var ctBundle []googlect.ASN1Cert
+// GetCTBundleForChain takes a slice of *issuance.Certificate(s) representing a
+// certificate chain and returns the DER encoding of each, in the same order.
+func GetCTBundleForChain(chain []*issuance.Certificate) [][]byte {
+	var ctBundle [][]byte
 	for _, cert := range chain {
-		ctBundle = append(ctBundle, googlect.ASN1Cert{Data: cert.Raw})
+		ctBundle = append(ctBundle, cert.Raw)
 	}
 	return ctBundle
 }
