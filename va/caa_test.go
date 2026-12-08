@@ -1005,7 +1005,7 @@ func TestMultiCAARechecking(t *testing.T) {
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
-				PassedRIRs:   []string{apnic, lacnic},
+				PassedRIRs:   []string{apnic, lacnic, afrinic},
 				QuorumResult: "3/5",
 			},
 			localDNSClient: &caaFakeDNS{},
