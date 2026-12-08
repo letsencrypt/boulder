@@ -352,7 +352,7 @@ func TestPerformValidationWithMismatchedRemoteVAPerspectives(t *testing.T) {
 		Perspective:   "minimalist",
 		RIR:           ripe,
 	}
-	remoteVAs := setupRemotes([]remoteConf{{rir: ripe}, {rir: apnic}}, nil)
+	remoteVAs := setupRemotes([]remoteConf{{rir: ripe}, {rir: apnic}, {rir: lacnic}}, nil)
 	remoteVAs = append(remoteVAs, mismatched1, mismatched2)
 
 	va, mockLog := setup(nil, "", remoteVAs, &txtFakeDNS{})
@@ -375,7 +375,7 @@ func TestPerformValidationWithMismatchedRemoteVARIRs(t *testing.T) {
 		Perspective:   "impressionist",
 		RIR:           arin,
 	}
-	remoteVAs := setupRemotes([]remoteConf{{rir: ripe}, {rir: apnic}}, nil)
+	remoteVAs := setupRemotes([]remoteConf{{rir: ripe}, {rir: apnic}, {rir: lacnic}}, nil)
 	remoteVAs = append(remoteVAs, mismatched1, mismatched2)
 
 	va, mockLog := setup(nil, "", remoteVAs, &txtFakeDNS{})
