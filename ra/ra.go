@@ -1794,6 +1794,11 @@ func (ra *RegistrationAuthorityImpl) RevokeCertByApplicant(ctx context.Context, 
 		return nil, err
 	}
 
+	issuer, ok := ra.issuersByNameID[issuance.IssuerNameID(cert)]
+	if !ok {
+		return nil, berrors.NotFoundError("no issuer matching certificate")
+	}
+
 	serialString := core.SerialToString(cert.SerialNumber)
 
 	logEvent := certificateRevocationEvent{
@@ -1830,6 +1835,12 @@ func (ra *RegistrationAuthorityImpl) RevokeCertByApplicant(ctx context.Context, 
 		// The requester is a different account. We need to confirm that they have
 		// authorizations for all names in the cert.
 		logEvent.Method = "control"
+
+		if issuer.IsMTC() {
+			// Not yet supported because we need a trustworthy way to get the
+			// identifiers list from MTCs without verifying them.
+			return nil, berrors.UnauthorizedError("revoking MTCs by proving control not yet supported")
+		}
 
 		idents := identifier.FromCert(cert)
 		var authzPB *sapb.Authorizations

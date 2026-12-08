@@ -955,8 +955,11 @@ func (wfe *WebFrontEndImpl) NewAccount(
 // (if any). Returns an error if any of the parsing fails, or if the given cert
 // or revocation reason don't pass simple static checks. Also populates some
 // metadata fields on the given logEvent.
+//
+// Return parameters are: the submitted certificate, the issuer that matches its
+// Issuer field, the reason in the revocation request, and a possible error.
 func (wfe *WebFrontEndImpl) parseRevocation(
-	jwsBody []byte, logEvent *web.RequestEvent) (*x509.Certificate, revocation.Reason, error) {
+	jwsBody []byte, logEvent *web.RequestEvent) (*x509.Certificate, *issuance.Certificate, revocation.Reason, error) {
 	// Read the revoke request from the JWS payload
 	var revokeRequest struct {
 		CertificateDER core.JSONBuffer    `json:"certificate"`
@@ -964,13 +967,13 @@ func (wfe *WebFrontEndImpl) parseRevocation(
 	}
 	err := json.Unmarshal(jwsBody, &revokeRequest)
 	if err != nil {
-		return nil, 0, berrors.MalformedError("Unable to JSON parse revoke request")
+		return nil, nil, 0, berrors.MalformedError("Unable to JSON parse revoke request")
 	}
 
 	// Parse the provided certificate
 	parsedCertificate, err := x509.ParseCertificate(revokeRequest.CertificateDER)
 	if err != nil {
-		return nil, 0, berrors.MalformedError("Unable to parse certificate DER")
+		return nil, nil, 0, berrors.MalformedError("Unable to parse certificate DER")
 	}
 
 	// Compute and record the serial number of the provided certificate
@@ -984,7 +987,7 @@ func (wfe *WebFrontEndImpl) parseRevocation(
 	// issuer certificate.
 	issuerCert, ok := wfe.issuerCertificates[issuance.IssuerNameID(parsedCertificate)]
 	if !ok || issuerCert == nil {
-		return nil, 0, berrors.NotFoundError("Certificate from unrecognized issuer")
+		return nil, nil, 0, berrors.NotFoundError("Certificate from unrecognized issuer")
 	}
 
 	if !mtx509.IsMTC(parsedCertificate) {
@@ -996,25 +999,25 @@ func (wfe *WebFrontEndImpl) parseRevocation(
 		// revokedCertificates unless it actually exists.
 		err = parsedCertificate.CheckSignatureFrom(issuerCert.Certificate)
 		if err != nil {
-			return nil, 0, berrors.NotFoundError("No such certificate")
+			return nil, nil, 0, berrors.NotFoundError("No such certificate")
 		}
 	}
 	logEvent.Identifiers = identifier.FromCert(parsedCertificate)
 
 	if parsedCertificate.NotAfter.Before(wfe.clk.Now()) {
-		return nil, 0, berrors.UnauthorizedError("Certificate is expired")
+		return nil, nil, 0, berrors.UnauthorizedError("Certificate is expired")
 	}
 
 	// Verify the revocation reason supplied is allowed
 	reason := revocation.Reason(0)
 	if revokeRequest.Reason != nil {
 		if !revocation.UserAllowedReason(*revokeRequest.Reason) {
-			return nil, 0, berrors.BadRevocationReasonError(int64(*revokeRequest.Reason))
+			return nil, nil, 0, berrors.BadRevocationReasonError(int64(*revokeRequest.Reason))
 		}
 		reason = *revokeRequest.Reason
 	}
 
-	return parsedCertificate, reason, nil
+	return parsedCertificate, issuerCert, reason, nil
 }
 
 type revocationEvidence struct {
@@ -1038,7 +1041,7 @@ func (wfe *WebFrontEndImpl) revokeCertBySubscriberKey(
 		return err
 	}
 
-	cert, reason, err := wfe.parseRevocation(jwsBody, logEvent)
+	cert, _, reason, err := wfe.parseRevocation(jwsBody, logEvent)
 	if err != nil {
 		return err
 	}
@@ -1083,9 +1086,13 @@ func (wfe *WebFrontEndImpl) revokeCertByCertKey(
 		return prob
 	}
 
-	cert, reason, err := wfe.parseRevocation(jwsBody, logEvent)
+	cert, issuer, reason, err := wfe.parseRevocation(jwsBody, logEvent)
 	if err != nil {
 		return err
+	}
+
+	if issuer.IsMTC() {
+		return fmt.Errorf("revoking certificate by key not yet supported for MTCs")
 	}
 
 	// For embedded JWK revocations we decide if a requester is able to revoke a specific
