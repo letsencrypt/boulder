@@ -43,6 +43,7 @@ import (
 	"github.com/letsencrypt/boulder/revocation"
 	sapb "github.com/letsencrypt/boulder/sa/proto"
 	emailpb "github.com/letsencrypt/boulder/salesforce/email/proto"
+	"github.com/letsencrypt/boulder/trees/mtx509"
 	"github.com/letsencrypt/boulder/unpause"
 	"github.com/letsencrypt/boulder/web"
 )
@@ -985,9 +986,18 @@ func (wfe *WebFrontEndImpl) parseRevocation(
 	if !ok || issuerCert == nil {
 		return nil, 0, berrors.NotFoundError("Certificate from unrecognized issuer")
 	}
-	err = parsedCertificate.CheckSignatureFrom(issuerCert.Certificate)
-	if err != nil {
-		return nil, 0, berrors.NotFoundError("No such certificate")
+
+	if !mtx509.IsMTC(parsedCertificate) {
+		// We only check signatures on non-MTC certificates. For MTC
+		// certificates, validation of landmark-relative certificates would
+		// require knowledge we don't have in the WFE (trusted subtrees).
+		// Checking the signature is saves us a little work on bogus submissions
+		// but is okay to skip.  We won't add a certificate to
+		// revokedCertificates unless it actually exists.
+		err = parsedCertificate.CheckSignatureFrom(issuerCert.Certificate)
+		if err != nil {
+			return nil, 0, berrors.NotFoundError("No such certificate")
+		}
 	}
 	logEvent.Identifiers = identifier.FromCert(parsedCertificate)
 

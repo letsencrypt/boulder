@@ -2192,7 +2192,7 @@ type mockSAWithCert struct {
 func newMockSAWithCert(t *testing.T, sa sapb.StorageAuthorityReadOnlyClient) *mockSAWithCert {
 	cert, err := core.LoadCert("../test/hierarchy/ee-r3.cert.pem")
 	test.AssertNotError(t, err, "Failed to load test cert")
-	return &mockSAWithCert{sa, cert, core.RevocationStatusGood}
+	return &mockSAWithCert{sa, cert, core.RevocationStatusUnknown}
 }
 
 // GetCertificate returns the mock SA's hard-coded certificate, issued by the
@@ -4178,7 +4178,7 @@ func (sa *mockSAForARI) IncidentsForSerial(ctx context.Context, in *sapb.Serial,
 }
 
 func (sa *mockSAForARI) GetRevocationStatus(ctx context.Context, in *sapb.Serial, opts ...grpc.CallOption) (*sapb.RevocationStatus, error) {
-	return &sapb.RevocationStatus{Status: core.RevocationStatusGood}, nil
+	return &sapb.RevocationStatus{Status: core.RevocationStatusUnknown}, nil
 }
 
 func TestOrderMatchesReplacement(t *testing.T) {

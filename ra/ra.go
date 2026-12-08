@@ -1675,7 +1675,11 @@ func (ra *RegistrationAuthorityImpl) revokeCertificate(ctx context.Context, cert
 		return err
 	}
 
-	_, err = ra.SA.RevokeCertificate(ctx, &sapb.RevokeCertificateRequest{
+	revokeFunc := ra.SA.RevokeCertificate
+	if mtx509.IsMTC(cert) {
+		revokeFunc = ra.SA.RevokeMTC
+	}
+	_, err = revokeFunc(ctx, &sapb.RevokeCertificateRequest{
 		Serial:              serialString,
 		Reason:              int64(reason),
 		Date:                timestamppb.New(ra.clk.Now()),
@@ -1695,7 +1699,7 @@ func (ra *RegistrationAuthorityImpl) revokeCertificate(ctx context.Context, cert
 // as revoked, with the given reason and current timestamp. This only works for
 // certificates that were previously revoked for a reason other than
 // keyCompromise, and which are now being updated to keyCompromise instead.
-func (ra *RegistrationAuthorityImpl) updateRevocationForKeyCompromise(ctx context.Context, serialString string, issuerID issuance.NameID) error {
+func (ra *RegistrationAuthorityImpl) updateRevocationForKeyCompromise(ctx context.Context, serialString string, issuerID issuance.NameID, cert *x509.Certificate) error {
 	status, err := ra.SA.GetRevocationStatus(ctx, &sapb.Serial{Serial: serialString})
 	if err != nil {
 		return berrors.NotFoundError("unable to confirm that serial %q was ever issued: %s", serialString, err)
@@ -1710,21 +1714,16 @@ func (ra *RegistrationAuthorityImpl) updateRevocationForKeyCompromise(ctx contex
 		return berrors.AlreadyRevokedError("unable to re-revoke serial %q which is already revoked for keyCompromise", serialString)
 	}
 
-	cert, err := ra.SA.GetCertificate(ctx, &sapb.Serial{Serial: serialString})
-	if err != nil {
-		return berrors.NotFoundError("unable to confirm that serial %q was ever issued: %s", serialString, err)
-	}
-	x509Cert, err := x509.ParseCertificate(cert.Der)
+	shardIdx, err := crlShard(cert)
 	if err != nil {
 		return err
 	}
 
-	shardIdx, err := crlShard(x509Cert)
-	if err != nil {
-		return err
+	updateFunc := ra.SA.UpdateRevokedCertificate
+	if mtx509.IsMTC(cert) {
+		updateFunc = ra.SA.UpdateRevokedMTC
 	}
-
-	_, err = ra.SA.UpdateRevokedCertificate(ctx, &sapb.RevokeCertificateRequest{
+	_, err = updateFunc(ctx, &sapb.RevokeCertificateRequest{
 		Serial:   serialString,
 		Reason:   int64(revocation.KeyCompromise),
 		Date:     timestamppb.New(ra.clk.Now()),
@@ -2039,7 +2038,7 @@ func (ra *RegistrationAuthorityImpl) RevokeCertByKey(ctx context.Context, req *r
 	if errors.Is(err, berrors.AlreadyRevoked) {
 		// If it was an AlreadyRevoked error, try to re-revoke the cert in case
 		// it was revoked for a reason other than keyCompromise.
-		err = ra.updateRevocationForKeyCompromise(ctx, core.SerialToString(cert.SerialNumber), issuerID)
+		err = ra.updateRevocationForKeyCompromise(ctx, core.SerialToString(cert.SerialNumber), issuerID, cert)
 		if err != nil {
 			return nil, err
 		}
@@ -2129,6 +2128,9 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 		}
 		certificateNotAfter = cert.NotAfter
 	} else {
+		if reasonCode == revocation.KeyCompromise {
+			return nil, errors.New("revoking for key compromise requires providing the certificate's DER")
+		}
 		// But if the cert is malformed, we at least still need its IssuerID.
 		var status *corepb.CertificateStatus
 		status, err = ra.SA.GetCertificateStatus(ctx, &sapb.Serial{Serial: req.Serial})
@@ -2140,11 +2142,22 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 		certificateNotAfter = status.NotAfter.AsTime()
 	}
 
+	revokeFunc := ra.SA.RevokeCertificate
+	// Hack: how do we know if the revocation request is for an MTC or a
+	// directly-signed certificate?  Ideally we'd call `mtx509.IsMTC(cert)` but
+	// cert is nil in the `Malformed` case. So instead we just see if the
+	// core.SerialToString form of the serial starts with n zeroes. MTC serial
+	// numbers take 16 hex bytes and core.SerialString emits 36 hex bytes, so we
+	// expect at least 10 zeroes.
+	if strings.HasPrefix(req.Serial, strings.Repeat("0", 10)) {
+		revokeFunc = ra.SA.RevokeMTC
+	}
+
 	// We revoke the cert before adding it to the blocked keys list, to avoid a
 	// race between this and the bad-key-revoker. But we don't check the error
 	// from this operation until after we add the key to the blocked keys list,
 	// since that addition needs to happen no matter what.
-	_, revokeErr := ra.SA.RevokeCertificate(ctx, &sapb.RevokeCertificateRequest{
+	_, revokeErr := revokeFunc(ctx, &sapb.RevokeCertificateRequest{
 		Serial:              req.Serial,
 		Reason:              int64(reasonCode),
 		Date:                timestamppb.New(ra.clk.Now()),
@@ -2153,28 +2166,25 @@ func (ra *RegistrationAuthorityImpl) AdministrativelyRevokeCertificate(ctx conte
 		CertificateNotAfter: timestamppb.New(certificateNotAfter),
 	})
 
-	// Failing to add the key to the blocked keys list is a worse failure than
-	// failing to revoke in the first place, because it means that
-	// bad-key-revoker won't revoke the cert anyway.
-	if reasonCode == revocation.KeyCompromise && !req.SkipBlockKey {
-		if cert == nil {
-			return nil, errors.New("revoking for key compromise requires providing the certificate's DER")
+	if reasonCode == revocation.KeyCompromise {
+		// For already-revoked certificates, try re-revoking them as keyCompromise.
+		if errors.Is(revokeErr, berrors.AlreadyRevoked) {
+			revokeErr = ra.updateRevocationForKeyCompromise(ctx, req.Serial, issuerID, cert)
 		}
-		err = ra.addToBlockedKeys(ctx, cert.PublicKey, "admin-revoker", fmt.Sprintf("revoked by %s", req.AdminName))
-		if err != nil {
-			return nil, err
+
+		// Write to the blocked keys list.
+		if !req.SkipBlockKey {
+			// Failing to add the key to the blocked keys list is a worse failure than
+			// failing to revoke in the first place, because it means that
+			// bad-key-revoker won't revoke the cert anyway.
+			err = ra.addToBlockedKeys(ctx, cert.PublicKey, "admin-revoker", fmt.Sprintf("revoked by %s", req.AdminName))
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	// Check the error returned from sa.RevokeCertificate itself.
-	err = revokeErr
-	if errors.Is(err, berrors.AlreadyRevoked) && reasonCode == revocation.KeyCompromise {
-		err = ra.updateRevocationForKeyCompromise(ctx, req.Serial, issuerID)
-		if err != nil {
-			return nil, err
-		}
-		return &emptypb.Empty{}, nil
-	} else if err != nil {
+	if revokeErr != nil {
 		return nil, err
 	}
 

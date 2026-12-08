@@ -157,9 +157,9 @@ func (ci *crlImpl) GenerateCRL(stream grpc.BidiStreamingServer[capb.GenerateCRLR
 
 	hash := sha256.Sum256(crlBytes)
 	ci.log.AuditInfo("Signing CRL success", map[string]any{
-		"logID": logID,
-		"size":  len(crlBytes),
-		"hash":  fmt.Sprintf("%x", hash),
+		"logID":   logID,
+		"size":    len(crlBytes),
+		"hash":    fmt.Sprintf("%x", hash),
 	})
 
 	for i := 0; i < len(crlBytes); i += 1000 {

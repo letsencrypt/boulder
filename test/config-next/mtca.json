@@ -76,9 +76,9 @@
 					"profiles": [
 						"mtcshortlived"
 					],
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.letsencrypt.org",
-					"crlURLBase": "http://ignored.letsencrypt.org/",
+					"crlURLBase": "http://ca.example.org:4501/lets-encrypt-crls/69865492885059361/",
 					"location": {
 						"file": "test/certs/webpki/mtca-1.privkey.pem",
 						"certFile": "test/certs/webpki/mtca-1.cert.pem"

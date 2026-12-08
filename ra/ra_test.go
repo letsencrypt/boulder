@@ -3816,7 +3816,7 @@ func (msar *mockSARevocation) GetRevocationStatus(_ context.Context, req *sapb.S
 	}
 	if _, present := msar.known[req.Serial]; present {
 		return &sapb.RevocationStatus{
-			Status: core.RevocationStatusGood,
+			Status: core.RevocationStatusUnknown,
 		}, nil
 	}
 	return nil, berrors.UnknownSerialError()
