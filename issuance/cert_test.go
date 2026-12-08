@@ -17,11 +17,11 @@ import (
 	"testing"
 	"time"
 
-	ct "github.com/google/certificate-transparency-go"
 	"github.com/jmhodges/clock"
 
 	"github.com/letsencrypt/boulder/config"
 	"github.com/letsencrypt/boulder/core"
+	"github.com/letsencrypt/boulder/ct"
 	"github.com/letsencrypt/boulder/ctpolicy/loglist"
 	"github.com/letsencrypt/boulder/linter"
 	"github.com/letsencrypt/boulder/test"
@@ -699,7 +699,7 @@ func TestPrepareMTC(t *testing.T) {
 	}
 
 	_, _, err = signer.Prepare(prof, &IssuanceRequest{
-		sctList: []ct.SignedCertificateTimestamp{{SCTVersion: 1}},
+		sctList: []ct.SignedCertificateTimestamp{{}},
 
 		PublicKey: MarshalablePublicKey{pk.Public()},
 		Serial:    []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18},
@@ -836,12 +836,10 @@ func TestIssueSCTList(t *testing.T) {
 
 	sctList := []ct.SignedCertificateTimestamp{
 		{
-			SCTVersion: ct.V1,
-			LogID:      ct.LogID{KeyID: *(*[32]byte)(mustDecodeB64("OJiMlNA1mMOTLd/pI7q68npCDrlsQeFaqAwasPwEvQM="))},
+			LogID: *(*[32]byte)(mustDecodeB64("OJiMlNA1mMOTLd/pI7q68npCDrlsQeFaqAwasPwEvQM=")),
 		},
 		{
-			SCTVersion: ct.V1,
-			LogID:      ct.LogID{KeyID: *(*[32]byte)(mustDecodeB64("UtToynGEyMkkXDMQei8Ll54oMwWHI0IieDEKs12/Td4="))},
+			LogID: *(*[32]byte)(mustDecodeB64("UtToynGEyMkkXDMQei8Ll54oMwWHI0IieDEKs12/Td4=")),
 		},
 	}
 
@@ -990,8 +988,7 @@ func TestInvalidProfile(t *testing.T) {
 		NotAfter:     fc.Now().Add(time.Hour - time.Second),
 		sctList: []ct.SignedCertificateTimestamp{
 			{
-				SCTVersion: ct.V1,
-				LogID:      ct.LogID{KeyID: *(*[32]byte)(mustDecodeB64("OJiMlNA1mMOTLd/pI7q68npCDrlsQeFaqAwasPwEvQM="))},
+				LogID: *(*[32]byte)(mustDecodeB64("OJiMlNA1mMOTLd/pI7q68npCDrlsQeFaqAwasPwEvQM=")),
 			},
 		},
 		precertDER: []byte{},
@@ -1047,12 +1044,10 @@ func TestMismatchedProfiles(t *testing.T) {
 
 	sctList := []ct.SignedCertificateTimestamp{
 		{
-			SCTVersion: ct.V1,
-			LogID:      ct.LogID{KeyID: *(*[32]byte)(mustDecodeB64("OJiMlNA1mMOTLd/pI7q68npCDrlsQeFaqAwasPwEvQM="))},
+			LogID: *(*[32]byte)(mustDecodeB64("OJiMlNA1mMOTLd/pI7q68npCDrlsQeFaqAwasPwEvQM=")),
 		},
 		{
-			SCTVersion: ct.V1,
-			LogID:      ct.LogID{KeyID: *(*[32]byte)(mustDecodeB64("UtToynGEyMkkXDMQei8Ll54oMwWHI0IieDEKs12/Td4="))},
+			LogID: *(*[32]byte)(mustDecodeB64("UtToynGEyMkkXDMQei8Ll54oMwWHI0IieDEKs12/Td4=")),
 		},
 	}
 

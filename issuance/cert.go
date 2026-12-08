@@ -18,14 +18,12 @@ import (
 	"sync"
 	"time"
 
-	ct "github.com/google/certificate-transparency-go"
-	cttls "github.com/google/certificate-transparency-go/tls"
-	ctx509 "github.com/google/certificate-transparency-go/x509"
 	"github.com/jmhodges/clock"
 	"github.com/zmap/zlint/v3/lint"
 
 	"github.com/letsencrypt/boulder/cmd"
 	"github.com/letsencrypt/boulder/config"
+	"github.com/letsencrypt/boulder/ct"
 	"github.com/letsencrypt/boulder/linter"
 	"github.com/letsencrypt/boulder/precert"
 )
@@ -218,15 +216,7 @@ var ctPoisonExt = pkix.Extension{
 var sctListOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 4, 2}
 
 func generateSCTListExt(scts []ct.SignedCertificateTimestamp) (pkix.Extension, error) {
-	list := ctx509.SignedCertificateTimestampList{}
-	for _, sct := range scts {
-		sctBytes, err := cttls.Marshal(sct)
-		if err != nil {
-			return pkix.Extension{}, err
-		}
-		list.SCTList = append(list.SCTList, ctx509.SerializedSCT{Val: sctBytes})
-	}
-	listBytes, err := cttls.Marshal(list)
+	listBytes, err := ct.MarshalSCTList(scts)
 	if err != nil {
 		return pkix.Extension{}, err
 	}

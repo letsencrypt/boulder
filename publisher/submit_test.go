@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/letsencrypt/boulder/ct"
 	pubpb "github.com/letsencrypt/boulder/publisher/proto"
 )
 
@@ -81,8 +83,24 @@ func TestSubmitRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("submitting: %s", err)
 	}
-	if len(res.Sct) == 0 {
-		t.Error("got empty SCT")
+	sct, err := ct.ParseSCT(res.Sct)
+	if err != nil {
+		t.Fatalf("parsing returned SCT: %s", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	if err != nil {
+		t.Fatalf("marshaling key: %s", err)
+	}
+	if sct.LogID != sha256.Sum256(der) {
+		t.Errorf("SCT log ID = %x, want the hash of the log's key", sct.LogID)
+	}
+	if sct.Signature.HashAlgorithm != ct.SHA256 || sct.Signature.SignatureAlgorithm != ct.ECDSA {
+		t.Errorf("SCT signature algorithms = (%d, %d), want SHA-256 with ECDSA",
+			sct.Signature.HashAlgorithm, sct.Signature.SignatureAlgorithm)
+	}
+	now := uint64(time.Now().UnixMilli())
+	if sct.Timestamp < now-60_000 || sct.Timestamp > now+60_000 {
+		t.Errorf("SCT timestamp = %d, want about now", sct.Timestamp)
 	}
 	if gotMethod.Load() != http.MethodPost {
 		t.Errorf("method = %q, want POST", gotMethod.Load())
@@ -320,6 +338,13 @@ func TestSubmitRejectsBadSCTs(t *testing.T) {
 				sct["extensions"] = "AAAA"
 			}),
 			wantErr: "verifying SCT signature",
+		},
+		{
+			name: "unknown SCT version",
+			handler: mangle(func(sct map[string]any, _ ctSubmissionRequest) {
+				sct["sct_version"] = 1
+			}),
+			wantErr: "unsupported SCT version 1",
 		},
 		{
 			name: "garbage signature",
