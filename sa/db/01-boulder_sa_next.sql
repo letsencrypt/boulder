@@ -256,3 +256,6 @@ ALTER TABLE `orders`
   ADD COLUMN `mtcSubtreeID` bigint(20) DEFAULT NULL;
 
 ALTER TABLE `authz2` ADD COLUMN `beganProcessing` tinyint(1) NOT NULL DEFAULT 0;
+
+ALTER TABLE `revokedCertificates` ADD UNIQUE KEY `issuerID_serial` (`issuerID`, `serial`);
+ALTER TABLE `revokedCertificates` DROP KEY `serial`;
