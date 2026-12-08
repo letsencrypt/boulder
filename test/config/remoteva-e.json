@@ -1,7 +1,7 @@
 {
 	"rva": {
 		"userAgent": "remoteva-e",
-		"debugAddr": ":8214",
+		"debugAddr": ":8215",
 		"dnsTries": 3,
 		"dnsProvider": {
 			"dnsAuthority": "consul.service.consul",
