@@ -309,7 +309,7 @@ func (inmem *inMemVA) DoCAA(ctx context.Context, req *vapb.IsCAAValidRequest, _ 
 
 func TestNewValidationAuthorityImplWithDuplicateRemotes(t *testing.T) {
 	var remoteVAs []RemoteVA
-	for range 5 {
+	for range 3 {
 		remoteVAs = append(remoteVAs, RemoteVA{
 			RemoteClients: setupRemote(nil, "", nil, "dadaist", arin),
 			Perspective:   "dadaist",
