@@ -20,8 +20,6 @@ import (
 	"time"
 
 	ct "github.com/google/certificate-transparency-go"
-	ctClient "github.com/google/certificate-transparency-go/client"
-	"github.com/google/certificate-transparency-go/jsonclient"
 	cttls "github.com/google/certificate-transparency-go/tls"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -33,11 +31,18 @@ import (
 	pubpb "github.com/letsencrypt/boulder/publisher/proto"
 )
 
-// Log contains the CT client for a particular CT log
+// Log contains everything needed to submit to a particular CT log
 type Log struct {
-	logID  string
-	uri    string
-	client *ctClient.LogClient
+	// logID is the base64 encoding of the log's DER-encoded public key.
+	logID string
+	// uri is the log's base URL, with no trailing slash.
+	uri string
+	// keyID is the SHA-256 hash of the log's DER-encoded public key, which is
+	// how the log identifies itself in the SCTs it issues.
+	keyID      [sha256.Size]byte
+	verifier   *ct.SignatureVerifier
+	userAgent  string
+	httpClient *http.Client
 }
 
 // cacheKey is a comparable type for use as a key within a logCache. It holds
@@ -56,9 +61,9 @@ type logCache struct {
 	logs map[cacheKey]*Log
 }
 
-// AddLog adds a *Log to the cache by constructing the statName, client and
-// verifier for the given uri & base64 public key.
-func (c *logCache) AddLog(uri, b64PK, userAgent string, logger blog.Logger) (*Log, error) {
+// AddLog adds a *Log to the cache by constructing the client and verifier for
+// the given uri & base64 public key.
+func (c *logCache) AddLog(uri, b64PK, userAgent string) (*Log, error) {
 	// Lock the mutex for reading to check the cache
 	c.RLock()
 	log, present := c.logs[cacheKey{uri, b64PK}]
@@ -74,7 +79,7 @@ func (c *logCache) AddLog(uri, b64PK, userAgent string, logger blog.Logger) (*Lo
 	defer c.Unlock()
 
 	// Construct a Log, add it to the cache, and return it to the caller
-	log, err := NewLog(uri, b64PK, userAgent, logger)
+	log, err := NewLog(uri, b64PK, userAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -89,39 +94,35 @@ func (c *logCache) Len() int {
 	return len(c.logs)
 }
 
-type logAdaptor struct {
-	blog.Logger
-}
-
-func (la logAdaptor) Printf(s string, args ...any) {
-	// Do nothing. `jsonclient`'s logs are all variations of "backing off", and add lots of noise
-	// when a CT log is unavailable.
-}
-
 // NewLog returns an initialized Log struct
-func NewLog(uri, b64PK, userAgent string, logger blog.Logger) (*Log, error) {
+func NewLog(uri, b64PK, userAgent string) (*Log, error) {
 	url, err := url.Parse(uri)
 	if err != nil {
 		return nil, err
 	}
-	url.Path = strings.TrimSuffix(url.Path, "/")
+	url.Path = strings.TrimRight(url.Path, "/")
 
 	derPK, err := base64.StdEncoding.DecodeString(b64PK)
 	if err != nil {
 		return nil, err
 	}
 
-	opts := jsonclient.Options{
-		Logger:       logAdaptor{logger},
-		PublicKeyDER: derPK,
-		UserAgent:    userAgent,
+	pk, err := x509.ParsePKIXPublicKey(derPK)
+	if err != nil {
+		return nil, fmt.Errorf("parsing CT log public key: %w", err)
 	}
+	verifier, err := ct.NewSignatureVerifier(pk)
+	if err != nil {
+		return nil, fmt.Errorf("making CT log signature verifier: %w", err)
+	}
+
 	httpClient := &http.Client{
 		// We set the HTTP client timeout to about half of what we expect
 		// the gRPC timeout to be set to. This allows us to retry the
 		// request at least twice in the case where the server we are
 		// talking to is simply hanging indefinitely.
-		Timeout: time.Minute*2 + time.Second*30,
+		Timeout:       time.Minute*2 + time.Second*30,
+		CheckRedirect: checkRedirect,
 		// We provide a new Transport for each Client so that different logs don't
 		// share a connection pool. This shouldn't matter, but we occasionally see a
 		// strange bug where submission to all logs hangs for about fifteen minutes.
@@ -150,20 +151,15 @@ func NewLog(uri, b64PK, userAgent string, logger blog.Logger) (*Log, error) {
 			TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
 		},
 	}
-	client, err := ctClient.New(url.String(), httpClient, opts)
-	if err != nil {
-		return nil, fmt.Errorf("making CT client: %s", err)
-	}
 
 	return &Log{
-		logID:  b64PK,
-		uri:    url.String(),
-		client: client,
+		logID:      b64PK,
+		uri:        url.String(),
+		keyID:      sha256.Sum256(derPK),
+		verifier:   verifier,
+		userAgent:  userAgent,
+		httpClient: httpClient,
 	}, nil
-}
-
-type ctSubmissionRequest struct {
-	Chain []string `json:"chain"`
 }
 
 type pubMetrics struct {
@@ -248,7 +244,7 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 	// Add a log URL/pubkey to the cache, if already present the
 	// existing *Log will be returned, otherwise one will be constructed, added
 	// and returned.
-	ctLog, err := pub.ctLogsCache.AddLog(req.LogURL, req.LogPublicKey, pub.userAgent, pub.log)
+	ctLog, err := pub.ctLogsCache.AddLog(req.LogURL, req.LogPublicKey, pub.userAgent)
 	if err != nil {
 		return nil, fmt.Errorf("adding CT log to internal cache: %s", err)
 	}
@@ -259,9 +255,9 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 			return nil, err
 		}
 		var body string
-		rspErr, ok := errors.AsType[jsonclient.RspError](err)
-		if ok && rspErr.StatusCode < 500 {
-			body = string(rspErr.Body)
+		rspErr, ok := errors.AsType[responseError](err)
+		if ok && rspErr.statusCode < 500 {
+			body = string(rspErr.body)
 		}
 		pub.log.InfoObject("Failed to submit certificate to CT log", struct {
 			LogURL string
@@ -288,13 +284,10 @@ func (pub *Impl) singleLogSubmit(
 	kind pubpb.SubmissionType,
 	ctLog *Log,
 ) (*ct.SignedCertificateTimestamp, error) {
-	submissionMethod := ctLog.client.AddChain
-	if kind == pubpb.SubmissionType_sct || kind == pubpb.SubmissionType_info {
-		submissionMethod = ctLog.client.AddPreChain
-	}
+	precert := kind == pubpb.SubmissionType_sct || kind == pubpb.SubmissionType_info
 
 	start := time.Now()
-	sct, err := submissionMethod(ctx, chain)
+	sct, err := ctLog.submit(ctx, chain, precert)
 	took := time.Since(start).Seconds()
 	if err != nil {
 		status := "error"
@@ -302,9 +295,9 @@ func (pub *Impl) singleLogSubmit(
 			status = "canceled"
 		}
 		httpStatus := ""
-		rspError, ok := errors.AsType[ctClient.RspError](err)
-		if ok && rspError.StatusCode != 0 {
-			httpStatus = fmt.Sprintf("%d", rspError.StatusCode)
+		rspError, ok := errors.AsType[responseError](err)
+		if ok && rspError.statusCode != 0 {
+			httpStatus = fmt.Sprintf("%d", rspError.statusCode)
 		}
 		pub.metrics.submissionLatency.With(prometheus.Labels{
 			"log":         ctLog.uri,
