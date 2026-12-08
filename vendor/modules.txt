@@ -278,8 +278,8 @@ github.com/redis/go-redis/v9/push
 # github.com/titanous/rocacheck v0.0.0-20171023193734-afe73141d399
 ## explicit
 github.com/titanous/rocacheck
-# github.com/weppos/publicsuffix-go v0.50.4
-## explicit; go 1.24.0
+# github.com/weppos/publicsuffix-go v0.50.5-0.20261207092700-0fb9bfb1dc47
+## explicit; go 1.26.0
 github.com/weppos/publicsuffix-go/publicsuffix
 # github.com/zmap/zcrypto v0.0.0-20261120153550-cc58b1c3510f
 ## explicit; go 1.27.0

@@ -27,7 +27,7 @@ require (
 	github.com/redis/go-redis/extra/redisotel/v9 v9.5.3
 	github.com/redis/go-redis/v9 v9.20.1
 	github.com/titanous/rocacheck v0.0.0-20171023193734-afe73141d399
-	github.com/weppos/publicsuffix-go v0.50.4
+	github.com/weppos/publicsuffix-go v0.50.5-0.20261207092700-0fb9bfb1dc47
 	github.com/zmap/zcrypto v0.0.0-20261120153550-cc58b1c3510f
 	github.com/zmap/zlint/v3 v3.7.3-rc1
 	go.opentelemetry.io/otel v1.47.0
