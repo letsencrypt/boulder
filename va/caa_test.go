@@ -686,6 +686,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -706,6 +707,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -719,18 +721,19 @@ func TestMultiCAARechecking(t *testing.T) {
 			name:                     "functional localVA, 1 broken RVA, no CAA records",
 			ident:                    identifier.NewDNS("present-dns-only.com"),
 			localDNSClient:           &caaFakeDNS{},
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":1`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":4,"RemoteFailures":1`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
-				PassedRIRs:   []string{ripe, apnic, lacnic},
-				QuorumResult: "3/4",
+				PassedRIRs:   []string{ripe, apnic, lacnic, afrinic},
+				QuorumResult: "4/5",
 			},
 			remoteVAs: []remoteConf{
 				{ua: brokenUA, rir: arin, dns: caaBrokenDNS{}},
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -745,12 +748,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("present-dns-only.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":2,"RemoteFailures":2`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
-				PassedRIRs:   []string{apnic, lacnic},
-				QuorumResult: "2/4",
+				PassedRIRs:   []string{apnic, lacnic, afrinic},
+				QuorumResult: "3/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -758,6 +761,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: brokenUA, rir: ripe, dns: caaBrokenDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -772,12 +776,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("present-dns-only.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":4`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
-				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				PassedRIRs:   []string{},
-				QuorumResult: "0/4",
+				QuorumResult: "0/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -785,6 +789,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: brokenUA, rir: ripe, dns: caaBrokenDNS{}},
 				{ua: brokenUA, rir: apnic, dns: caaBrokenDNS{}},
 				{ua: brokenUA, rir: lacnic, dns: caaBrokenDNS{}},
+				{ua: brokenUA, rir: afrinic, dns: caaBrokenDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -803,6 +808,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -815,12 +821,12 @@ func TestMultiCAARechecking(t *testing.T) {
 		{
 			name:                     "functional localVA, 1 broken RVA, CAA issue type present",
 			ident:                    identifier.NewDNS("present.com"),
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":1`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":4,"RemoteFailures":1`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
-				PassedRIRs:   []string{ripe, apnic, lacnic},
-				QuorumResult: "3/4",
+				PassedRIRs:   []string{ripe, apnic, lacnic, afrinic},
+				QuorumResult: "4/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -828,6 +834,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -842,12 +849,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("present.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":2,"RemoteFailures":2`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
-				PassedRIRs:   []string{apnic, lacnic},
-				QuorumResult: "2/4",
+				PassedRIRs:   []string{apnic, lacnic, afrinic},
+				QuorumResult: "3/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -855,6 +862,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: brokenUA, rir: ripe, dns: caaBrokenDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -869,12 +877,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("present.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":4`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
-				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				PassedRIRs:   []string{},
-				QuorumResult: "0/4",
+				QuorumResult: "0/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -882,6 +890,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: brokenUA, rir: ripe, dns: caaBrokenDNS{}},
 				{ua: brokenUA, rir: apnic, dns: caaBrokenDNS{}},
 				{ua: brokenUA, rir: lacnic, dns: caaBrokenDNS{}},
+				{ua: brokenUA, rir: afrinic, dns: caaBrokenDNS{}},
 			},
 			expectedLabels: prometheus.Labels{
 				"operation":      opCAA,
@@ -904,17 +913,18 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 		},
 		{
 			name:                     "1 hijacked RVA, CAA issue type present",
 			ident:                    identifier.NewDNS("present.com"),
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":1`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":4,"RemoteFailures":1`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
-				PassedRIRs:   []string{ripe, apnic, lacnic},
-				QuorumResult: "3/4",
+				PassedRIRs:   []string{ripe, apnic, lacnic, afrinic},
+				QuorumResult: "4/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -922,6 +932,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 		},
 		{
@@ -929,12 +940,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("present.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":2,"RemoteFailures":2`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
-				PassedRIRs:   []string{apnic, lacnic},
-				QuorumResult: "2/4",
+				PassedRIRs:   []string{apnic, lacnic, afrinic},
+				QuorumResult: "3/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -942,6 +953,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: hijackedUA, rir: ripe, dns: caaHijackedDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 		},
 		{
@@ -949,12 +961,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("present.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":4`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
-				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				PassedRIRs:   []string{},
-				QuorumResult: "0/4",
+				QuorumResult: "0/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -962,6 +974,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: hijackedUA, rir: ripe, dns: caaHijackedDNS{}},
 				{ua: hijackedUA, rir: apnic, dns: caaHijackedDNS{}},
 				{ua: hijackedUA, rir: lacnic, dns: caaHijackedDNS{}},
+				{ua: hijackedUA, rir: afrinic, dns: caaHijackedDNS{}},
 			},
 		},
 		{
@@ -969,10 +982,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("satisfiable-wildcard.com"),
 			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":1`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
-				PassedRIRs:   []string{ripe, apnic, lacnic},
-				QuorumResult: "3/4",
+				PassedRIRs:   []string{ripe, apnic, lacnic, afrinic},
+				QuorumResult: "4/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -980,6 +993,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: remoteUA, rir: ripe, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 		},
 		{
@@ -987,12 +1001,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("satisfiable-wildcard.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":2,"RemoteFailures":2`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
 			expectedSummary: &mpicSummary{
-				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC"},
+				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
 				PassedRIRs:   []string{apnic, lacnic},
-				QuorumResult: "2/4",
+				QuorumResult: "3/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -1000,6 +1014,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: hijackedUA, rir: ripe, dns: caaHijackedDNS{}},
 				{ua: remoteUA, rir: apnic, dns: &caaFakeDNS{}},
 				{ua: remoteUA, rir: lacnic, dns: &caaFakeDNS{}},
+				{ua: remoteUA, rir: afrinic, dns: &caaFakeDNS{}},
 			},
 		},
 		{
@@ -1007,12 +1022,12 @@ func TestMultiCAARechecking(t *testing.T) {
 			ident:                    identifier.NewDNS("satisfiable-wildcard.com"),
 			expectedProbSubstring:    "During secondary validation: While processing CAA",
 			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":4`,
+			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
-				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC"},
+				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				PassedRIRs:   []string{},
-				QuorumResult: "0/4",
+				QuorumResult: "0/5",
 			},
 			localDNSClient: &caaFakeDNS{},
 			remoteVAs: []remoteConf{
@@ -1020,6 +1035,7 @@ func TestMultiCAARechecking(t *testing.T) {
 				{ua: hijackedUA, rir: ripe, dns: caaHijackedDNS{}},
 				{ua: hijackedUA, rir: apnic, dns: caaHijackedDNS{}},
 				{ua: hijackedUA, rir: lacnic, dns: caaHijackedDNS{}},
+				{ua: hijackedUA, rir: afrinic, dns: caaHijackedDNS{}},
 			},
 		},
 	}

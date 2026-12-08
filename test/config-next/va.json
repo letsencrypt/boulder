@@ -64,6 +64,13 @@
 				"hostOverride": "rva1.boulder",
 				"perspective": "impressionist",
 				"rir": "APNIC"
+			},
+			{
+				"serverAddress": "rva1.service.consul:9501",
+				"timeout": "15s",
+				"hostOverride": "rva1.boulder",
+				"perspective": "absurdist",
+				"rir": "LACNIC"
 			}
 		],
 		"accountURIPrefixes": [

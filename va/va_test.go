@@ -309,7 +309,7 @@ func (inmem *inMemVA) DoCAA(ctx context.Context, req *vapb.IsCAAValidRequest, _ 
 
 func TestNewValidationAuthorityImplWithDuplicateRemotes(t *testing.T) {
 	var remoteVAs []RemoteVA
-	for range 3 {
+	for range 5 {
 		remoteVAs = append(remoteVAs, RemoteVA{
 			RemoteClients: setupRemote(nil, "", nil, "dadaist", arin),
 			Perspective:   "dadaist",
@@ -647,6 +647,7 @@ func TestMultiVA(t *testing.T) {
 				{ua: pass, rir: ripe, dns: &ipFakeDNS{}},
 				{ua: pass, rir: apnic, dns: &ipFakeDNS{}},
 				{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
+				{ua: pass, rir: afrinic, dns: &ipFakeDNS{}},
 			},
 			PrimaryUA: pass,
 		},
@@ -658,34 +659,10 @@ func TestMultiVA(t *testing.T) {
 				{ua: pass, rir: ripe, dns: &ipFakeDNS{}},
 				{ua: pass, rir: apnic, dns: &ipFakeDNS{}},
 				{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
+				{ua: pass, rir: afrinic, dns: &ipFakeDNS{}},
 			},
 			PrimaryUA:        fail,
 			ExpectedProbType: string(probs.UnauthorizedProblem),
-		},
-		{
-			// If one out of four remote VAs fails with an internal err it should succeed
-			Name: "Local VA ok, 1/4 remote VA internal err",
-			Remotes: []remoteConf{
-				{ua: pass, rir: arin, dns: &ipFakeDNS{}},
-				{ua: pass, rir: ripe, dns: &ipFakeDNS{}},
-				{ua: pass, rir: apnic, impl: brokenVA},
-				{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
-			},
-			PrimaryUA: pass,
-		},
-		{
-			// If two out of four remote VAs fail with an internal err it should fail
-			Name: "Local VA ok, 2/4 remote VAs internal err",
-			Remotes: []remoteConf{
-				{ua: pass, rir: arin, dns: &ipFakeDNS{}},
-				{ua: pass, rir: ripe, impl: brokenVA},
-				{ua: pass, rir: apnic, impl: brokenVA},
-				{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
-			},
-			PrimaryUA:        pass,
-			ExpectedProbType: string(probs.ServerInternalProblem),
-			// The real failure cause should be logged
-			ExpectedLogContains: errBrokenRemoteVA.Error(),
 		},
 		{
 			// If one out of five remote VAs fail with an internal err it should succeed
@@ -751,6 +728,7 @@ func TestMultiVA(t *testing.T) {
 				{ua: fail, rir: ripe, dns: &ipFakeDNS{}},
 				{ua: fail, rir: apnic, dns: &ipFakeDNS{}},
 				{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
+				{ua: fail, rir: afrinic, dns: &ipFakeDNS{}},
 			},
 			PrimaryUA:           pass,
 			ExpectedProbType:    string(probs.UnauthorizedProblem),
@@ -764,6 +742,7 @@ func TestMultiVA(t *testing.T) {
 				{ua: pass, rir: ripe, impl: cancelledVA},
 				{ua: pass, rir: apnic, dns: &ipFakeDNS{}},
 				{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
+				{ua: pass, rir: afrinic, dns: &ipFakeDNS{}},
 			},
 			PrimaryUA: pass,
 		},
@@ -775,6 +754,7 @@ func TestMultiVA(t *testing.T) {
 				{ua: pass, rir: ripe, impl: cancelledVA},
 				{ua: pass, rir: apnic, impl: cancelledVA},
 				{ua: pass, rir: lacnic, impl: cancelledVA},
+				{ua: pass, rir: afrinic, impl: cancelledVA},
 			},
 			PrimaryUA:           pass,
 			ExpectedProbType:    string(probs.ServerInternalProblem),
@@ -788,6 +768,7 @@ func TestMultiVA(t *testing.T) {
 				{ua: fail, rir: ripe, dns: &ipFakeDNS{}},
 				{ua: fail, rir: apnic, dns: &ipFakeDNS{}},
 				{ua: fail, rir: lacnic, dns: &ipFakeDNS{}},
+				{ua: fail, rir: afrinic, dns: &ipFakeDNS{}},
 			},
 			PrimaryUA:           pass,
 			ExpectedProbType:    string(probs.UnauthorizedProblem),
@@ -834,6 +815,8 @@ func TestMultiVAPolicy(t *testing.T) {
 		{ua: fail, rir: arin},
 		{ua: fail, rir: ripe},
 		{ua: fail, rir: apnic},
+		{ua: fail, rir: lacnic},
+		{ua: fail, rir: afrinic},
 	}
 
 	ms := httpMultiSrv(t, expectedToken, map[string]bool{pass: true, fail: false})
@@ -859,6 +842,7 @@ func TestMultiVALogging(t *testing.T) {
 		{ua: pass, rir: ripe, dns: &ipFakeDNS{}},
 		{ua: pass, rir: apnic, dns: &ipFakeDNS{}},
 		{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
+		{ua: pass, rir: afrinic, dns: &ipFakeDNS{}},
 	}
 
 	ms := httpMultiSrv(t, expectedToken, map[string]bool{pass: true, fail: false})
@@ -874,10 +858,12 @@ func TestMultiVALogging(t *testing.T) {
 func TestMultiVAInsufficientPerspectives(t *testing.T) {
 	t.Parallel()
 
+	// At least 5 perspectives are required as of 2026-12-15
 	remoteConfs := []remoteConf{
 		{ua: pass, rir: arin, dns: &ipFakeDNS{}},
 		{ua: pass, rir: ripe, dns: &ipFakeDNS{}},
 		{ua: pass, rir: apnic, dns: &ipFakeDNS{}},
+		{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
 	}
 
 	ms := httpMultiSrv(t, expectedToken, map[string]bool{pass: true, fail: false})
@@ -891,7 +877,7 @@ func TestMultiVAInsufficientPerspectives(t *testing.T) {
 	test.AssertNotError(t, err, "performing validation")
 	test.AssertNotNil(t, res.Problem, "validation succeeded with insufficient remote perspectives")
 	test.AssertEquals(t, res.Problem.ProblemType, string(probs.ServerInternalProblem))
-	test.AssertContains(t, res.Problem.Detail, "Insufficient remote perspectives: need at least 4")
+	test.AssertContains(t, res.Problem.Detail, "Insufficient remote perspectives: need at least 5")
 }
 
 func TestDetailedError(t *testing.T) {
