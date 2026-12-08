@@ -157,7 +157,7 @@ func (l *Log) post(ctx context.Context, path string, body []byte) (int, time.Dur
 
 // parseRetryAfter interprets the value of a Retry-After header, which may be
 // either a number of seconds or an HTTP date (RFC 9110, Section 10.2.3). It
-// returns zero if the header is absent, unparseable, or not in the future.
+// returns zero if the header is absent, unparsable, or not in the future.
 func parseRetryAfter(val string) time.Duration {
 	if val == "" {
 		return 0
