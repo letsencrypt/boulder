@@ -28,7 +28,7 @@
 		"mtcCRLGeneratorService": {
 			"dnsAuthority": "consul.service.consul",
 			"srvLookup": {
-				"service": "mtca",
+				"service": "mtca-1",
 				"domain": "service.consul"
 			},
 			"timeout": "15s",

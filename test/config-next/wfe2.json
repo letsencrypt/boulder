@@ -143,6 +143,7 @@
 			"legacy": "The normal profile you know and love",
 			"modern": "Profile 2: Electric Boogaloo",
 			"shortlived": "Like modern, but smaller",
+			"mtc": "Like modern, but MTC",
 			"mtcshortlived": "Like shortlived, but MTC"
 		},
 		"unpause": {

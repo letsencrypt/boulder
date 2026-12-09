@@ -203,7 +203,7 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: boulderseaweeduser
       AWS_SECRET_ACCESS_KEY: boulderseaweedpassword
-      S3_BUCKET: boulder-mtc-tiles,boulder-sunlight,boulder-sunlight2
+      S3_BUCKET: btiles1,btiles2,boulder-sunlight,boulder-sunlight2
     volumes:
       - mtc-data:/data
       - ./test/seaweedfs/:/etc/seaweedfs/

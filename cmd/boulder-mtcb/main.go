@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/jmhodges/clock"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/letsencrypt/boulder/blog"
 	"github.com/letsencrypt/boulder/bs3"
@@ -24,17 +25,17 @@ type Config struct {
 
 		GRPCMTCB *cmd.GRPCServerConfig
 
-		DB cmd.DBConfig `validate:"optional"`
+		DB *cmd.DBConfig `validate:"omitempty"`
 
-		S3 bs3.Config `validate:"optional"`
+		S3 bs3.Config `validate:"omitempty"`
 
-		IssuerCerts []string `validate:"min=1,dive,optional"`
+		IssuerCerts []string `validate:"omitempty"`
 
 		Issuers []struct {
 			DB       cmd.DBConfig `validate:"required"`
 			S3       bs3.Config   `validate:"required"`
 			CertFile string       `validate:"required"`
-		} `validate:"optional"`
+		} `validate:"omitempty"`
 	}
 
 	Syslog        blog.Config
@@ -85,7 +86,10 @@ func main() {
 		issuer, err := issuance.LoadCertificate(c.MTCB.IssuerCerts[0])
 		cmd.FailOnError(err, "Loading issuers")
 
-		dbMap, err := sa.InitDB(c.MTCB.DB, scope, logger)
+		issuerScope := prometheus.WrapRegistererWith(
+			prometheus.Labels{"issuer": issuer.MTCAID().String()}, scope)
+
+		dbMap, err := sa.InitDB(*c.MTCB.DB, issuerScope, logger)
 		cmd.FailOnError(err, "Opening DB")
 
 		s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
@@ -101,10 +105,17 @@ func main() {
 			issuer, err := issuance.LoadCertificate(conf.CertFile)
 			cmd.FailOnError(err, "Loading issuers")
 
-			dbMap, err := sa.InitDB(c.MTCB.DB, scope, logger)
+			if !issuer.IsMTC() {
+				cmd.Fail("issuer is not an MTC")
+			}
+
+			issuerScope := prometheus.WrapRegistererWith(
+				prometheus.Labels{"issuer": issuer.MTCAID().String()}, scope)
+
+			dbMap, err := sa.InitDB(conf.DB, issuerScope, logger)
 			cmd.FailOnError(err, "Opening DB")
 
-			s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
+			s3c, err := bs3.FromConfig(conf.S3, logger)
 			cmd.FailOnError(err, "Loading S3 config")
 
 			mtcIssuers = append(mtcIssuers, mtcb.IssuerData{

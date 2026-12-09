@@ -316,7 +316,7 @@ func (cu *crlUpdater) updateShard(ctx context.Context, atTime time.Time, issuerN
 	// Send the full list of CRL Entries to the CA or MTCA.
 	caStream, err := service.GenerateCRL(ctx)
 	if err != nil {
-		return fmt.Errorf("connecting to CA: %w", err)
+		return fmt.Errorf("connecting to CRL signing service: %w", err)
 	}
 
 	err = caStream.Send(&capb.GenerateCRLRequest{
@@ -329,7 +329,7 @@ func (cu *crlUpdater) updateShard(ctx context.Context, atTime time.Time, issuerN
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("sending CA metadata: %w", err)
+		return fmt.Errorf("sending metadata to CRL signing service: %w", err)
 	}
 
 	for _, entry := range crlEntries {
@@ -339,13 +339,13 @@ func (cu *crlUpdater) updateShard(ctx context.Context, atTime time.Time, issuerN
 			},
 		})
 		if err != nil {
-			return fmt.Errorf("sending entry to CA: %w", err)
+			return fmt.Errorf("sending entry to CRL signing serviceCA: %w", err)
 		}
 	}
 
 	err = caStream.CloseSend()
 	if err != nil {
-		return fmt.Errorf("closing CA request stream: %w", err)
+		return fmt.Errorf("closing CRL signing request stream: %w", err)
 	}
 
 	// Receive the full bytes of the signed CRL from the CA.
