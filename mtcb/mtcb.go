@@ -54,6 +54,7 @@ type mtcb struct {
 
 var _ mtcbpb.MTCBServer = &mtcb{}
 
+// IssuerData contains issuer-specific connections to data sources.
 type IssuerData struct {
 	Cert        *issuance.Certificate
 	DBConn      checkpointDB
@@ -66,9 +67,6 @@ func New(
 	logger blog.Logger,
 	clk clock.Clock,
 ) (*mtcb, error) {
-	// TODO: Make this a map of MTCA IDs to (mtcIssuer, checkpointDB), so that a single MTCB
-	// can talk to multiple different databases to build certs for multiple
-	// different CAs.
 	issuersMap := make(map[string]mtcIssuer)
 	for _, issuer := range issuers {
 		if !issuer.Cert.IsMTC() {
@@ -84,6 +82,11 @@ func New(
 		checkpointVerifier, err := cosignature.NewVerifier(caID, pubKey)
 		if err != nil {
 			return nil, fmt.Errorf("creating CA verifier: %s", err)
+		}
+
+		_, ok = issuersMap[caID.String()]
+		if ok {
+			return nil, fmt.Errorf("duplicate MTCA ID %q", caID.String())
 		}
 
 		issuersMap[caID.String()] = mtcIssuer{

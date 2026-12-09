@@ -149,7 +149,7 @@ SERVICES = [
         ('./bin/boulder', 'boulder-mtca', '--config', os.path.join(config_dir, 'mtca-1.json'), '--addr', ':9396', '--debug-addr', ':8010', '-init-log-for-test'),
         None),
     Service('boulder-mtca-2',
-        8010, 9399, 'mtca.boulder',
+        8028, 9399, 'mtca.boulder',
         ('./bin/boulder', 'boulder-mtca', '--config', os.path.join(config_dir, 'mtca-2.json'), '--addr', ':9399', '--debug-addr', ':8028', '-init-log-for-test'),
         None),
     Service('boulder-mtpublisher-1',

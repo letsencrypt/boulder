@@ -80,11 +80,18 @@ func main() {
 	var mtcIssuers []mtcb.IssuerData
 	if len(c.MTCB.Issuers) == 0 {
 		if len(c.MTCB.IssuerCerts) != 1 {
-			cmd.Fail("two many issuers in 'IssuerCerts'; try 'Issuers' instead")
+			cmd.Fail("too many (or zero) issuers in 'IssuerCerts'; try 'Issuers' instead")
 		}
 
 		issuer, err := issuance.LoadCertificate(c.MTCB.IssuerCerts[0])
 		cmd.FailOnError(err, "Loading issuers")
+
+		if c.MTCB.DB == nil {
+			cmd.Fail("missing singleton DB config")
+		}
+		if !issuer.IsMTC() {
+			cmd.Fail("issuer is not an MTC CA")
+		}
 
 		issuerScope := prometheus.WrapRegistererWith(
 			prometheus.Labels{"issuer": issuer.MTCAID().String()}, scope)
@@ -106,9 +113,10 @@ func main() {
 			cmd.FailOnError(err, "Loading issuers")
 
 			if !issuer.IsMTC() {
-				cmd.Fail("issuer is not an MTC")
+				cmd.Fail("issuer is not an MTC CA")
 			}
 
+			// Scope DB stats by issuer so they don't conflict
 			issuerScope := prometheus.WrapRegistererWith(
 				prometheus.Labels{"issuer": issuer.MTCAID().String()}, scope)
 

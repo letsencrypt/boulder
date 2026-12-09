@@ -339,7 +339,7 @@ func (cu *crlUpdater) updateShard(ctx context.Context, atTime time.Time, issuerN
 			},
 		})
 		if err != nil {
-			return fmt.Errorf("sending entry to CRL signing serviceCA: %w", err)
+			return fmt.Errorf("sending entry to CRL signing service: %w", err)
 		}
 	}
 
