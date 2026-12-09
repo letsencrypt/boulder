@@ -100,7 +100,7 @@
 					"profiles": [
 						"legacy"
 					],
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.example.org/int-ecdsa-a",
 					"crlURLBase": "http://ca.example.org:4501/lets-encrypt-crls/43104258997432926/",
 					"location": {
@@ -115,7 +115,7 @@
 						"modern",
 						"shortlived"
 					],
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.example.org/int-ecdsa-b",
 					"crlURLBase": "http://ca.example.org:4501/lets-encrypt-crls/17302365692836921/",
 					"location": {
@@ -125,7 +125,7 @@
 					}
 				},
 				{
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.example.org/int-ecdsa-c",
 					"crlURLBase": "http://ca.example.org:4501/lets-encrypt-crls/56560759852043581/",
 					"location": {
@@ -138,7 +138,7 @@
 					"profiles": [
 						"legacy"
 					],
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.example.org/int-rsa-a",
 					"crlURLBase": "http://ca.example.org:4501/lets-encrypt-crls/29947985078257530/",
 					"location": {
@@ -153,7 +153,7 @@
 						"modern",
 						"shortlived"
 					],
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.example.org/int-rsa-b",
 					"crlURLBase": "http://ca.example.org:4501/lets-encrypt-crls/6762885421992935/",
 					"location": {
@@ -163,7 +163,7 @@
 					}
 				},
 				{
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.example.org/int-rsa-c",
 					"crlURLBase": "http://ca.example.org:4501/lets-encrypt-crls/56183656833365902/",
 					"location": {
