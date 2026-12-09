@@ -85,7 +85,7 @@
 					}
 				},
 				{
-					"profiles": [ ],
+					"profiles": [],
 					"crlShards": 10,
 					"issuerURL": "http://ignored.letsencrypt.org",
 					"crlURLBase": "http://ignored.letsencrypt.org/",
