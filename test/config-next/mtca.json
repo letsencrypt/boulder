@@ -76,7 +76,7 @@
 					"profiles": [
 						"mtcshortlived"
 					],
-					"crlShards": 10,
+					"crlShards": 2,
 					"issuerURL": "http://ignored.letsencrypt.org",
 					"crlURLBase": "http://ignored.letsencrypt.org/",
 					"location": {
