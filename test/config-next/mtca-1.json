@@ -73,6 +73,16 @@
 			},
 			"issuers": [
 				{
+					"profiles": [ ],
+					"crlShards": 10,
+					"issuerURL": "http://ignored.letsencrypt.org",
+					"crlURLBase": "http://ignored.letsencrypt.org/",
+					"location": {
+						"file": "test/certs/webpki/mtca-2.privkey.pem",
+						"certFile": "test/certs/webpki/mtca-2.cert.pem"
+					}
+				},
+				{
 					"profiles": [
 						"mtcshortlived"
 					],

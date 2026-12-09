@@ -32,7 +32,8 @@ func TestConfigValidation(t *testing.T) {
 		case "boulder-ca":
 			fileNames = []string{"ca.json"}
 		case "boulder-mtca":
-			fileNames = []string{"mtca.json"}
+			fileNames = []string{"mtca-1.json"}
+			fileNames = []string{"mtca-2.json"}
 		case "boulder-mtcb":
 			fileNames = []string{"mtcb.json"}
 		case "boulder-observer":
