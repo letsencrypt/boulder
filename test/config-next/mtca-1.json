@@ -67,7 +67,9 @@
 						"e_ext_authority_key_identifier_no_key_identifier",
 						"w_ext_subject_key_identifier_missing_sub_cert",
 						"n_ct_sct_policy_count_unsatisfied",
-						"e_subscriber_server_certificate_matches_cps_profile"
+						"e_subscriber_server_certificate_matches_cps_profile",
+						"e_sub_cert_aia_missing",
+						"w_sub_cert_aia_does_not_contain_issuing_ca_url"
 					]
 				}
 			},
@@ -86,8 +88,7 @@
 					"profiles": [
 						"mtcshortlived"
 					],
-					"crlShards": 10,
-					"issuerURL": "http://ignored.letsencrypt.org",
+					"crlShards": 2,
 					"crlURLBase": "http://ignored.letsencrypt.org/",
 					"location": {
 						"file": "test/certs/webpki/mtca-1.privkey.pem",
