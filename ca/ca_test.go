@@ -17,9 +17,6 @@ import (
 	"testing"
 	"time"
 
-	ct "github.com/google/certificate-transparency-go"
-	cttls "github.com/google/certificate-transparency-go/tls"
-	ctx509 "github.com/google/certificate-transparency-go/x509"
 	"github.com/jmhodges/clock"
 	"github.com/miekg/pkcs11"
 	"github.com/prometheus/client_golang/prometheus"
@@ -30,6 +27,7 @@ import (
 	"github.com/letsencrypt/boulder/config"
 	"github.com/letsencrypt/boulder/core"
 	corepb "github.com/letsencrypt/boulder/core/proto"
+	"github.com/letsencrypt/boulder/ct"
 	berrors "github.com/letsencrypt/boulder/errors"
 	"github.com/letsencrypt/boulder/features"
 	"github.com/letsencrypt/boulder/goodkey"
@@ -249,14 +247,13 @@ type mockSCTService struct{}
 
 func (m mockSCTService) GetSCTs(ctx context.Context, sctRequest *rapb.SCTRequest, _ ...grpc.CallOption) (*rapb.SCTResponse, error) {
 	sct := ct.SignedCertificateTimestamp{
-		SCTVersion: 0,
-		Timestamp:  2020,
+		Timestamp: 2020,
 		Signature: ct.DigitallySigned{
 			Signature: []byte{0},
 		},
 	}
 
-	sctBytes, err := cttls.Marshal(sct)
+	sctBytes, err := sct.Marshal()
 	if err != nil {
 		return nil, err
 	}
@@ -379,36 +376,17 @@ func findExtension(extensions []pkix.Extension, id asn1.ObjectIdentifier) *pkix.
 	return nil
 }
 
-// deserializeSCTList deserializes a list of SCTs.
-// Forked from github.com/cloudflare/cfssl/helpers
+// deserializeSCTList parses the value of an SCT list extension.
 func deserializeSCTList(sctListExtensionValue []byte) ([]ct.SignedCertificateTimestamp, error) {
 	var serializedSCTList []byte
-	_, err := asn1.Unmarshal(sctListExtensionValue, &serializedSCTList)
-	if err != nil {
-		return nil, err
-	}
-
-	var sctList ctx509.SignedCertificateTimestampList
-	rest, err := cttls.Unmarshal(serializedSCTList, &sctList)
+	rest, err := asn1.Unmarshal(sctListExtensionValue, &serializedSCTList)
 	if err != nil {
 		return nil, err
 	}
 	if len(rest) != 0 {
-		return nil, errors.New("serialized SCT list contained trailing garbage")
+		return nil, errors.New("SCT list extension contained trailing garbage")
 	}
-	list := make([]ct.SignedCertificateTimestamp, len(sctList.SCTList))
-	for i, serializedSCT := range sctList.SCTList {
-		var sct ct.SignedCertificateTimestamp
-		rest, err := cttls.Unmarshal(serializedSCT.Val, &sct)
-		if err != nil {
-			return nil, err
-		}
-		if len(rest) != 0 {
-			return nil, errors.New("serialized SCT contained trailing garbage")
-		}
-		list[i] = sct
-	}
-	return list, nil
+	return ct.ParseSCTList(serializedSCTList)
 }
 
 func TestIssueCertificate_HappyPath(t *testing.T) {

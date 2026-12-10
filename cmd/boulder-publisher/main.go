@@ -7,7 +7,6 @@ import (
 	"os"
 	"runtime"
 
-	ct "github.com/google/certificate-transparency-go"
 	"github.com/jmhodges/clock"
 
 	"github.com/letsencrypt/boulder/cmd"
@@ -73,7 +72,7 @@ func main() {
 		cmd.Fail("No chain files provided")
 	}
 
-	bundles := make(map[issuance.NameID][]ct.ASN1Cert)
+	bundles := make(map[issuance.NameID][][]byte)
 	for _, files := range c.Publisher.Chains {
 		chain, err := issuance.LoadChain(files)
 		cmd.FailOnError(err, "failed to load chain.")

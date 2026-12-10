@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	ct "github.com/google/certificate-transparency-go"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/letsencrypt/boulder/core"
@@ -135,7 +134,7 @@ func setup(t *testing.T) (*Impl, *x509.Certificate, *ecdsa.PrivateKey) {
 	test.AssertNotError(t, err, "failed to load chain3.")
 
 	// Create an example issuerNameID to CT bundle mapping
-	issuerBundles := map[issuance.NameID][]ct.ASN1Cert{
+	issuerBundles := map[issuance.NameID][][]byte{
 		chain1[0].NameID(): GetCTBundleForChain(chain1),
 		chain2[0].NameID(): GetCTBundleForChain(chain2),
 		chain3[0].NameID(): GetCTBundleForChain(chain3),
@@ -160,13 +159,13 @@ func addLog(t *testing.T, port int, pubKey *ecdsa.PublicKey) *Log {
 	uri := fmt.Sprintf("http://localhost:%d", port)
 	der, err := x509.MarshalPKIXPublicKey(pubKey)
 	test.AssertNotError(t, err, "Failed to marshal key")
-	newLog, err := NewLog(uri, base64.StdEncoding.EncodeToString(der), "test-user-agent/1.0", log)
+	newLog, err := NewLog(uri, base64.StdEncoding.EncodeToString(der), "test-user-agent/1.0")
 	test.AssertNotError(t, err, "Couldn't create log")
 	test.AssertEquals(t, newLog.uri, fmt.Sprintf("http://localhost:%d", port))
 	return newLog
 }
 
-func makePrecert(k *ecdsa.PrivateKey) (map[issuance.NameID][]ct.ASN1Cert, []byte, error) {
+func makePrecert(k *ecdsa.PrivateKey) (map[issuance.NameID][][]byte, []byte, error) {
 	rootTmpl := x509.Certificate{
 		SerialNumber:          big.NewInt(0),
 		Subject:               pkix.Name{CommonName: "root"},
@@ -196,9 +195,9 @@ func makePrecert(k *ecdsa.PrivateKey) (map[issuance.NameID][]ct.ASN1Cert, []byte
 		return nil, nil, err
 	}
 	precertIssuerNameID := issuance.IssuerNameID(precertX509)
-	bundles := map[issuance.NameID][]ct.ASN1Cert{
+	bundles := map[issuance.NameID][][]byte{
 		precertIssuerNameID: {
-			ct.ASN1Cert{Data: rootBytes},
+			rootBytes,
 		},
 	}
 	return bundles, precert, err
@@ -267,11 +266,11 @@ func TestLogCache(t *testing.T) {
 	}
 
 	// Adding a log with an invalid base64 public key should error
-	_, err := cache.AddLog("www.test.com", "1234", "test-user-agent/1.0", log)
+	_, err := cache.AddLog("www.test.com", "1234", "test-user-agent/1.0")
 	test.AssertError(t, err, "AddLog() with invalid base64 pk didn't error")
 
 	// Adding a log with an invalid URI should error
-	_, err = cache.AddLog(":", "", "test-user-agent/1.0", log)
+	_, err = cache.AddLog(":", "", "test-user-agent/1.0")
 	test.AssertError(t, err, "AddLog() with an invalid log URI didn't error")
 
 	// Create one keypair & base 64 public key
@@ -289,21 +288,21 @@ func TestLogCache(t *testing.T) {
 	k2b64 := base64.StdEncoding.EncodeToString(der2)
 
 	// Adding the first log should not produce an error
-	l1, err := cache.AddLog("http://log.one.example.com", k1b64, "test-user-agent/1.0", log)
+	l1, err := cache.AddLog("http://log.one.example.com", k1b64, "test-user-agent/1.0")
 	test.AssertNotError(t, err, "cache.AddLog() failed for log 1")
 	test.AssertEquals(t, cache.Len(), 1)
 	test.AssertEquals(t, l1.uri, "http://log.one.example.com")
 	test.AssertEquals(t, l1.logID, k1b64)
 
 	// Adding it again should not produce any errors, or increase the Len()
-	l1, err = cache.AddLog("http://log.one.example.com", k1b64, "test-user-agent/1.0", log)
+	l1, err = cache.AddLog("http://log.one.example.com", k1b64, "test-user-agent/1.0")
 	test.AssertNotError(t, err, "cache.AddLog() failed for second add of log 1")
 	test.AssertEquals(t, cache.Len(), 1)
 	test.AssertEquals(t, l1.uri, "http://log.one.example.com")
 	test.AssertEquals(t, l1.logID, k1b64)
 
 	// Adding a second log should not error and should increase the Len()
-	l2, err := cache.AddLog("http://log.two.example.com", k2b64, "test-user-agent/1.0", log)
+	l2, err := cache.AddLog("http://log.two.example.com", k2b64, "test-user-agent/1.0")
 	test.AssertNotError(t, err, "cache.AddLog() failed for log 2")
 	test.AssertEquals(t, cache.Len(), 2)
 	test.AssertEquals(t, l2.uri, "http://log.two.example.com")
@@ -448,14 +447,14 @@ func Test_GetCTBundleForChain(t *testing.T) {
 		"../test/hierarchy/root-x1.cert.pem",
 	})
 	test.AssertNotError(t, err, "Failed to load chain.")
-	expect := []ct.ASN1Cert{{Data: chain[0].Raw}}
+	expect := [][]byte{chain[0].Raw}
 	type args struct {
 		chain []*issuance.Certificate
 	}
 	tests := []struct {
 		name string
 		args args
-		want []ct.ASN1Cert
+		want [][]byte
 	}{
 		{"Create a ct bundle with a single intermediate", args{chain}, expect},
 	}
