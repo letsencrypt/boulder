@@ -388,6 +388,7 @@ typedef CK_ULONG          CK_KEY_TYPE;
 #define CKK_SHA3_384_HMAC       0x00000035UL
 #define CKK_SHA3_512_HMAC       0x00000036UL
 
+#define CKK_ML_DSA              0x0000004AUL
 
 
 #define CKK_VENDOR_DEFINED      0x80000000UL
@@ -562,6 +563,9 @@ typedef CK_ULONG          CK_ATTRIBUTE_TYPE;
 #define CKA_SUPPORTED_CMS_ATTRIBUTES    0x00000503UL
 #define CKA_ALLOWED_MECHANISMS          (CKF_ARRAY_ATTRIBUTE|0x00000600UL)
 
+#define CKA_PARAMETER_SET               0x0000061DUL
+#define CKA_SEED                        0x00000637UL
+
 #define CKA_VENDOR_DEFINED              0x80000000UL
 
 /* CK_ATTRIBUTE is a structure that includes the type, length
@@ -619,6 +623,9 @@ typedef CK_ULONG          CK_MECHANISM_TYPE;
 #define CKM_DSA_SHA3_256               0x00000019UL
 #define CKM_DSA_SHA3_384               0x0000001AUL
 #define CKM_DSA_SHA3_512               0x0000001BUL
+
+#define CKM_ML_DSA_KEY_PAIR_GEN        0x0000001CUL
+#define CKM_ML_DSA                     0x0000001DUL
 
 #define CKM_DH_PKCS_KEY_PAIR_GEN       0x00000020UL
 #define CKM_DH_PKCS_DERIVE             0x00000021UL
@@ -1196,6 +1203,7 @@ typedef CK_ULONG          CK_RV;
 #define CKR_PUBLIC_KEY_INVALID                0x000001B9UL
 
 #define CKR_FUNCTION_REJECTED                 0x00000200UL
+#define CKR_PARAMETER_SET_NOT_SUPPORTED       0x00000209UL
 
 #define CKR_VENDOR_DEFINED                    0x80000000UL
 
@@ -2042,6 +2050,11 @@ typedef struct CK_SEED_CBC_ENCRYPT_DATA_PARAMS {
 
 typedef CK_SEED_CBC_ENCRYPT_DATA_PARAMS CK_PTR \
                                         CK_SEED_CBC_ENCRYPT_DATA_PARAMS_PTR;
+
+/* ML-DSA values for CKA_PARAMETER_SET, from version 3.2 of the specification */
+#define CKP_ML_DSA_44              0x00000001UL
+#define CKP_ML_DSA_65              0x00000002UL
+#define CKP_ML_DSA_87              0x00000003UL
 
 #endif /* _PKCS11T_H_ */
 

@@ -16,7 +16,7 @@ require (
 	github.com/jmhodges/clock v1.2.0
 	github.com/letsencrypt/borp v0.0.0-20260428182343-7962eada420f
 	github.com/letsencrypt/challtestsrv v1.5.0
-	github.com/letsencrypt/pkcs11key/v4 v4.0.1
+	github.com/letsencrypt/pkcs11key/v4 v4.0.2-0.20261211002057-b859f4323cda
 	github.com/letsencrypt/validator/v10 v10.0.0-20230215210743-a0c7dfc17158
 	github.com/miekg/dns v1.1.62
 	github.com/miekg/pkcs11 v1.1.2
@@ -84,3 +84,7 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260803160001-6ac0973c030d // indirect
 	gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7 // indirect
 )
+
+// Note: This replace directive MUST match the replace directive in pkcs11key's
+// go.mod file. Remove it when ML-DSA support is upstreamed to miekg/pkcs11.
+replace github.com/miekg/pkcs11 => github.com/letsencrypt/miekg-pkcs11 v1.1.3-0.20261210225933-ede10f4a7c7e

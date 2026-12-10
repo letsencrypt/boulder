@@ -200,8 +200,8 @@ github.com/letsencrypt/borp
 # github.com/letsencrypt/challtestsrv v1.5.0
 ## explicit; go 1.25.0
 github.com/letsencrypt/challtestsrv
-# github.com/letsencrypt/pkcs11key/v4 v4.0.1
-## explicit; go 1.17
+# github.com/letsencrypt/pkcs11key/v4 v4.0.2-0.20261211002057-b859f4323cda
+## explicit; go 1.27.0
 github.com/letsencrypt/pkcs11key/v4
 # github.com/letsencrypt/validator/v10 v10.0.0-20230215210743-a0c7dfc17158
 ## explicit; go 1.18
@@ -209,8 +209,8 @@ github.com/letsencrypt/validator/v10
 # github.com/miekg/dns v1.1.62
 ## explicit; go 1.19
 github.com/miekg/dns
-# github.com/miekg/pkcs11 v1.1.2
-## explicit; go 1.12
+# github.com/miekg/pkcs11 v1.1.2 => github.com/letsencrypt/miekg-pkcs11 v1.1.3-0.20261210225933-ede10f4a7c7e
+## explicit; go 1.17
 github.com/miekg/pkcs11
 # github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822
 ## explicit
@@ -537,3 +537,4 @@ google.golang.org/protobuf/types/known/timestamppb
 # gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7
 ## explicit
 gopkg.in/tomb.v1
+# github.com/miekg/pkcs11 => github.com/letsencrypt/miekg-pkcs11 v1.1.3-0.20261210225933-ede10f4a7c7e
