@@ -25,21 +25,22 @@ type Config struct {
 
 		GRPCMTCB *cmd.GRPCServerConfig
 
-		DB *cmd.DBConfig `validate:"omitempty"`
+		// DB, S3, and IssuerCerts are deprecated. Use the fields within the Issuers struct instead.
+		DB          *cmd.DBConfig `validate:"omitempty"`
+		S3          bs3.Config    `validate:"omitempty"`
+		IssuerCerts []string      `validate:"omitempty"`
 
-		S3 bs3.Config `validate:"omitempty"`
-
-		IssuerCerts []string `validate:"omitempty"`
-
-		Issuers []struct {
-			DB       cmd.DBConfig `validate:"required"`
-			S3       bs3.Config   `validate:"required"`
-			CertFile string       `validate:"required"`
-		} `validate:"omitempty"`
+		Issuers []IssuerConfig `validate:"omitempty"`
 	}
 
 	Syslog        blog.Config
 	OpenTelemetry cmd.OpenTelemetryConfig
+}
+
+type IssuerConfig struct {
+	DB       cmd.DBConfig `validate:"required"`
+	S3       bs3.Config   `validate:"required"`
+	CertFile string       `validate:"required"`
 }
 
 func main() {
@@ -83,30 +84,7 @@ func main() {
 			cmd.Fail("too many (or zero) issuers in 'IssuerCerts'; try 'Issuers' instead")
 		}
 
-		issuer, err := issuance.LoadCertificate(c.MTCB.IssuerCerts[0])
-		cmd.FailOnError(err, "Loading issuers")
-
-		if c.MTCB.DB == nil {
-			cmd.Fail("missing singleton DB config")
-		}
-		if !issuer.IsMTC() {
-			cmd.Fail("issuer is not an MTC CA")
-		}
-
-		issuerScope := prometheus.WrapRegistererWith(
-			prometheus.Labels{"issuer": issuer.MTCAID().String()}, scope)
-
-		dbMap, err := sa.InitDB(*c.MTCB.DB, issuerScope, logger)
-		cmd.FailOnError(err, "Opening DB")
-
-		s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
-		cmd.FailOnError(err, "Loading S3 config")
-
-		mtcIssuers = append(mtcIssuers, mtcb.IssuerData{
-			Cert:        issuer,
-			DBConn:      treedb.New(dbMap),
-			TileStorage: s3c,
-		})
+		c.MTCB.Issuers = []IssuerConfig{{DB: *c.MTCB.DB, S3: c.MTCB.S3, CertFile: c.MTCB.IssuerCerts[0]}}
 	} else {
 		for _, conf := range c.MTCB.Issuers {
 			issuer, err := issuance.LoadCertificate(conf.CertFile)

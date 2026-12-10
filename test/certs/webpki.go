@@ -93,7 +93,7 @@ func main() {
 	err = genKey("test/certs/root-ceremony-ecdsa.yaml", ecdsaRootKeySlot)
 	cmd.FailOnError(err, "failed to generate ECDSA root key + root cert")
 
-	// Generate the MTCA signing key and certificate
+	// Generate the MTCA signing keys and certificates
 	// No need to create a slot, because these ceremonies don't use an HSM (yet!).
 	err = runCeremony("test/certs/mtca-1-key-ceremony.yaml")
 	cmd.FailOnError(err, "failed to generate MLDSA MTCA key")
