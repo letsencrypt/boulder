@@ -23,15 +23,18 @@ MINIO_PID="$!"
 until mc alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" ; do
   sleep 1
 done;
-mc mb -q --ignore-existing local/boulder-mtc-tiles
+mc mb -q --ignore-existing local/btiles1
+mc mb -q --ignore-existing local/btiles2
 # Allow HTTP fetches of the tiles.
-mc anonymous -q set download local/boulder-mtc-tiles
+mc anonymous -q set download local/btiles1
+mc anonymous -q set download local/btiles2
 mc mb -q --ignore-existing local/boulder-sunlight
 mc anonymous -q set download local/boulder-sunlight
 
 # Put a simple file at the root of the bucket. This is useful for health checking.
 # Once this file exists, the bucket is fully initialized.
 echo "Boulder's MTCA keeps its tiles here" > /tmp/index.html
-mc cp -q /tmp/index.html local/boulder-mtc-tiles
+mc cp -q /tmp/index.html local/btiles1
+mc cp -q /tmp/index.html local/btiles2
 
 wait "$MINIO_PID"

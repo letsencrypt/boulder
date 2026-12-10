@@ -1,16 +1,16 @@
 {
 	"mtca": {
 		"logID": {
-			"caID": "44947.4.1",
+			"caID": "44947.4.2",
 			"logNumber": 3
 		},
 		"sequencingPeriod": "100ms",
 		"db": {
-			"dbConnectFile": "test/secrets/mtca1_dburl"
+			"dbConnectFile": "test/secrets/mtca2_dburl"
 		},
 		"s3": {
 			"s3endpoint": "http://boulder-seaweedfs:8333",
-			"s3bucket": "boulder-mtc-tiles",
+			"s3bucket": "btiles2",
 			"awsConfigFile": "test/config-next/mtca-s3-config.ini",
 			"awsCredsFile": "test/secrets/mtca-s3-creds.ini"
 		},
@@ -50,12 +50,12 @@
 				]
 			},
 			"certProfiles": {
-				"mtcshortlived": {
+				"mtc": {
 					"mtc": true,
 					"omitCommonName": true,
 					"omitKeyEncipherment": true,
 					"omitSKID": true,
-					"maxValidityPeriod": "160h",
+					"maxValidityPeriod": "1000h",
 					"maxValidityBackdate": "1h5m",
 					"maxCertificateSize": 10000,
 					"lintConfig": "test/config-next/zlint.toml",
@@ -67,18 +67,27 @@
 						"e_ext_authority_key_identifier_no_key_identifier",
 						"w_ext_subject_key_identifier_missing_sub_cert",
 						"n_ct_sct_policy_count_unsatisfied",
-						"e_subscriber_server_certificate_matches_cps_profile",
-						"e_sub_cert_aia_missing",
-						"w_sub_cert_aia_does_not_contain_issuing_ca_url"
+						"e_subscriber_server_certificate_matches_cps_profile"
 					]
 				}
 			},
 			"issuers": [
 				{
 					"profiles": [
-						"mtcshortlived"
+						"mtc"
 					],
 					"crlShards": 2,
+					"issuerURL": "http://ignored.letsencrypt.org",
+					"crlURLBase": "http://ignored.letsencrypt.org/",
+					"location": {
+						"file": "test/certs/webpki/mtca-2.privkey.pem",
+						"certFile": "test/certs/webpki/mtca-2.cert.pem"
+					}
+				},
+				{
+					"profiles": [],
+					"crlShards": 2,
+					"issuerURL": "http://ignored.letsencrypt.org",
 					"crlURLBase": "http://ignored.letsencrypt.org/",
 					"location": {
 						"file": "test/certs/webpki/mtca-1.privkey.pem",
