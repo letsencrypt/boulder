@@ -120,9 +120,11 @@ type checkpointDB interface {
 	AddSubtreeMirrorSignature(ctx context.Context, id int64, mirrorID string, mirrorSignature []byte, mtcLogID string) error
 }
 
-// sendLatest puts work in the channel, replacing work that has not been
-// received yet. The channel must have a buffer of one and no other sender, so
-// that the send never blocks.
+// sendLatest discards the work waiting in the channel, if there is any, and
+// then sends work. The channel must have a buffer of one and no other sender,
+// so that the send never blocks and the newest work waits while the receiver
+// is busy. A non-blocking send on an unbuffered channel would drop it unless
+// the receiver was already waiting.
 func sendLatest[T any](ch chan T, work T) {
 	select {
 	case <-ch:
@@ -350,8 +352,9 @@ func (p *mtpublisher) subtreeWorker(ctx context.Context, mirror *publisherMirror
 			if err != nil {
 				p.log.Error(ctx, "Publish failed", err, slog.String("operation", "Cosigning subtrees"))
 			}
-			// A batch that arrived during signing may still list subtrees
-			// that were just signed.
+			// Discard the batch that arrived during signing, if there is one.
+			// It may still list subtrees the mirror has now signed, which the
+			// mirror would be asked to sign again.
 			select {
 			case <-mirror.nextSubtrees:
 			default:
