@@ -6,7 +6,7 @@ pkcs11:
     store-key-with-label: {{ .Label }}
 key:
     type: rsa
-    rsa-mod-length: 2048
+    rsa-mod-length: {{ .RSAModLength }}
 outputs:
     public-key-path: test/certs/webpki/{{ .FileName }}.pubkey.pem
     pkcs11-config-path: test/certs/webpki/{{ .FileName }}.pkcs11.json
