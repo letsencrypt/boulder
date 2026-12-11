@@ -249,6 +249,11 @@ func (m *mtca) InitLog(ctx context.Context) error {
 		return err
 	}
 
+	err = candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
+	if err != nil {
+		return fmt.Errorf("staging candidate tiles: %s", err)
+	}
+
 	rootHash := candidate.RootHash()
 
 	var caSig []byte
