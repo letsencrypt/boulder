@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM buildpack-deps:noble-scm AS godeps
+FROM buildpack-deps:resolute-scm AS godeps
 ARG GO_VERSION
 # Provided automatically by docker build.
 ARG TARGETPLATFORM
@@ -30,7 +30,7 @@ RUN /tmp/build-rust-deps.sh
 # more information.
 #
 # Run this command in each container: dpkg -l libc6
-FROM buildpack-deps:noble-scm
+FROM buildpack-deps:resolute-scm
 # Provided automatically by docker build.
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
