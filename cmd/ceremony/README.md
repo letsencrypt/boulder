@@ -276,6 +276,7 @@ This config generates a CSR signed by a key in the HSM, identified by the object
     | Field | Description |
     | --- | --- |
     | `public-key-path` | Path to store generated PEM public key. |
+    | `pkcs11-config-path` | Optional. Path to store a JSON PKCS#11 config file for the generated key. |
 
 Example:
 
@@ -290,6 +291,7 @@ key:
     ecdsa-curve: P-384
 outputs:
     public-key-path: /home/user/intermediate-signing-pub.pem
+    pkcs11-config-path: /home/user/intermediate-signing-key.pkcs11.json
 ```
 
 This config generates an ECDSA P-384 key in the HSM with the object label `intermediate signing key`. The public key is written to `/home/user/intermediate-signing-pub.pem`.
