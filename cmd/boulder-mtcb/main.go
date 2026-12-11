@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/jmhodges/clock"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/letsencrypt/boulder/blog"
 	"github.com/letsencrypt/boulder/bs3"
@@ -24,14 +25,22 @@ type Config struct {
 
 		GRPCMTCB *cmd.GRPCServerConfig
 
-		DB cmd.DBConfig `validate:"required"`
-		S3 bs3.Config   `validate:"required"`
+		// DB, S3, and IssuerCerts are deprecated. Use the fields within the Issuers struct instead.
+		DB          *cmd.DBConfig `validate:"required_with=IssuerCerts"`
+		S3          *bs3.Config   `validate:"required_with=IssuerCerts"`
+		IssuerCerts []string      `validate:"excluded_with=Issuers,required_without=Issuers,omitempty,len=1,dive,required"`
 
-		IssuerCerts []string `validate:"min=1,dive,required"`
+		Issuers []IssuerConfig `validate:"required_without=IssuerCerts,omitempty,min=1,dive"`
 	}
 
 	Syslog        blog.Config
 	OpenTelemetry cmd.OpenTelemetryConfig
+}
+
+type IssuerConfig struct {
+	DB       cmd.DBConfig `validate:"required"`
+	S3       bs3.Config   `validate:"required"`
+	CertFile string       `validate:"required"`
 }
 
 func main() {
@@ -69,20 +78,36 @@ func main() {
 
 	clk := clock.New()
 
-	var issuers []*issuance.Certificate
-	for _, issuerPath := range c.MTCB.IssuerCerts {
-		issuer, err := issuance.LoadCertificate(issuerPath)
-		cmd.FailOnError(err, "Loading issuers")
-		issuers = append(issuers, issuer)
+	var mtcIssuers []mtcb.IssuerData
+	if len(c.MTCB.Issuers) == 0 {
+		if len(c.MTCB.IssuerCerts) != 1 {
+			cmd.Fail("too many (or zero) issuers in 'IssuerCerts'; try 'Issuers' instead")
+		}
+
+		c.MTCB.Issuers = []IssuerConfig{{DB: *c.MTCB.DB, S3: *c.MTCB.S3, CertFile: c.MTCB.IssuerCerts[0]}}
 	}
 
-	dbMap, err := sa.InitDB(c.MTCB.DB, scope, logger)
-	cmd.FailOnError(err, "Opening DB")
+	for _, conf := range c.MTCB.Issuers {
+		issuer, err := issuance.LoadCertificate(conf.CertFile)
+		cmd.FailOnError(err, "Loading issuers")
+		if !issuer.IsMTC() {
+			cmd.Fail("issuer is not an MTC CA")
+		}
+		// Scope DB stats by issuer so they don't conflict
+		issuerScope := prometheus.WrapRegistererWith(
+			prometheus.Labels{"issuer": issuer.MTCAID().String()}, scope)
+		dbMap, err := sa.InitDB(conf.DB, issuerScope, logger)
+		cmd.FailOnError(err, "Opening DB")
+		s3c, err := bs3.FromConfig(conf.S3, logger)
+		cmd.FailOnError(err, "Loading S3 config")
+		mtcIssuers = append(mtcIssuers, mtcb.IssuerData{
+			Cert:        issuer,
+			DBConn:      treedb.New(dbMap),
+			TileStorage: s3c,
+		})
+	}
 
-	s3c, err := bs3.FromConfig(c.MTCB.S3, logger)
-	cmd.FailOnError(err, "Loading S3 config")
-
-	mtcbImpl, err := mtcb.New(issuers, treedb.New(dbMap), s3c, slogger, scope, clk)
+	mtcbImpl, err := mtcb.New(mtcIssuers, slogger, scope, clk)
 	cmd.FailOnError(err, "Building MTCB")
 
 	srv := bgrpc.NewServer(c.MTCB.GRPCMTCB, logger).Add(

@@ -47,9 +47,17 @@ services {
 
 services {
   id      = "mtca1"
-  name    = "mtca"
+  name    = "mtca-1"
   address = "10.77.77.77"
   port    = 9396
+  tags    = ["tcp"] // Required for SRV RR support in gRPC DNS resolution.
+}
+
+services {
+  id      = "mtca2"
+  name    = "mtca-2"
+  address = "10.77.77.77"
+  port    = 9399
   tags    = ["tcp"] // Required for SRV RR support in gRPC DNS resolution.
 }
 
@@ -255,7 +263,7 @@ services {
       grpc_use_tls    = true
       tls_server_name = "sa.boulder"
       tls_skip_verify = false
-      interval        = "2s"
+      interval        = "20ms"
     },
     {
       id              = "sa-a-grpc-sa"
@@ -264,7 +272,7 @@ services {
       grpc_use_tls    = true
       tls_server_name = "sa.boulder"
       tls_skip_verify = false
-      interval        = "2s"
+      interval        = "20ms"
     },
     {
       id              = "sa-a-grpc-saro"
@@ -273,7 +281,7 @@ services {
       grpc_use_tls    = true
       tls_server_name = "sa.boulder"
       tls_skip_verify = false
-      interval        = "2s"
+      interval        = "20ms"
     }
   ]
 }
@@ -292,7 +300,7 @@ services {
       grpc_use_tls    = true
       tls_server_name = "sa.boulder"
       tls_skip_verify = false
-      interval        = "2s"
+      interval        = "20ms"
     },
     {
       id              = "sa-b-grpc-sa"
@@ -301,7 +309,7 @@ services {
       grpc_use_tls    = true
       tls_server_name = "sa.boulder"
       tls_skip_verify = false
-      interval        = "2s"
+      interval        = "20ms"
     },
     {
       id              = "sa-b-grpc-saro"
@@ -310,7 +318,7 @@ services {
       grpc_use_tls    = true
       tls_server_name = "sa.boulder"
       tls_skip_verify = false
-      interval        = "2s"
+      interval        = "20ms"
     }
   ]
 }
@@ -367,7 +375,7 @@ services {
       name     = "case1a-failing"
       http     = "http://localhost:12345" // invalid url
       method   = "GET"
-      interval = "2s"
+      interval = "20ms"
     }
   ]
 }
@@ -408,7 +416,7 @@ services {
       name     = "case4a-failing"
       http     = "http://localhost:12345" // invalid url
       method   = "GET"
-      interval = "2s"
+      interval = "20ms"
     }
   ]
 }
@@ -425,7 +433,7 @@ services {
       name     = "case4b-failing"
       http     = "http://localhost:12345" // invalid url
       method   = "GET"
-      interval = "2s"
+      interval = "20ms"
     }
   ]
 }

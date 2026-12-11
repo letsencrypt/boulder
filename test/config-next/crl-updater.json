@@ -28,7 +28,7 @@
 		"mtcCRLGeneratorService": {
 			"dnsAuthority": "consul.service.consul",
 			"srvLookup": {
-				"service": "mtca",
+				"service": "mtca-1",
 				"domain": "service.consul"
 			},
 			"timeout": "15s",
@@ -47,6 +47,7 @@
 		},
 		"issuerCerts": [
 			"test/certs/webpki/mtca-1.cert.pem",
+			"test/certs/webpki/mtca-2.cert.pem",
 			"test/certs/webpki/int-rsa-a.cert.pem",
 			"test/certs/webpki/int-rsa-b.cert.pem",
 			"test/certs/webpki/int-rsa-c.cert.pem",
@@ -54,7 +55,7 @@
 			"test/certs/webpki/int-ecdsa-b.cert.pem",
 			"test/certs/webpki/int-ecdsa-c.cert.pem"
 		],
-		"numShards": 10,
+		"numShards": 2,
 		"shardWidth": "240h",
 		"lookbackPeriod": "24h",
 		"checkFreshness": true,

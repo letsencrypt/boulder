@@ -169,8 +169,8 @@ services:
     environment:
       # By specifying KEYSPACES vttestserver will create the corresponding
       # databases on startup.
-      KEYSPACES: boulder_sa,incidents_sa,boulder_sa_next,incidents_sa_next,mtcmeta_44947_4_1_0_3
-      NUM_SHARDS: 1,1,1,1,1
+      KEYSPACES: boulder_sa,incidents_sa,boulder_sa_next,incidents_sa_next,mtcmeta_44947_4_1_0_3,mtcmeta_44947_4_2_0_3
+      NUM_SHARDS: 1,1,1,1,1,1
     healthcheck:
       # Make sure the service is up and the tables are created. Use `serials` because it happens
       # to be last in the SQL initialization files, so if it exists the other tables do too.
@@ -203,7 +203,7 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: boulderseaweeduser
       AWS_SECRET_ACCESS_KEY: boulderseaweedpassword
-      S3_BUCKET: boulder-mtc-tiles,boulder-sunlight,boulder-sunlight2
+      S3_BUCKET: btiles1,btiles2,boulder-sunlight,boulder-sunlight2
     volumes:
       - mtc-data:/data
       - ./test/seaweedfs/:/etc/seaweedfs/

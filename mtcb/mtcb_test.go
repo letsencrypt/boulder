@@ -289,7 +289,7 @@ func testMTCB(t *testing.T, fs3 *bs3test.FakeS3, subtrees []*treedb.SubtreeModel
 	fakeDB := &fakeCheckpointDB{
 		subtrees: subtrees,
 	}
-	m, err := New([]*issuance.Certificate{issuer}, fakeDB, fs3, blog.NewMock(), prometheus.NewRegistry(), clock.NewFake())
+	m, err := New([]IssuerData{{issuer, fakeDB, fs3}}, blog.NewMock(), prometheus.NewRegistry(), clock.NewFake())
 	if err != nil {
 		t.Fatalf("New: %s", err)
 	}

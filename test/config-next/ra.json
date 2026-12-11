@@ -87,6 +87,17 @@
 					"ip"
 				]
 			},
+			"mtc": {
+				"mtc": true,
+				"pendingAuthzLifetime": "7h",
+				"validAuthzLifetime": "7h",
+				"orderLifetime": "7h",
+				"maxNames": 10,
+				"identifierTypes": [
+					"dns",
+					"ip"
+				]
+			},
 			"mtcshortlived": {
 				"mtc": true,
 				"pendingAuthzLifetime": "7h",
@@ -106,10 +117,20 @@
 			"keyFile": "test/certs/ipki/ra.boulder/key.pem"
 		},
 		"profileToMTCA": {
+			"mtc": {
+				"dnsAuthority": "consul.service.consul",
+				"srvLookup": {
+					"service": "mtca-2",
+					"domain": "service.consul"
+				},
+				"timeout": "20s",
+				"noWaitForReady": false,
+				"hostOverride": "mtca.boulder"
+			},
 			"mtcshortlived": {
 				"dnsAuthority": "consul.service.consul",
 				"srvLookup": {
-					"service": "mtca",
+					"service": "mtca-1",
 					"domain": "service.consul"
 				},
 				"timeout": "20s",

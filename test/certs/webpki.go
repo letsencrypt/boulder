@@ -21,7 +21,7 @@ import (
 func createSlot(label string) (string, error) {
 	output, err := exec.Command("softhsm2-util", "--init-token", "--free", "--label", label, "--pin", "1234", "--so-pin", "5678").CombinedOutput()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s: output: %s\n", err, string(output))
 	}
 	re := regexp.MustCompile(`to slot (\d+)`)
 	matches := re.FindSubmatch(output)
@@ -93,11 +93,15 @@ func main() {
 	err = genKey("test/certs/root-ceremony-ecdsa.yaml", ecdsaRootKeySlot)
 	cmd.FailOnError(err, "failed to generate ECDSA root key + root cert")
 
-	// Generate the MTCA signing key and certificate
-	// No need to create a slot, because this ceremony doesn't use an HSM (yet!).
-	err = runCeremony("test/certs/mtca-key-ceremony.yaml")
+	// Generate the MTCA signing keys and certificates
+	// No need to create a slot, because these ceremonies don't use an HSM (yet!).
+	err = runCeremony("test/certs/mtca-1-key-ceremony.yaml")
 	cmd.FailOnError(err, "failed to generate MLDSA MTCA key")
-	err = runCeremony("test/certs/mtca-cert-ceremony.yaml")
+	err = runCeremony("test/certs/mtca-1-cert-ceremony.yaml")
+	cmd.FailOnError(err, "failed to create MLDSA MTCA cert")
+	err = runCeremony("test/certs/mtca-2-key-ceremony.yaml")
+	cmd.FailOnError(err, "failed to generate MLDSA MTCA key")
+	err = runCeremony("test/certs/mtca-2-cert-ceremony.yaml")
 	cmd.FailOnError(err, "failed to create MLDSA MTCA cert")
 
 	// Do everything for all of the intermediates
