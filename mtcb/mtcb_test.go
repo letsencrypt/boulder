@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jmhodges/clock"
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/mod/sumdb/tlog"
 
 	"github.com/letsencrypt/boulder/blog"
@@ -29,6 +30,7 @@ import (
 	mtcbpb "github.com/letsencrypt/boulder/mtcb/proto"
 	"github.com/letsencrypt/boulder/must"
 	"github.com/letsencrypt/boulder/privatekey"
+	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/cosigned"
@@ -287,7 +289,7 @@ func testMTCB(t *testing.T, fs3 *bs3test.FakeS3, subtrees []*treedb.SubtreeModel
 	fakeDB := &fakeCheckpointDB{
 		subtrees: subtrees,
 	}
-	m, err := New([]IssuerData{{issuer, fakeDB, fs3}}, blog.NewMock(), clock.NewFake())
+	m, err := New([]IssuerData{{issuer, fakeDB, fs3}}, blog.NewMock(), prometheus.NewRegistry(), clock.NewFake())
 	if err != nil {
 		t.Fatalf("New: %s", err)
 	}
@@ -489,6 +491,10 @@ func TestGetStandalone(t *testing.T) {
 					t.Fatalf("GetStandalone for serial %016x: %s", expected.serial, err)
 				}
 				verifyStandalone(t, resp.CertDER, l.issuer, expected, tc.subtree)
+				test.AssertHistogramBucketCount(t, m.tileStoreDurations, prometheus.Labels{"operation": "read_checkpoint"}, 0, 1)
+				test.AssertHistogramBucketCount(t, m.tileStoreDurations, prometheus.Labels{"operation": "read_bundles"}, 0, 1)
+				test.AssertHistogramBucketCount(t, m.tileStoreDurations, prometheus.Labels{"operation": "inclusion_proof"}, 0, 1)
+				test.AssertMetricWithLabelsEquals(t, m.certsAssembled, prometheus.Labels{"type": "standalone"}, 1)
 			})
 		}
 	}

@@ -107,7 +107,7 @@ func main() {
 		})
 	}
 
-	mtcbImpl, err := mtcb.New(mtcIssuers, slogger, clk)
+	mtcbImpl, err := mtcb.New(mtcIssuers, slogger, scope, clk)
 	cmd.FailOnError(err, "Building MTCB")
 
 	srv := bgrpc.NewServer(c.MTCB.GRPCMTCB, logger).Add(

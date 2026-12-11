@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/mldsa"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/jmhodges/clock"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/crypto/cryptobyte/asn1"
 	"golang.org/x/mod/sumdb/tlog"
@@ -48,6 +51,9 @@ type mtcb struct {
 
 	issuers map[string]mtcIssuer
 
+	tileStoreDurations *prometheus.HistogramVec
+	certsAssembled     *prometheus.CounterVec
+
 	log blog.Logger
 	clk clock.Clock
 }
@@ -65,6 +71,7 @@ type IssuerData struct {
 func New(
 	issuers []IssuerData,
 	logger blog.Logger,
+	registry *prometheus.Registry,
 	clk clock.Clock,
 ) (*mtcb, error) {
 	issuersMap := make(map[string]mtcIssuer)
@@ -97,10 +104,21 @@ func New(
 		}
 	}
 
+	certsAssembled := promauto.With(registry).NewCounterVec(prometheus.CounterOpts{
+		Name: "mtcb_certs_assembled_total",
+		Help: "Total count of certificates assembled by issuer and type",
+	}, []string{"issuer", "type"})
+	tileStoreDurations := promauto.With(registry).NewHistogramVec(prometheus.HistogramOpts{
+		Name: "mtcb_tile_data_duration_seconds",
+		Help: "Observations of tile store operation durations",
+	}, []string{"issuer", "operation", "result"})
+
 	m := &mtcb{
-		issuers: issuersMap,
-		log:     logger,
-		clk:     clk,
+		issuers:            issuersMap,
+		certsAssembled:     certsAssembled,
+		tileStoreDurations: tileStoreDurations,
+		log:                logger,
+		clk:                clk,
 	}
 
 	return m, nil
@@ -172,7 +190,8 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 	}
 
 	requestedMTCAID := requestedLogID.CAID()
-	issuer, ok := m.issuers[requestedMTCAID.String()]
+	reqMTCAIDString := requestedMTCAID.String()
+	issuer, ok := m.issuers[reqMTCAIDString]
 	if !ok {
 		return nil, fmt.Errorf("no issuer configured for requested MTC log ID %q", requestedLogID.String())
 	}
@@ -199,17 +218,21 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 		return nil, berrors.OrderNotReadyError("Certificate with serial %016x is not yet available because its log entry has not been cosigned by a mirror", req.MtcSerialNumber)
 	}
 
+	observationStart := m.clk.Now()
 	// Fetch the latest checkpoint. We'll need the latest treesize to fetch tiles.
 	latestCheckpoint, err := m.readCheckpoint(ctx, requestedLogID)
 	if err != nil {
+		m.tileStoreDurations.With(prometheus.Labels{"issuer": reqMTCAIDString, "operation": "read_checkpoint", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
 		return nil, fmt.Errorf("getting latest checkpoint: %s", err)
 	}
+	m.tileStoreDurations.With(prometheus.Labels{"issuer": reqMTCAIDString, "operation": "read_checkpoint", "result": "success"}).Observe(m.clk.Since(observationStart).Seconds())
 
 	if dbSubtree.SubtreeEnd > latestCheckpoint.Tree.N {
 		return nil, fmt.Errorf("subtreeEnd is greater than treeSize (%d > %d)",
 			dbSubtree.SubtreeEnd, latestCheckpoint.Tree.N)
 	}
 
+	observationStart = m.clk.Now()
 	// Fetch the tbsCertificateLogEntry and pubkey from the log.
 	entryBundle, pubkeyBundle, err := tiles.ReadBundles(
 		ctx,
@@ -218,8 +241,10 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 		latestCheckpoint.Tree.N,
 		requestedLogID.TilePrefix())
 	if err != nil {
+		m.tileStoreDurations.With(prometheus.Labels{"issuer": reqMTCAIDString, "operation": "read_bundles", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
 		return nil, fmt.Errorf("reading bundles: %w", err)
 	}
+	m.tileStoreDurations.With(prometheus.Labels{"issuer": reqMTCAIDString, "operation": "read_bundles", "result": "success"}).Observe(m.clk.Since(observationStart).Seconds())
 
 	ebr := entry.NewBundleReader(entryBundle)
 	pbr := pubkey.NewBundleReader(pubkeyBundle)
@@ -248,6 +273,7 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 		return nil, fmt.Errorf("while reading pubkey: %w", err)
 	}
 
+	observationStart = m.clk.Now()
 	// Build the inclusion proof from the log.
 	tr := tiles.NewTileReader(ctx, issuer.s3c, requestedLogID.TilePrefix())
 	// The tile reader has to know the latest tree size (for partial tiles).
@@ -258,8 +284,10 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 		dbSubtree.SubtreeEnd,
 		hr)
 	if err != nil {
+		m.tileStoreDurations.With(prometheus.Labels{"issuer": reqMTCAIDString, "operation": "inclusion_proof", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
 		return nil, fmt.Errorf("computing inclusion proof: %w", err)
 	}
+	m.tileStoreDurations.With(prometheus.Labels{"issuer": reqMTCAIDString, "operation": "inclusion_proof", "result": "success"}).Observe(m.clk.Since(observationStart).Seconds())
 
 	// Build the cert from all of the above.
 	tbs, err := mtcle.ToTBSCertificate(req.MtcSerialNumber, pubkey.Pubkey(), crypto.SHA256)
@@ -295,7 +323,20 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 		blog.MTCLogID(req.MtcLogID),
 		blog.MTCSerial(req.MtcSerialNumber),
 		slog.Int("prooflen", len(inclusionProof)),
+		slog.String("mirrorID", mirrorID.String()),
+		slog.Int64("subtreeStart", dbSubtree.SubtreeStart),
+		slog.Int64("subtreeEnd", dbSubtree.SubtreeEnd),
+		slog.String("subtreeHash", hex.EncodeToString(dbSubtree.SubtreeHash)),
 	)
+	m.log.Debug(ctx, "Full certificate",
+		blog.MTCLogID(req.MtcLogID),
+		blog.MTCSerial(req.MtcSerialNumber),
+		slog.String("certhex", hex.EncodeToString(certBytes)),
+	)
+
+	// a counter for assembled certificates because gRPC metrics for
+	// GetStandalone would not have an issuer dimension
+	m.certsAssembled.With(prometheus.Labels{"issuer": reqMTCAIDString, "type": "standalone"}).Inc()
 
 	return &mtcbpb.StandaloneResponse{CertDER: certBytes}, nil
 }
