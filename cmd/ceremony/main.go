@@ -992,17 +992,12 @@ func main() {
 		if err != nil {
 			log.Fatalf("crl ceremony failed: %s", err)
 		}
-	case "staging-mldsa-keyfile-no-hsm":
-		err = keyfileCeremony(configBytes)
-		if err != nil {
-			log.Fatalf("mldsa key file ceremony failed: %s", err)
-		}
 	case "mtca":
 		err = mtcaCeremony(configBytes)
 		if err != nil {
 			log.Fatalf("mtca ceremony failed: %s", err)
 		}
 	default:
-		log.Fatalf("unknown ceremony-type, must be one of: root, cross-certificate, intermediate, cross-csr, key, crl, mtca, staging-mldsa-keyfile-no-hsm")
+		log.Fatalf("unknown ceremony-type, must be one of: root, cross-certificate, intermediate, cross-csr, key, crl, mtca")
 	}
 }
