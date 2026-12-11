@@ -667,15 +667,14 @@ func TestMultiCAARechecking(t *testing.T) {
 	)
 
 	testCases := []struct {
-		name                     string
-		ident                    identifier.ACMEIdentifier
-		remoteVAs                []remoteConf
-		expectedProbSubstring    string
-		expectedProbType         probs.ProblemType
-		expectedDiffLogSubstring string
-		expectedSummary          *mpicSummary
-		expectedLabels           prometheus.Labels
-		localDNSClient           bdns.Client
+		name                  string
+		ident                 identifier.ACMEIdentifier
+		remoteVAs             []remoteConf
+		expectedProbSubstring string
+		expectedProbType      probs.ProblemType
+		expectedSummary       *mpicSummary
+		expectedLabels        prometheus.Labels
+		localDNSClient        bdns.Client
 	}{
 		{
 			name:           "all VAs functional, no CAA records",
@@ -718,10 +717,9 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "functional localVA, 1 broken RVA, no CAA records",
-			ident:                    identifier.NewDNS("present-dns-only.com"),
-			localDNSClient:           &caaFakeDNS{},
-			expectedDiffLogSubstring: `"RemoteSuccesses":4,"RemoteFailures":1`,
+			name:           "functional localVA, 1 broken RVA, no CAA records",
+			ident:          identifier.NewDNS("present-dns-only.com"),
+			localDNSClient: &caaFakeDNS{},
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
@@ -744,11 +742,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "functional localVA, 2 broken RVA, no CAA records",
-			ident:                    identifier.NewDNS("present-dns-only.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
+			name:                  "functional localVA, 2 broken RVA, no CAA records",
+			ident:                 identifier.NewDNS("present-dns-only.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.DNSProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
@@ -772,11 +769,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "functional localVA, all broken RVAs, no CAA records",
-			ident:                    identifier.NewDNS("present-dns-only.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
+			name:                  "functional localVA, all broken RVAs, no CAA records",
+			ident:                 identifier.NewDNS("present-dns-only.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.DNSProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
@@ -819,9 +815,8 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "functional localVA, 1 broken RVA, CAA issue type present",
-			ident:                    identifier.NewDNS("present.com"),
-			expectedDiffLogSubstring: `"RemoteSuccesses":4,"RemoteFailures":1`,
+			name:  "functional localVA, 1 broken RVA, CAA issue type present",
+			ident: identifier.NewDNS("present.com"),
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
@@ -845,11 +840,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "functional localVA, 2 broken RVA, CAA issue type present",
-			ident:                    identifier.NewDNS("present.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
+			name:                  "functional localVA, 2 broken RVA, CAA issue type present",
+			ident:                 identifier.NewDNS("present.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.DNSProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
@@ -873,11 +867,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "functional localVA, all broken RVAs, CAA issue type present",
-			ident:                    identifier.NewDNS("present.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.DNSProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
+			name:                  "functional localVA, all broken RVAs, CAA issue type present",
+			ident:                 identifier.NewDNS("present.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.DNSProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
@@ -917,9 +910,8 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "1 hijacked RVA, CAA issue type present",
-			ident:                    identifier.NewDNS("present.com"),
-			expectedDiffLogSubstring: `"RemoteSuccesses":4,"RemoteFailures":1`,
+			name:  "1 hijacked RVA, CAA issue type present",
+			ident: identifier.NewDNS("present.com"),
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
@@ -936,11 +928,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "2 hijacked RVAs, CAA issue type present",
-			ident:                    identifier.NewDNS("present.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
+			name:                  "2 hijacked RVAs, CAA issue type present",
+			ident:                 identifier.NewDNS("present.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.CAAProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
@@ -957,11 +948,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "all hijacked RVAs, CAA issue type present",
-			ident:                    identifier.NewDNS("present.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
+			name:                  "all hijacked RVAs, CAA issue type present",
+			ident:                 identifier.NewDNS("present.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.CAAProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
@@ -978,9 +968,8 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "1 hijacked RVA, CAA issuewild type present",
-			ident:                    identifier.NewDNS("satisfiable-wildcard.com"),
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":1`,
+			name:  "1 hijacked RVA, CAA issuewild type present",
+			ident: identifier.NewDNS("satisfiable-wildcard.com"),
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN"},
@@ -997,11 +986,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "2 hijacked RVAs, CAA issuewild type present",
-			ident:                    identifier.NewDNS("satisfiable-wildcard.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":3,"RemoteFailures":2`,
+			name:                  "2 hijacked RVAs, CAA issuewild type present",
+			ident:                 identifier.NewDNS("satisfiable-wildcard.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.CAAProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{"dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE"},
@@ -1018,11 +1006,10 @@ func TestMultiCAARechecking(t *testing.T) {
 			},
 		},
 		{
-			name:                     "all hijacked RVAs, CAA issuewild type present",
-			ident:                    identifier.NewDNS("satisfiable-wildcard.com"),
-			expectedProbSubstring:    "During secondary validation: While processing CAA",
-			expectedProbType:         probs.CAAProblem,
-			expectedDiffLogSubstring: `"RemoteSuccesses":0,"RemoteFailures":5`,
+			name:                  "all hijacked RVAs, CAA issuewild type present",
+			ident:                 identifier.NewDNS("satisfiable-wildcard.com"),
+			expectedProbSubstring: "During secondary validation: While processing CAA",
+			expectedProbType:      probs.CAAProblem,
 			expectedSummary: &mpicSummary{
 				Passed:       []string{},
 				Failed:       []string{"dc-0-ARIN", "dc-1-RIPE", "dc-2-APNIC", "dc-3-LACNIC", "dc-4-AFRINIC"},

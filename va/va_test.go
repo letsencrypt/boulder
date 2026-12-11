@@ -748,7 +748,7 @@ func TestMultiVA(t *testing.T) {
 		},
 		{
 			// If all remote VAs cancel, it should fail
-			Name: "Local VA OK, four cancelled remote VAs",
+			Name: "Local VA OK, five cancelled remote VAs",
 			Remotes: []remoteConf{
 				{ua: pass, rir: arin, impl: cancelledVA},
 				{ua: pass, rir: ripe, impl: cancelledVA},

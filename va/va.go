@@ -610,10 +610,8 @@ func summarizeMPIC(passed, failed []string, passedRIRSet map[string]struct{}) *m
 // *probs.ProblemDetails.
 func (va *ValidationAuthorityImpl) doRemoteOperation(ctx context.Context, op remoteOperation, req proto.Message) (*mpicSummary, *probs.ProblemDetails) {
 	remoteVACount := len(va.remoteVAs)
-	//  - Jun 15, 2026: MUST implement using at least 4 perspectives
-	//  - Dec 15, 2026: MUST implement using at least 5 perspectives
-	// See "Phased Implementation Timeline" in
-	// https://github.com/cabforum/servercert/blob/main/docs/BR.md#3229-multi-perspective-issuance-corroboration
+	// Per BRs Section 3.2.2.9, the CA MUST implement Multi-Perspective Issuance
+	// Corroboration using at least five remote Network Perspectives.
 	if remoteVACount < 5 {
 		return nil, probs.ServerInternal("Insufficient remote perspectives: need at least 5")
 	}
