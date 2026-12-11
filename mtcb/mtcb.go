@@ -109,7 +109,7 @@ func New(
 		Help: "Total count of certificates assembled by issuer and type",
 	}, []string{"issuer", "type"})
 	tileStoreDurations := promauto.With(registry).NewHistogramVec(prometheus.HistogramOpts{
-		Name: "mtcb_tile_store_duration_seconds",
+		Name: "mtcb_tile_data_duration_seconds",
 		Help: "Observations of tile store operation durations",
 	}, []string{"issuer", "operation", "result"})
 
@@ -325,6 +325,7 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 		slog.Int("prooflen", len(inclusionProof)),
 		slog.String("mirrorID", mirrorID.String()),
 		slog.Int64("subtreeStart", dbSubtree.SubtreeStart),
+		slog.Int64("subtreeEnd", dbSubtree.SubtreeEnd),
 		slog.String("subtreeHash", hex.EncodeToString(dbSubtree.SubtreeHash)),
 	)
 	m.log.Debug(ctx, "Full certificate",
