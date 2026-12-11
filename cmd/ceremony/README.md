@@ -13,6 +13,7 @@ ceremony --config path/to/config.yml
 - `cross-csr`: creates a CSR for signing by a third party, outputting a PEM CSR.
 - `cross-certificate`: issues a certificate for one CA, signed by another CA. Although this does produce a Subordinate CA Certificate (an "intermediate"), this is a distinct ceremony because the resulting certificate must reflect the existing certificate in certain critical ways.
 - `key`: generates a signing key on HSM, outputting a PEM public key
+- `mtca`: creates an unsigned Merkle Tree CA certificate for an ML-DSA key which has already been generated, outputting a PEM certificate
 - `crl`: creates a CRL with the IDP extension and `onlyContainsCACerts = true` from the provided profile and signs it using a signing key already on a HSM, outputting a PEM CRL
 
 These modes are set in the `ceremony-type` field of the configuration file.
@@ -295,6 +296,70 @@ outputs:
 ```
 
 This config generates an ECDSA P-384 key in the HSM with the object label `intermediate signing key`. The public key is written to `/home/user/intermediate-signing-pub.pem`.
+
+### MTCA ceremony
+
+A Merkle Tree CA's certificate is unsigned ([RFC 9925](https://www.rfc-editor.org/rfc/rfc9925)), so this ceremony needs only the CA's public key, and does not use the HSM.
+
+- `ceremony-type`: string describing the ceremony type, `mtca`.
+- `inputs`: object containing paths for inputs
+
+    | Field | Description |
+    | --- | --- |
+    | `public-key-path` | Path to the PEM public key written by the ceremony which generated the CA's key. |
+
+- `outputs`: object containing paths to write outputs.
+
+    | Field | Description |
+    | --- | --- |
+    | `certificate-path` | Path to store unsigned PEM certificate. |
+
+- `certificate-profile`: object containing profile for certificate to generate.
+
+    | Field | Description |
+    | --- | --- |
+    | `policy-url` | Required. The URL of a specific subsection of a specific version of our markdown CPS. It is not included in the certificate. |
+    | `mtcaid` | Specifies the relative OID which identifies the CA, e.g. `44947.4.1`. It becomes the certificate's subject and subject key identifier. |
+    | `not-before` | Specifies the certificate notBefore date, in the format `2006-01-02 15:04:05`. The time will be interpreted as UTC. |
+    | `not-after` | Specifies the certificate notAfter date, in the format `2006-01-02 15:04:05`. The time will be interpreted as UTC. |
+    | `tlog-prefix` | Specifies the URL under which the CA's issuance logs are served. Its last path component must be the `mtcaid`. |
+
+- `skip-lints`: list of names of lints to ignore when linting the certificate.
+
+Example:
+
+```yaml
+ceremony-type: mtca
+inputs:
+    public-key-path: /home/user/mtca-signing-pub.pem
+outputs:
+    certificate-path: /home/user/mtca-cert.pem
+certificate-profile:
+    policy-url: https://github.com/letsencrypt/cp-cps/blob/v7.0/CP-CPS.md#74-mtca-profile
+    mtcaid: 44947.4.1
+    not-before: 2027-01-15 00:00:00
+    not-after: 2037-01-14 23:59:59
+    tlog-prefix: https://mtc.example.com/44947.4.1
+skip-lints:
+    - e_algorithm_identifier_improper_encoding
+    - e_public_key_type_not_allowed
+    - e_signature_algorithm_not_supported
+    - e_ca_common_name_missing
+    - e_ca_country_name_missing
+    - e_ca_organization_name_missing
+    - e_subject_dn_not_printable_characters
+    - e_ext_authority_key_identifier_no_key_identifier
+    - e_invalid_ca_certificate_policies
+    - e_sub_ca_certificate_policies_missing
+    - e_sub_ca_crl_distribution_points_missing
+    - e_validity_period_greater_than_8_years
+    - n_mp_allowed_eku
+    - n_sub_ca_eku_missing
+    - w_sub_ca_aia_missing
+    - n_ca_digital_signature_not_set
+```
+
+This config creates an unsigned certificate for the MTCA `44947.4.1`, containing the public key in `/home/user/mtca-signing-pub.pem`, and writes it to `/home/user/mtca-cert.pem`. It skips many lints because the zlint framework doesn't have good support for MTCAs yet.
 
 ### Staging Keyfile (No HSM) Ceremony
 
