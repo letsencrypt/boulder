@@ -68,6 +68,13 @@ func parseDNSPersistRecord(record string) (string, *dnsPersistIssueValueParams, 
 		if tag == "" {
 			return normalizedIssuer, nil, fmt.Errorf("malformed parameter %q, empty tag", param)
 		}
+		// BR Section 3.2.2.4.22 requires the RDATA to conform to the RFC 8659
+		// issue-value syntax, so a tag outside the RFC 8659 tag grammar makes
+		// the whole record malformed, even if the tag would otherwise be
+		// ignored as unrecognized.
+		if !caaParameterTagRegexp.MatchString(tag) {
+			return normalizedIssuer, nil, fmt.Errorf("malformed parameter %q, tag contains disallowed character", param)
+		}
 
 		// Ensure values contain no whitespace, control, or non-ASCII
 		// characters.

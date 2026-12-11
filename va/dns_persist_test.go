@@ -64,9 +64,51 @@ func TestParseDNSPersistRecord(t *testing.T) {
 		},
 		{
 			name:             "Unknown tags are ignored",
-			record:           "letsencrypt.org;accounturi=" + accountURI + ";bad tag=value;\nweird=\\x01337",
+			record:           "letsencrypt.org;accounturi=" + accountURI + ";unknown=value;x-y--z=\\x01337",
 			expectIssuer:     "letsencrypt.org",
 			expectAccountURI: accountURI,
+		},
+		{
+			name:              "Tag with interior space is malformed",
+			record:            "letsencrypt.org;accounturi=" + accountURI + ";bad tag=value",
+			expectIssuer:      "letsencrypt.org",
+			expectErrContains: `malformed parameter "bad tag=value", tag contains disallowed character`,
+		},
+		{
+			name:              "Tag with underscore is malformed",
+			record:            "letsencrypt.org;accounturi=" + accountURI + ";foo_bar=value",
+			expectIssuer:      "letsencrypt.org",
+			expectErrContains: `malformed parameter "foo_bar=value", tag contains disallowed character`,
+		},
+		{
+			name:              "Tag with leading hyphen is malformed",
+			record:            "letsencrypt.org;accounturi=" + accountURI + ";-foo=value",
+			expectIssuer:      "letsencrypt.org",
+			expectErrContains: `malformed parameter "-foo=value", tag contains disallowed character`,
+		},
+		{
+			name:              "Tag with trailing hyphen is malformed",
+			record:            "letsencrypt.org;accounturi=" + accountURI + ";foo-=value",
+			expectIssuer:      "letsencrypt.org",
+			expectErrContains: `malformed parameter "foo-=value", tag contains disallowed character`,
+		},
+		{
+			name:              "Tag with non-WSP control character is malformed",
+			record:            "letsencrypt.org;accounturi=" + accountURI + ";\nweird=value",
+			expectIssuer:      "letsencrypt.org",
+			expectErrContains: `tag contains disallowed character`,
+		},
+		{
+			name:              "Tag with non-ASCII letter is malformed",
+			record:            "letsencrypt.org;accounturi=" + accountURI + ";pölicy=wildcard",
+			expectIssuer:      "letsencrypt.org",
+			expectErrContains: `tag contains disallowed character`,
+		},
+		{
+			name:              "Malformed tag before accounturi is malformed",
+			record:            "letsencrypt.org;foo_bar=value;accounturi=" + accountURI,
+			expectIssuer:      "letsencrypt.org",
+			expectErrContains: `malformed parameter "foo_bar=value", tag contains disallowed character`,
 		},
 		{
 			name:             "Duplicate unknown parameter is ignored",
