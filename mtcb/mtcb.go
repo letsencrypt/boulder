@@ -48,36 +48,35 @@ type mtcb struct {
 
 	issuers map[string]mtcIssuer
 
-	checkpoints checkpointDB
-	s3c         simpleS3
-
 	log blog.Logger
 	clk clock.Clock
 }
 
 var _ mtcbpb.MTCBServer = &mtcb{}
 
+// IssuerData contains issuer-specific connections to data sources.
+type IssuerData struct {
+	Cert        *issuance.Certificate
+	DBConn      checkpointDB
+	TileStorage simpleS3
+}
+
 // New creates a new MTCB service.
 func New(
-	issuers []*issuance.Certificate,
-	checkpoints checkpointDB,
-	s3c simpleS3,
+	issuers []IssuerData,
 	logger blog.Logger,
 	clk clock.Clock,
 ) (*mtcb, error) {
-	// TODO: Make this a map of MTCA IDs to (mtcIssuer, checkpointDB), so that a single MTCB
-	// can talk to multiple different databases to build certs for multiple
-	// different CAs.
 	issuersMap := make(map[string]mtcIssuer)
 	for _, issuer := range issuers {
-		if !issuer.IsMTC() {
-			return nil, fmt.Errorf("not an MTC issuer: %s", issuer.Name())
+		if !issuer.Cert.IsMTC() {
+			return nil, fmt.Errorf("not an MTC issuer: %s", issuer.Cert.Name())
 		}
-		caID := issuer.MTCAID()
+		caID := issuer.Cert.MTCAID()
 
-		pubKey, ok := issuer.PublicKey.(*mldsa.PublicKey)
+		pubKey, ok := issuer.Cert.PublicKey.(*mldsa.PublicKey)
 		if !ok {
-			return nil, fmt.Errorf("issuer %q not an ML-DSA pubkey (%T)", caID, issuer.PublicKey)
+			return nil, fmt.Errorf("issuer %q not an ML-DSA pubkey (%T)", caID, issuer.Cert.PublicKey)
 		}
 
 		checkpointVerifier, err := cosignature.NewVerifier(caID, pubKey)
@@ -85,18 +84,23 @@ func New(
 			return nil, fmt.Errorf("creating CA verifier: %s", err)
 		}
 
+		_, ok = issuersMap[caID.String()]
+		if ok {
+			return nil, fmt.Errorf("duplicate MTCA ID %q", caID.String())
+		}
+
 		issuersMap[caID.String()] = mtcIssuer{
-			certificate:        issuer.Certificate,
+			certificate:        issuer.Cert.Certificate,
 			checkpointVerifier: checkpointVerifier,
+			db:                 issuer.DBConn,
+			s3c:                issuer.TileStorage,
 		}
 	}
 
 	m := &mtcb{
-		issuers:     issuersMap,
-		checkpoints: checkpoints,
-		s3c:         s3c,
-		log:         logger,
-		clk:         clk,
+		issuers: issuersMap,
+		log:     logger,
+		clk:     clk,
 	}
 
 	return m, nil
@@ -105,6 +109,8 @@ func New(
 type mtcIssuer struct {
 	certificate        *x509.Certificate
 	checkpointVerifier *cosignature.Verifier
+	db                 checkpointDB
+	s3c                simpleS3
 }
 
 // simpleS3 matches the subset of the s3.Client interface which we use, to allow
@@ -128,7 +134,7 @@ func (m *mtcb) StandaloneReady(ctx context.Context, req *mtcbpb.StandaloneReadyR
 		return nil, fmt.Errorf("parsing MTCLogID: %s", err)
 	}
 
-	_, ok := m.issuers[requestedLogID.CAID().String()]
+	issuer, ok := m.issuers[requestedLogID.CAID().String()]
 	if !ok {
 		return nil, fmt.Errorf("no issuer configured for requested MTC log ID %q", requestedLogID.String())
 	}
@@ -142,7 +148,7 @@ func (m *mtcb) StandaloneReady(ctx context.Context, req *mtcbpb.StandaloneReadyR
 		return nil, fmt.Errorf("serial %016x encodes log number %d, but requested MTC log ID is %q", req.MtcSerialNumber, requestedLogNumber, req.MtcLogID)
 	}
 
-	subtree, err := m.checkpoints.GetSubtree(ctx, requestedLogID.String(), req.MtcSubtreeID)
+	subtree, err := issuer.db.GetSubtree(ctx, requestedLogID.String(), req.MtcSubtreeID)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +186,7 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 	}
 
 	// Fetch the relevant subtree from the database.
-	dbSubtree, err := m.checkpoints.GetSubtree(ctx, requestedLogID.String(), req.MtcSubtreeID)
+	dbSubtree, err := issuer.db.GetSubtree(ctx, requestedLogID.String(), req.MtcSubtreeID)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +213,7 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 	// Fetch the tbsCertificateLogEntry and pubkey from the log.
 	entryBundle, pubkeyBundle, err := tiles.ReadBundles(
 		ctx,
-		m.s3c,
+		issuer.s3c,
 		entryIndex,
 		latestCheckpoint.Tree.N,
 		requestedLogID.TilePrefix())
@@ -243,7 +249,7 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 	}
 
 	// Build the inclusion proof from the log.
-	tr := tiles.NewTileReader(ctx, m.s3c, requestedLogID.TilePrefix())
+	tr := tiles.NewTileReader(ctx, issuer.s3c, requestedLogID.TilePrefix())
 	// The tile reader has to know the latest tree size (for partial tiles).
 	hr := tlog.TileHashReader(latestCheckpoint.Tree, tr)
 	inclusionProof, err := subtree.InclusionProof(
@@ -337,9 +343,14 @@ func buildCertificate(tbs []byte, sig *proof.MTCProof) ([]byte, error) {
 
 // readCheckpoint returns the current checkpoint for a given logID.
 func (m *mtcb) readCheckpoint(ctx context.Context, logID *issuancelog.ID) (*checkpoint.Checkpoint, error) {
-	bucket := m.s3c.Bucket()
+	issuer, ok := m.issuers[logID.CAID().String()]
+	if !ok {
+		return nil, fmt.Errorf("no issuer configured for MTCAID %q", logID.CAID())
+	}
+
+	bucket := issuer.s3c.Bucket()
 	path := logID.CheckpointPath()
-	out, err := m.s3c.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &path})
+	out, err := issuer.s3c.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &path})
 	if err != nil {
 		return nil, fmt.Errorf("reading s3://%s/%s: %w", bucket, path, err)
 	}
@@ -348,11 +359,6 @@ func (m *mtcb) readCheckpoint(ctx context.Context, logID *issuancelog.ID) (*chec
 	body, err := io.ReadAll(out.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading s3://%s/%s: %w", bucket, path, err)
-	}
-
-	issuer, ok := m.issuers[logID.CAID().String()]
-	if !ok {
-		return nil, fmt.Errorf("no issuer configured for MTCAID %q", logID.CAID())
 	}
 
 	cp, _, err := checkpoint.Open(body, issuer.checkpointVerifier)
@@ -377,7 +383,17 @@ func (m *mtcb) GetMetadata(ctx context.Context, req *mtcbpb.MetadataRequest) (*m
 		return nil, errors.New("incomplete gRPC request")
 	}
 
-	meta, err := m.checkpoints.GetSerialMetadata(ctx, req.MtcLogID, req.MtcSerialNumber)
+	requestedLogID, err := issuancelog.ParseID(req.MtcLogID)
+	if err != nil {
+		return nil, fmt.Errorf("parsing MTCLogID: %s", err)
+	}
+
+	issuer, ok := m.issuers[requestedLogID.CAID().String()]
+	if !ok {
+		return nil, fmt.Errorf("no issuer configured for requested MTC log ID %q", requestedLogID.String())
+	}
+
+	meta, err := issuer.db.GetSerialMetadata(ctx, req.MtcLogID, req.MtcSerialNumber)
 	if err != nil {
 		return nil, err
 	}
