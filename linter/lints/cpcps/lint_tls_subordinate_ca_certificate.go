@@ -152,7 +152,7 @@ func (l *tlsSubordinateCACertificateMatchesCPSProfile) Execute(c *x509.Certifica
 		// DER INTEGERs are minimal-length, so the encoded modulus size is its
 		// bit length rounded up to a whole number of octets.
 		encodedModulusBits := len(key.N.Bytes()) * 8
-		if encodedModulusBits != 2048 {
+		if encodedModulusBits != 2048 && encodedModulusBits != 3072 && encodedModulusBits != 4096 {
 			return errResult(fmt.Sprintf("RSA encoded modulus size %d is not allowed", encodedModulusBits))
 		}
 		if hex.EncodeToString(spkiAlgID) != spkiAlgorithmRSA {
