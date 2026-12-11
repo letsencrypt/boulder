@@ -91,7 +91,7 @@ func New(checkpointDB checkpointDB, interval time.Duration, logID *issuancelog.I
 			Mirror:         mirror,
 			cosigner:       true,
 			nextCheckpoint: make(chan checkpointWork, 1),
-			nextSubtrees:   make(chan []*treedb.SubtreeModel, 1),
+			nextSubtrees:   make(chan []*treedb.SubtreeModel),
 		})
 	}
 	for _, mirror := range submitOnly {
@@ -118,19 +118,6 @@ type checkpointDB interface {
 	AddMirrorSignature(ctx context.Context, id int64, mirrorID string, mirrorSignature []byte, mtcLogID string) error
 	GetUnsignedSubtrees(ctx context.Context, mtcLogID string, limit int) ([]*treedb.SubtreeModel, error)
 	AddSubtreeMirrorSignature(ctx context.Context, id int64, mirrorID string, mirrorSignature []byte, mtcLogID string) error
-}
-
-// sendLatest discards the work waiting in the channel, if there is any, and
-// then sends work. The channel must have a buffer of one and no other sender,
-// so that the send never blocks and the newest work waits while the receiver
-// is busy. A non-blocking send on an unbuffered channel would drop it unless
-// the receiver was already waiting.
-func sendLatest[T any](ch chan T, work T) {
-	select {
-	case <-ch:
-	default:
-	}
-	ch <- work
 }
 
 // publishCheckpoint reads the latest checkpoint and sends it to each mirror's
@@ -181,7 +168,16 @@ func (p *mtpublisher) publishCheckpointInner(latest *treedb.CheckpointModel) err
 	}
 
 	for _, mirror := range p.mirrors {
-		sendLatest(mirror.nextCheckpoint, checkpointWork{latest: latest, cp: cp, signedNote: signedNoteForMirror})
+		// Discard the work waiting in the channel, if there is any, and then
+		// send work. The channel has a buffer of one and no other sender, so
+		// that the send never blocks and the newest work waits while the
+		// receiver is busy. A non-blocking send on an unbuffered channel would
+		// drop it unless the receiver was already waiting.
+		select {
+		case <-mirror.nextCheckpoint:
+		default:
+		}
+		mirror.nextCheckpoint <- checkpointWork{latest: latest, cp: cp, signedNote: signedNoteForMirror}
 	}
 	return nil
 }
@@ -256,7 +252,8 @@ func (p *mtpublisher) checkpointWorker(ctx context.Context, mirror *publisherMir
 const subtreeBatch = 100
 
 // cosignSubtrees reads the unsigned subtrees, newest first, up to subtreeBatch
-// per tick, and sends them to each cosigner mirror's subtreeWorker.
+// per tick, and sends them to each cosigner mirror's subtreeWorker that is
+// waiting to receive.
 func (p *mtpublisher) cosignSubtrees(ctx context.Context) error {
 	subtrees, err := p.treedb.GetUnsignedSubtrees(ctx, p.logID.String(), subtreeBatch)
 	if err != nil {
@@ -282,7 +279,10 @@ func (p *mtpublisher) cosignSubtrees(ctx context.Context) error {
 		if !mirror.cosigner {
 			continue
 		}
-		sendLatest(mirror.nextSubtrees, subtrees)
+		select {
+		case mirror.nextSubtrees <- subtrees:
+		default:
+		}
 	}
 	return nil
 }
@@ -336,8 +336,7 @@ func (p *mtpublisher) signSubtree(ctx context.Context,
 }
 
 // subtreeWorker receives batches of unsigned subtrees and has the mirror sign
-// the ones its checkpoint includes, until ctx is canceled. It discards a batch
-// that arrives while the mirror is signing an earlier one.
+// the ones its checkpoint includes, until ctx is canceled.
 func (p *mtpublisher) subtreeWorker(ctx context.Context, mirror *publisherMirror) {
 	ctx = blog.ContextWith(ctx, slog.String("mirrorID", mirror.ID()))
 	for {
@@ -351,13 +350,6 @@ func (p *mtpublisher) subtreeWorker(ctx context.Context, mirror *publisherMirror
 			err := p.signSubtrees(ctx, mirror, subtrees)
 			if err != nil {
 				p.log.Error(ctx, "Publish failed", err, slog.String("operation", "Cosigning subtrees"))
-			}
-			// Discard the batch that arrived during signing, if there is one.
-			// It may still list subtrees the mirror has now signed, which the
-			// mirror would be asked to sign again.
-			select {
-			case <-mirror.nextSubtrees:
-			default:
 			}
 		}
 	}
@@ -374,6 +366,17 @@ func (p *mtpublisher) Start(ctx context.Context) {
 			wg.Go(func() { p.subtreeWorker(ctx, mirror) })
 		}
 	}
+
+	// At startup, the workers launched above may not be waiting to receive
+	// yet, and a batch sent to a subtreeWorker that is not waiting is
+	// dropped. Wait briefly before the first pass so that they are.
+	startupTimer := time.NewTimer(100 * time.Millisecond)
+	defer startupTimer.Stop()
+	select {
+	case <-startupTimer.C:
+	case <-ctx.Done():
+	}
+
 	wg.Go(func() { p.run(ctx, "Publishing checkpoint", p.publishCheckpoint) })
 	wg.Go(func() { p.run(ctx, "Cosigning subtrees", p.cosignSubtrees) })
 	wg.Wait()
