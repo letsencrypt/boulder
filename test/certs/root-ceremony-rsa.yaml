@@ -14,7 +14,7 @@ certificate-profile:
     policy-url: https://github.com/letsencrypt/cp-cps/blob/v6.1/CP-CPS.md#root-ca-certificate-profile
     signature-algorithm: SHA256WithRSA
     common-name: root rsa
-    organization: good guys
+    organization: Let's Encrypt
     country: US
     not-before: 2023-01-01 12:00:00
     not-after: 2033-01-01 11:59:59
