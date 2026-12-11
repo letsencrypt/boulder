@@ -166,6 +166,24 @@ func Unmarshal(noteText []byte) (*Checkpoint, error) {
 func Open(signedNote []byte, verifiers ...note.Verifier) (*Checkpoint, *note.Note, error) {
 	n, err := note.Open(signedNote, note.VerifierList(verifiers...))
 	if err != nil {
+		uv, ok := errors.AsType[*note.UnverifiedNoteError](err)
+		if ok {
+			if len(uv.Note.UnverifiedSigs) == 0 {
+				return nil, nil, fmt.Errorf("no signature lines on checkpoint note: %w", err)
+			}
+
+			sigs := []string{}
+			for _, sig := range uv.Note.UnverifiedSigs {
+				sigs = append(sigs, fmt.Sprintf("%08x,%s", sig.Hash, sig.Name))
+			}
+
+			verifierStrings := []string{}
+			for _, v := range verifiers {
+				verifierStrings = append(verifierStrings, fmt.Sprintf("%08x,%s", v.KeyHash(), v.Name()))
+			}
+
+			return nil, nil, fmt.Errorf("verifying checkpoint: unverifiedsigs: %v, verifiers: %v, err: %w", sigs, verifierStrings, err)
+		}
 		return nil, nil, err
 	}
 	// n.Sigs holds one verified signature per signing key in verifiers, so its
