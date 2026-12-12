@@ -125,6 +125,16 @@ func generateKey(session *pkcs11helpers.Session, label string, outputPath string
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate ECDSA key pair: %w", err)
 		}
+	case "mldsa":
+		var gen mldsaKeyGen
+		gen, err = newMLDSAKeyGen(config.MLDSAParameterSet)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate ML-DSA key pair: %w", err)
+		}
+		pubKey, keyID, err = generateKeyPair(session, label, gen)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate ML-DSA key pair: %w", err)
+		}
 	}
 
 	der, err := x509.MarshalPKIXPublicKey(pubKey)

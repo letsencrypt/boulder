@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -112,6 +113,55 @@ func TestGenerateKeyEC(t *testing.T) {
 	diskKey, err := x509.ParsePKIXPublicKey(block.Bytes)
 	test.AssertNotError(t, err, "Failed to parse disk key")
 	test.AssertDeepEquals(t, diskKey, keyInfo.key)
+}
+
+func TestGenerateKeyMLDSA(t *testing.T) {
+	for _, paramsStr := range []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"} {
+		t.Run(paramsStr, func(t *testing.T) {
+			params := stringToMLDSAParams[paramsStr]
+			priv, err := mldsa.GenerateKey(params)
+			if err != nil {
+				t.Fatalf("generating test key: %s", err)
+			}
+
+			ctx := setupCtx()
+			ctx.GetAttributeValueFunc = mldsaPubAttrs(mldsaParamsToCKP[params], priv.PublicKey())
+			// No ceremony may sign anything with the key it generates.
+			ctx.SignInitFunc = func(pkcs11.SessionHandle, []*pkcs11.Mechanism, pkcs11.ObjectHandle) error {
+				t.Errorf("generateKey() started a signing operation")
+				return errors.New("unexpected")
+			}
+			s := &pkcs11helpers.Session{Module: &ctx, Session: 0}
+			keyPath := path.Join(t.TempDir(), "test-mldsa-key.pem")
+
+			keyInfo, err := generateKey(s, "", keyPath, keyGenConfig{
+				Type:              "mldsa",
+				MLDSAParameterSet: paramsStr,
+			})
+			if err != nil {
+				t.Fatalf("generateKey() = %v, want success", err)
+			}
+			if !priv.PublicKey().Equal(keyInfo.key) {
+				t.Errorf("generateKey() returned a different key than the token holds")
+			}
+
+			diskKeyBytes, err := os.ReadFile(keyPath)
+			if err != nil {
+				t.Fatalf("reading public key file: %s", err)
+			}
+			block, _ := pem.Decode(diskKeyBytes)
+			if block == nil || block.Type != "PUBLIC KEY" {
+				t.Fatalf("public key file doesn't hold a PUBLIC KEY PEM block")
+			}
+			diskKey, err := x509.ParsePKIXPublicKey(block.Bytes)
+			if err != nil {
+				t.Fatalf("parsing public key file: %s", err)
+			}
+			if !priv.PublicKey().Equal(diskKey) {
+				t.Errorf("generateKey() wrote a different key than the token holds")
+			}
+		})
+	}
 }
 
 // fmtAttrs formats attrs as their types and values, for test failure messages.

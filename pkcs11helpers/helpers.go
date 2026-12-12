@@ -1,9 +1,11 @@
 package pkcs11helpers
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"encoding/asn1"
 	"errors"
@@ -59,6 +61,14 @@ func Initialize(module string, slot uint, pin string) (*Session, error) {
 var curveOIDs = map[string]asn1.ObjectIdentifier{
 	"P-256": {1, 2, 840, 10045, 3, 1, 7},
 	"P-384": {1, 3, 132, 0, 34},
+}
+
+// mldsaParameterSets maps the ML-DSA parameter sets to their
+// CKA_PARAMETER_SET values.
+var mldsaParameterSets = map[mldsa.Parameters]uint{
+	mldsa.MLDSA44(): pkcs11.CKP_ML_DSA_44,
+	mldsa.MLDSA65(): pkcs11.CKP_ML_DSA_65,
+	mldsa.MLDSA87(): pkcs11.CKP_ML_DSA_87,
 }
 
 // getPublicKeyID looks up the given public key in the PKCS#11 token, and
@@ -223,6 +233,47 @@ func (s *Session) GetECDSAPublicKey(object pkcs11.ObjectHandle) (*ecdsa.PublicKe
 	}
 	pubKey.X, pubKey.Y = x, y
 
+	return pubKey, nil
+}
+
+// GetMLDSAPublicKey returns the ML-DSA public key stored in the given object.
+func (s *Session) GetMLDSAPublicKey(object pkcs11.ObjectHandle) (*mldsa.PublicKey, error) {
+	// Retrieve the parameter set and encoding of the public key
+	attrs, err := s.Module.GetAttributeValue(s.Session, object, []*pkcs11.Attribute{
+		pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, nil),
+		pkcs11.NewAttribute(pkcs11.CKA_VALUE, nil),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("Failed to retrieve key attributes: %w", err)
+	}
+
+	var params mldsa.Parameters
+	var gotParams bool
+	var value []byte
+	for _, a := range attrs {
+		switch a.Type {
+		case pkcs11.CKA_PARAMETER_SET:
+			for p, parameterSet := range mldsaParameterSets {
+				if bytes.Equal(a.Value, pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, parameterSet).Value) {
+					params = p
+					gotParams = true
+				}
+			}
+			if !gotParams {
+				return nil, errors.New("Unknown ML-DSA parameter set value returned")
+			}
+		case pkcs11.CKA_VALUE:
+			value = a.Value
+		}
+	}
+	if value == nil || !gotParams {
+		return nil, errors.New("Couldn't retrieve ML-DSA parameter set and public key value")
+	}
+
+	pubKey, err := mldsa.NewPublicKey(params, value)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid CKA_VALUE returned: %w", err)
+	}
 	return pubKey, nil
 }
 

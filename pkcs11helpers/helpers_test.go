@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -124,6 +125,92 @@ func TestRSAPublicKey(t *testing.T) {
 	}
 	_, err = s.GetRSAPublicKey(0)
 	test.AssertNotError(t, err, "rsaPub failed with valid attributes")
+}
+
+func TestGetMLDSAPublicKey(t *testing.T) {
+	ctx := &MockCtx{}
+	s := &Session{ctx, 0}
+
+	tk, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating test key: %s", err)
+	}
+
+	ctx.GetAttributeValueFunc = func(pkcs11.SessionHandle, pkcs11.ObjectHandle, []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
+		return nil, errors.New("yup")
+	}
+	_, err = s.GetMLDSAPublicKey(0)
+	if err == nil {
+		t.Errorf("GetMLDSAPublicKey() with a GetAttributeValue failure succeeded, want error")
+	}
+
+	for _, tc := range []struct {
+		name  string
+		attrs []*pkcs11.Attribute
+	}{
+		{
+			name:  "no attributes",
+			attrs: []*pkcs11.Attribute{},
+		},
+		{
+			name: "missing value",
+			attrs: []*pkcs11.Attribute{
+				pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, pkcs11.CKP_ML_DSA_44),
+			},
+		},
+		{
+			name: "missing parameter set",
+			attrs: []*pkcs11.Attribute{
+				pkcs11.NewAttribute(pkcs11.CKA_VALUE, tk.PublicKey().Bytes()),
+			},
+		},
+		{
+			name: "unknown parameter set",
+			attrs: []*pkcs11.Attribute{
+				pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, 4),
+				pkcs11.NewAttribute(pkcs11.CKA_VALUE, tk.PublicKey().Bytes()),
+			},
+		},
+		{
+			name: "value of a different parameter set",
+			attrs: []*pkcs11.Attribute{
+				pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, pkcs11.CKP_ML_DSA_87),
+				pkcs11.NewAttribute(pkcs11.CKA_VALUE, tk.PublicKey().Bytes()),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx.GetAttributeValueFunc = func(pkcs11.SessionHandle, pkcs11.ObjectHandle, []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
+				return tc.attrs, nil
+			}
+			_, err := s.GetMLDSAPublicKey(0)
+			if err == nil {
+				t.Errorf("GetMLDSAPublicKey() succeeded, want error")
+			}
+		})
+	}
+
+	for params, parameterSet := range mldsaParameterSets {
+		t.Run(params.String(), func(t *testing.T) {
+			tk, err := mldsa.GenerateKey(params)
+			if err != nil {
+				t.Fatalf("generating test key: %s", err)
+			}
+			ctx.GetAttributeValueFunc = func(pkcs11.SessionHandle, pkcs11.ObjectHandle, []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
+				return []*pkcs11.Attribute{
+					pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, parameterSet),
+					pkcs11.NewAttribute(pkcs11.CKA_VALUE, tk.PublicKey().Bytes()),
+				}, nil
+			}
+			pubKey, err := s.GetMLDSAPublicKey(0)
+			if err != nil {
+				t.Fatalf("GetMLDSAPublicKey() = %v, want success", err)
+			}
+			if !pubKey.Equal(tk.PublicKey()) {
+				t.Errorf("GetMLDSAPublicKey() returned a different key than the token holds")
+			}
+		})
+	}
 }
 
 func findObjectsInitOK(pkcs11.SessionHandle, []*pkcs11.Attribute) error {
