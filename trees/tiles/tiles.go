@@ -360,8 +360,7 @@ func pendingTileFetches(oldTreeSize, newTreeSize int64) []pendingTileFetch {
 //
 // Succeeds only if all the frontier tiles for that tree size exist in storage
 // and produce a root hash that matches the provided tree.
-func LoadFrontier(ctx context.Context, s3c simpleS3Reader, tree tlog.Tree,
-	prefix string) (*Frontier, error) {
+func LoadFrontier(ctx context.Context, s3c simpleS3Reader, tree tlog.Tree, prefix string) (*Frontier, error) {
 	treeSize := tree.N
 	if !(0 < treeSize && treeSize <= trees.MaxSize) {
 		return nil, fmt.Errorf("invalid tree size: %d", treeSize)
@@ -476,7 +475,7 @@ func LoadFrontier(ctx context.Context, s3c simpleS3Reader, tree tlog.Tree,
 	calculatedRootHash := f.RootHash()
 	if calculatedRootHash != tree.Hash {
 		return nil, fmt.Errorf("loading frontier tiles: got root hash %s, want %s",
-			&calculatedRootHash, tree.Hash)
+			calculatedRootHash, tree.Hash)
 	}
 
 	return f, nil

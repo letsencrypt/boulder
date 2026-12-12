@@ -513,15 +513,6 @@ func (m *mtca) sequenceWithMetrics(ctx context.Context, since time.Time) error {
 	return nil
 }
 
-// appendedEntry embeds a `pendingEntry` that has been appended to the tree,
-// and associates with it both the `entryIndex` returned by `AppendEntry()`,
-// and the MTCSerial calculated from the `entryIndex`.
-type appendedEntry struct {
-	pendingEntry
-	index  int64
-	serial uint64
-}
-
 // sequence takes all entries from the pool, writes them to tile storage, and
 // writes a new unsigned checkpoint to the database, along with serial metadata.
 // Once that unsigned checkpoint is written, we consider ourselves committed to
@@ -584,6 +575,15 @@ func (m *mtca) sequence(ctx context.Context) error {
 	}()
 
 	candidate := m.frontier.Clone()
+
+	// appendedEntry embeds a `pendingEntry` that has been appended to the tree,
+	// and associates with it both the `entryIndex` returned by `AppendEntry()`,
+	// and the MTCSerial calculated from the `entryIndex`.
+	type appendedEntry struct {
+		pendingEntry
+		index  int64
+		serial uint64
+	}
 
 	var appendedEntries []appendedEntry
 
@@ -666,7 +666,7 @@ func (m *mtca) sequence(ctx context.Context) error {
 		// Lock the latestCheckpoint row for this mtcLogID.
 		latestID, err := tx.SelectLatestForUpdate(ctx, m.logID.String())
 		if err != nil {
-			return nil, fmt.Errorf("selecting from latestCheckpoint for update: %s", err)
+			return nil, err
 		}
 		if latestID != latest.ID {
 			return nil, fmt.Errorf("latestCheckpoint changed during sequencing from %d to %d. multiple writers?",
@@ -679,12 +679,12 @@ func (m *mtca) sequence(ctx context.Context) error {
 		// Note: InsertCheckpoint() updates the ID field of its parameter.
 		err = tx.InsertCheckpoint(ctx, newCheckpoint)
 		if err != nil {
-			return nil, fmt.Errorf("inserting new checkpoint: %s", err)
+			return nil, err
 		}
 
 		err = tx.AddSerials(ctx, serialMetadata)
 		if err != nil {
-			return nil, fmt.Errorf("adding certificate metadata: %s", err)
+			return nil, err
 		}
 
 		err = tx.SetLatestCheckpointID(ctx, m.logID.String(), latestID, newCheckpoint.ID)
@@ -696,11 +696,10 @@ func (m *mtca) sequence(ctx context.Context) error {
 	})
 	if err != nil {
 		m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "failed"}).Observe(m.clk.Since(txStart).Seconds())
-		return fmt.Errorf("committing checkpoint, latestCheckpoint, and serialMetadata: %s", err)
+		return err
 	}
 	m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "success"}).Observe(m.clk.Since(txStart).Seconds())
 
-	startingTreeSize := m.frontier.TreeSize()
 	err = m.promote(ctx)
 	if err != nil {
 		// Note: we don't retry here since we'll retry at the beginning of the
@@ -708,7 +707,7 @@ func (m *mtca) sequence(ctx context.Context) error {
 		return fmt.Errorf("promoting staged tree state: %s", err)
 	}
 
-	coveringSubtrees, err := subtree.FindCoveringSubtrees(startingTreeSize, m.frontier.TreeSize())
+	coveringSubtrees, err := subtree.FindCoveringSubtrees(latest.TreeSize, m.frontier.TreeSize())
 	if err != nil {
 		return fmt.Errorf("finding subtrees: %s", err)
 	}
@@ -717,7 +716,7 @@ func (m *mtca) sequence(ctx context.Context) error {
 	}
 
 	tr := tiles.NewTileReader(ctx, m.s3c, m.logID.TilePrefix())
-	hr := tlog.TileHashReader(tlog.Tree{N: m.frontier.TreeSize(), Hash: m.frontier.RootHash()}, tr)
+	hr := tlog.TileHashReader(tlog.Tree{N: m.frontier.TreeSize(), Hash: newRootHash}, tr)
 
 	// dbStoredSubtree embeds a covering `subtree.Subtree`, and associates with
 	// it the database Row ID returned by the database write operation.
