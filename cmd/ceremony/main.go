@@ -136,8 +136,8 @@ var allowedMLDSAParams = map[string]bool{
 func (kgc keyGenConfig) validate() error {
 	switch kgc.Type {
 	case "rsa":
-		if kgc.RSAModLength != 2048 && kgc.RSAModLength != 4096 {
-			return errors.New("key.rsa-mod-length can only be 2048 or 4096")
+		if kgc.RSAModLength != 2048 && kgc.RSAModLength != 3072 && kgc.RSAModLength != 4096 {
+			return errors.New("key.rsa-mod-length can only be 2048, 3072, or 4096")
 		}
 		if kgc.ECDSACurve != "" || kgc.MLDSAParameterSet != "" {
 			return errors.New("key.type = rsa must only have key.rsa-mod-length set")

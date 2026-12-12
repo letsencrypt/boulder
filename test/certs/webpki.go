@@ -111,7 +111,7 @@ func main() {
 			rootKeySlot = ecdsaRootKeySlot
 		}
 
-		for _, inst := range []string{"a", "b", "c"} {
+		for inst, rsaModLength := range map[string]int{"a": 2048, "b": 2048, "c": 3072} {
 			name := fmt.Sprintf("int %s %s", alg, inst)
 			fileName := strings.ReplaceAll(name, " ", "-")
 
@@ -122,9 +122,10 @@ func main() {
 			// Generate key
 			keyConfigTemplate := fmt.Sprintf("test/certs/intermediate-key-ceremony-%s.yaml", alg)
 			keyConfig, err := rewriteConfig(keyConfigTemplate, map[string]string{
-				"SlotID":   keySlot,
-				"Label":    name,
-				"FileName": fileName,
+				"SlotID":       keySlot,
+				"Label":        name,
+				"FileName":     fileName,
+				"RSAModLength": fmt.Sprintf("%d", rsaModLength),
 			})
 			cmd.FailOnError(err, "failed to rewrite intermediate key ceremony config")
 

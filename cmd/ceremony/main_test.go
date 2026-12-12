@@ -104,7 +104,7 @@ func TestKeyGenConfigValidate(t *testing.T) {
 				Type:         "rsa",
 				RSAModLength: 1337,
 			},
-			expectedError: "key.rsa-mod-length can only be 2048 or 4096",
+			expectedError: "key.rsa-mod-length can only be 2048, 3072, or 4096",
 		},
 		{
 			name: "key.type is rsa but key.ecdsa-curve is present",
