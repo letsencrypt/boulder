@@ -6,7 +6,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -255,7 +254,7 @@ func TestRoundTrip(t *testing.T) {
 			prefix := "p/"
 			f := buildFrontier(t, fs3, n, prefix, 100)
 
-			loaded, err := LoadFrontier(t.Context(), fs3, int64(n), prefix)
+			loaded, err := LoadFrontier(t.Context(), fs3, treeOf(f), prefix)
 			if err != nil {
 				t.Fatalf("Load(%d): %s", n, err)
 			}
@@ -291,9 +290,9 @@ func TestStorageCorrectness(t *testing.T) {
 	}
 
 	fs3 := bs3test.New()
-	buildFrontier(t, fs3, reloadAt, prefix, 999)
+	built := buildFrontier(t, fs3, reloadAt, prefix, 999)
 
-	f, err := LoadFrontier(t.Context(), fs3, reloadAt, prefix)
+	f, err := LoadFrontier(t.Context(), fs3, treeOf(built), prefix)
 	if err != nil {
 		t.Fatalf("Load at %d: %s", reloadAt, err)
 	}
@@ -363,7 +362,7 @@ func TestStorageCorrectness(t *testing.T) {
 	}
 
 	// Load and check equality with the in-memory copy one last time.
-	loaded, err := LoadFrontier(t.Context(), fs3, n, prefix)
+	loaded, err := LoadFrontier(t.Context(), fs3, treeOf(f), prefix)
 	if err != nil {
 		t.Fatalf("Load: %s", err)
 	}
@@ -374,14 +373,14 @@ func TestStorageCorrectness(t *testing.T) {
 
 func TestLoadBadHashTile(t *testing.T) {
 	fs3 := bs3test.New()
-	buildFrontier(t, fs3, 1, "", 100)
+	f := buildFrontier(t, fs3, 1, "", 100)
 
 	// Corrupt the level-0 hash tile so its length no longer matches its width.
 	o := fs3.Objects["tile/0/000.p/1"]
 	o.Data = o.Data[:len(o.Data)-1]
 	fs3.Objects["tile/0/000.p/1"] = o
 
-	_, err := LoadFrontier(t.Context(), fs3, 1, "")
+	_, err := LoadFrontier(t.Context(), fs3, treeOf(f), "")
 	if err == nil {
 		t.Errorf("Load with truncated hash tile: got nil, want error")
 	}
@@ -407,13 +406,13 @@ func TestLoadBadEntryTile(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			fs3 := bs3test.New()
-			buildFrontier(t, fs3, 2, "", 100)
+			f := buildFrontier(t, fs3, 2, "", 100)
 
 			// Replace the entry tile with the bad body (uncompressed, so no
 			// ContentEncoding).
 			fs3.Objects["tile/entries/000.p/2"] = bs3test.StoredObject{Data: tc.body}
 
-			_, err := LoadFrontier(t.Context(), fs3, 2, "")
+			_, err := LoadFrontier(t.Context(), fs3, treeOf(f), "")
 			if err == nil {
 				t.Errorf("Load with %s in entry tile: got nil, want error", tc.name)
 			}
@@ -422,7 +421,7 @@ func TestLoadBadEntryTile(t *testing.T) {
 }
 
 func TestLoadEmptyTree(t *testing.T) {
-	_, err := LoadFrontier(t.Context(), bs3test.New(), 0, "")
+	_, err := LoadFrontier(t.Context(), bs3test.New(), tlog.Tree{}, "")
 	if err == nil {
 		t.Errorf("Load(0): got nil, want error")
 	}
@@ -432,7 +431,7 @@ func TestLoadInvalidTreeSize(t *testing.T) {
 	// We check -256 because at multiples of 256 we don't load any tiles. Since we're testing
 	// for an error, we want to make sure it's not masked by a different error.
 	for _, size := range []int64{-1, -256, trees.MaxSize + 1} {
-		_, err := LoadFrontier(t.Context(), bs3test.New(), size, "")
+		_, err := LoadFrontier(t.Context(), bs3test.New(), tlog.Tree{N: size}, "")
 		if err == nil || !strings.Contains(err.Error(), "invalid tree size") {
 			t.Errorf("LoadFrontier(%d): got %v, want \"invalid tree size\" error", size, err)
 		}
@@ -541,7 +540,9 @@ func TestRootHash(t *testing.T) {
 	}
 }
 
-func TestWriteTileThatAlreadyExists(t *testing.T) {
+// TestWriteTileOverwrites checks that writing a tile that already exists
+// succeeds, so that a retried Stage or Publish is not an error.
+func TestWriteTileOverwrites(t *testing.T) {
 	fs3 := bs3test.New()
 	coords := tlog.Tile{L: 0, N: 0, W: 1}
 	body := bytes.Repeat([]byte{'h'}, tlog.HashSize)
@@ -552,8 +553,8 @@ func TestWriteTileThatAlreadyExists(t *testing.T) {
 	}
 
 	err = writeTile(t.Context(), fs3, "", coords, body, false)
-	if !errors.Is(err, ErrTileExists) {
-		t.Errorf("second writeTile: got %s, want ErrTileExists", err)
+	if err != nil {
+		t.Errorf("second writeTile: %s", err)
 	}
 }
 
@@ -818,7 +819,7 @@ func TestWithPendingEntries(t *testing.T) {
 			baseTree := treeOf(base)
 			want := treeOf(stageCandidate(t, base, fs3, tc.newTreeSize, 0, prefix))
 
-			loaded, err := LoadFrontier(t.Context(), fs3, baseTree.N, prefix)
+			loaded, err := LoadFrontier(t.Context(), fs3, baseTree, prefix)
 			if err != nil {
 				t.Fatalf("LoadFrontier(%d): %s", baseTree.N, err)
 			}
@@ -837,23 +838,17 @@ func TestWithPendingEntries(t *testing.T) {
 						name, receiver.TreeSize(), receiver.RootHash(), baseTree.N, baseTree.Hash)
 				}
 
-			}
-
-			got, err := loaded.WithPendingEntries(t.Context(), fs3, prefix, want)
-			if err != nil {
-				t.Fatalf("WithPendingEntries: %s", err)
-			}
-			err = got.Publish(t.Context(), fs3, prefix)
-			if err != nil {
-				t.Fatalf("publishing the result: %s", err)
-			}
-			published, err := LoadFrontier(t.Context(), fs3, want.N, prefix)
-			if err != nil {
-				t.Fatalf("loading the published tree: %s", err)
-			}
-			if treeOf(published) != want {
-				t.Errorf("published tree: got size %d root %s, want size %d root %s",
-					published.TreeSize(), published.RootHash(), want.N, want.Hash)
+				// Publishing twice checks that a retried publish is not an error.
+				for range 2 {
+					err = got.Clone().Publish(t.Context(), fs3, prefix)
+					if err != nil {
+						t.Fatalf("publishing the result from %s frontier: %s", name, err)
+					}
+				}
+				_, err = LoadFrontier(t.Context(), fs3, want, prefix)
+				if err != nil {
+					t.Errorf("loading the tree published from %s frontier: %s", name, err)
+				}
 			}
 		})
 	}

@@ -7,7 +7,6 @@ import (
 	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -197,16 +196,9 @@ type mtca struct {
 	cosigner *cosignature.Cosigner
 	verifier *cosignature.Verifier
 
-	// servedCheckpointETag guards writes of the checkpoint served from tile
-	// storage. It holds the ETag from the last read or write. It is used to
-	// ensure that writeCheckpoint replaces only the checkpoint this MTCA last
-	// saw. It is empty until the first serve, which adopts the ETag of an
-	// earlier checkpoint of ours if one is served.
-	servedCheckpointETag string
-
 	pool *pool
 
-	// frontier contains all the tiles on the right edge of the tree.
+	// frontier is a cache of all the tiles on the right edge of the tree.
 	// It will be used to accumulate entries for writing to storage.
 	// Not safe for concurrent reading and writing.
 	frontier *tiles.Frontier
@@ -226,9 +218,9 @@ type mtca struct {
 // substitute their own.
 type checkpointDB interface {
 	LatestCheckpoint(ctx context.Context, mtcLogID string) (*treedb.CheckpointModel, error)
-	InsertCheckpoint(ctx context.Context, c *treedb.CheckpointModel) error
 	InsertSubtree(ctx context.Context, s *treedb.SubtreeModel) (int64, error)
 	WithTransaction(ctx context.Context, f treedb.TxFunc) (any, error)
+	AddMTCASignature(ctx context.Context, id int64, caSig []byte, mtcLogID string) error
 }
 
 // simpleS3 matches the subset of the s3.Client interface which we use, to allow
@@ -249,6 +241,7 @@ func (m *mtca) InitLog(ctx context.Context) error {
 		return err
 	}
 
+	// Check that we can write to the pending area.
 	err = candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
 	if err != nil {
 		return fmt.Errorf("staging candidate tiles: %s", err)
@@ -288,14 +281,6 @@ func (m *mtca) InitLog(ctx context.Context) error {
 		return nil, nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrIssuanceLogAlreadyInitialized) {
-			// The DB thinks the log is initialized; make sure the tiles are there.
-			err2 := m.Preflight(ctx)
-			if err2 != nil {
-				return fmt.Errorf("DB is initialized but Preflight returns: %s", err2)
-			}
-			return err
-		}
 		return err
 	}
 
@@ -311,7 +296,7 @@ func (m *mtca) InitLog(ctx context.Context) error {
 		return fmt.Errorf("fetching first checkpoint: %s", err)
 	}
 
-	err = m.serveCheckpoint(ctx, tlog.Tree{N: candidate.TreeSize(), Hash: rootHash}, signedNote)
+	err = m.writeCheckpoint(ctx, signedNote, "")
 	if errors.Is(err, ErrCheckpointChanged) {
 		return fmt.Errorf("initializing issuance log for %s: a checkpoint is already served at s3://%s/%s, refusing to replace it: %w",
 			m.logID.String(), m.s3c.Bucket(), m.logID.CheckpointPath(), err)
@@ -319,39 +304,11 @@ func (m *mtca) InitLog(ctx context.Context) error {
 	return err
 }
 
-// Preflight gets the latest checkpoint from the database, reads the
-// corresponding frontier tiles from storage, and serves the checkpoint, in case
-// a previous process stopped between publishing tiles and serving. It must be
-// called on startup, before Loop().
+// Preflight loads the frontier into memory and verifies it against the
+// checkpoint signed note. If there is a pending update, it promotes the tiles
+// to the live area and signs a fresh checkpoint if necessary.
 func (m *mtca) Preflight(ctx context.Context) error {
-	latest, err := m.treedb.LatestCheckpoint(ctx, m.logID.String())
-	if err != nil {
-		return err
-	}
-	frontier, err := tiles.LoadFrontier(ctx, m.s3c, latest.TreeSize, m.logID.TilePrefix())
-	if err != nil {
-		return err
-	}
-
-	tileBasedHash := frontier.RootHash()
-	if !bytes.Equal(latest.RootHash, tileBasedHash[:]) {
-		return fmt.Errorf("state mismatch: at tree size %d, DB contains RootHash %s, but frontier tiles calculate %s",
-			latest.TreeSize,
-			base64.StdEncoding.EncodeToString(latest.RootHash[:]),
-			tileBasedHash)
-	}
-
-	// Preflight observation of tree size
-	m.metrics.treeSize.Set(float64(latest.TreeSize))
-
-	m.frontier = frontier
-
-	tree := tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}
-	signedNote, err := m.checkpointNote(tree, latest.MTCASignature)
-	if err != nil {
-		return fmt.Errorf("reading checkpoint state from DB: %s", err)
-	}
-	return m.serveCheckpoint(ctx, tree, signedNote)
+	return m.promote(ctx)
 }
 
 type pool struct {
@@ -556,9 +513,12 @@ func (m *mtca) sequenceWithMetrics(ctx context.Context, since time.Time) error {
 	return nil
 }
 
-// sequence takes all entries from the pool, writes them to tile storage, signs
-// a new checkpoint, stores the checkpoint signature, serves the checkpoint, and
-// notifies waiting RPCs.
+// sequence takes all entries from the pool, writes them to tile storage, and
+// writes a new unsigned checkpoint to the database, along with serial metadata.
+// Once that unsigned checkpoint is written, we consider ourselves committed to
+// that checkpoint.  Calls promote() to finish the process.
+//
+// Also, before doing any work, attempts to promote() any previously unfinished work.
 //
 // If the pool is empty, no sequencing happens.
 // If the pool is non-empty, but the previous checkpoint doesn't have a mirror signature,
@@ -566,12 +526,13 @@ func (m *mtca) sequenceWithMetrics(ctx context.Context, since time.Time) error {
 // This is expected to be a common occurrence.
 //
 // Each entry in the pool will get a notification on its channel: either the index at which
-// it was sequenced, or -1 if there was an error during sequencing.
-//
-// Must only be called after Preflight() returns success.
+// it was sequenced, or an indication of error during sequencing.
 func (m *mtca) sequence(ctx context.Context) error {
-	if m.frontier == nil {
-		return fmt.Errorf("call mtca.Preflight() before sequencing")
+	// Try recovering from a failed promote() from a previous tick or crashed process.
+	// No-op if there is nothing staged.
+	err := m.promote(ctx)
+	if err != nil {
+		return fmt.Errorf("promoting previously staged tree state: %s", err)
 	}
 
 	if m.pool.len() == 0 {
@@ -677,10 +638,7 @@ func (m *mtca) sequence(ctx context.Context) error {
 	}
 
 	observationStart := m.clk.Now()
-	// First stage to a pending area. After signing and storing to the DB
-	// (but before publishing a new checkpoint signed note), we will flush
-	// to the live location. This ensures we've persisted the tiles before
-	// committing to a tree hash by signing it.
+	// Store tiles in the pending area.
 	err = candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
 	if err != nil {
 		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "stage_candidate", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
@@ -703,21 +661,6 @@ func (m *mtca) sequence(ctx context.Context) error {
 		return fmt.Errorf("validating checkpoint: %s", err)
 	}
 
-	// Precommit to the new checkpoint. This will allow us to do recovery if we crash between signing
-	// the new checkpoint and writing it to the database.
-	//
-	// TODO: crash recovery. When MTCA starts up, if there is a checkpoint with no MTCA signature, MTCA
-	// should check for staged tiles. Assuming the staged tiles and the checkpoint are consistent with
-	// the previous, signed, checkpoint, MTCA should try to re-sign the checkpoint and proceed from there.
-	//
-	// Note: InsertCheckpoint() updates the ID field of its parameter.
-	err = m.treedb.InsertCheckpoint(ctx, newCheckpoint)
-	if err != nil {
-		return err
-	}
-
-	var caSig []byte
-	var signedNote []byte
 	txStart := m.clk.Now()
 	_, err = m.treedb.WithTransaction(ctx, func(tx treedb.Tx) (any, error) {
 		// Lock the latestCheckpoint row for this mtcLogID.
@@ -730,22 +673,16 @@ func (m *mtca) sequence(ctx context.Context) error {
 				latest.ID, latestID)
 		}
 
+		// Precommit to the new checkpoint. This will allow us to do recovery if
+		// we crash anytime after committing this transaction.
+		//
+		// Note: InsertCheckpoint() updates the ID field of its parameter.
+		err = tx.InsertCheckpoint(ctx, newCheckpoint)
+		if err != nil {
+			return nil, err
+		}
+
 		err = tx.AddSerials(ctx, serialMetadata)
-		if err != nil {
-			return nil, err
-		}
-
-		observationStart := m.clk.Now()
-		// Note that we're doing HSM work while holding a database lock. That's intentional; the database lock
-		// is to prevent the possibility of a concurrent signer on the same tree.
-		caSig, signedNote, err = m.signCheckpoint(newCheckpoint)
-		if err != nil {
-			m.metrics.signatureErrors.Inc()
-			return nil, err
-		}
-		m.metrics.signatureDuration.Observe(m.clk.Since(observationStart).Seconds())
-
-		err = tx.AddMTCASignature(ctx, newCheckpoint.ID, caSig, m.logID.String())
 		if err != nil {
 			return nil, err
 		}
@@ -763,23 +700,12 @@ func (m *mtca) sequence(ctx context.Context) error {
 	}
 	m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "success"}).Observe(m.clk.Since(txStart).Seconds())
 
-	m.frontier = candidate
-	// make an observation of tree size
-	m.metrics.treeSize.Set(float64(m.frontier.TreeSize()))
-
-	observationStart = m.clk.Now()
-	// Write the tiles to a live serving location.
-	//
-	// TODO(#8902): This should include indefinite retries on error. We've committed to the
-	// tree hash by signing it, so nothing can make progress until we've published the tiles.
-	// The same applies to serving the checkpoint below, which otherwise stays stale until
-	// the next sequencing pass serves a newer one.
-	err = m.frontier.Publish(ctx, m.s3c, m.logID.TilePrefix())
+	err = m.promote(ctx)
 	if err != nil {
-		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "publish_frontier", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
-		return fmt.Errorf("publishing tiles: %s", err)
+		// Note: we don't retry here since we'll retry at the beginning of the
+		// next tick before doing any other work.
+		return fmt.Errorf("promoting staged tree state: %s", err)
 	}
-	m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "publish_frontier", "result": "success"}).Observe(m.clk.Since(observationStart).Seconds())
 
 	coveringSubtrees, err := subtree.FindCoveringSubtrees(latest.TreeSize, m.frontier.TreeSize())
 	if err != nil {
@@ -854,9 +780,126 @@ func (m *mtca) sequence(ctx context.Context) error {
 
 	// Empty out the entries list so the deferred error path doesn't try to notify them.
 	entries = nil
+	return nil
+}
 
-	// Serve the new checkpoint.
-	return m.serveCheckpoint(ctx, tlog.Tree{N: m.frontier.TreeSize(), Hash: newRootHash}, signedNote)
+// promote copies staged tree state to a live one, signs it, and writes the
+// signature to both the database and the tile storage, in that order.
+//
+// If the latest checkpoint is already live, signed, and valid, this is a no-op.
+func (m *mtca) promote(ctx context.Context) error {
+	latestFromTiles, checkpointETag, err := m.readCheckpoint(ctx)
+	if err != nil {
+		return err
+	}
+
+	// m.frontier is nil when Preflight() is called, so we read it fresh in that case.
+	//
+	// We also read it fresh if it's at a smaller tree size than the checkpoint
+	// signed note, which can happen if we errored out in a previous promote()
+	// before updating m.frontier. That could happen if writeCheckpoint() got
+	// an error but the storage call succeeded behind the scenes.
+	//
+	// If either of those situations happen, we just load the frontier from tile
+	// storage based on the checkpoint signed note we just read.
+	if m.frontier == nil || m.frontier.TreeSize() < latestFromTiles.Tree.N {
+		frontier, err := tiles.LoadFrontier(ctx, m.s3c, latestFromTiles.Tree, m.logID.TilePrefix())
+		if err != nil {
+			return err
+		}
+		m.frontier = frontier
+		m.metrics.treeSize.Set(float64(m.frontier.TreeSize()))
+	} else if m.frontier.TreeSize() > latestFromTiles.Tree.N {
+		return fmt.Errorf("shouldn't happen: during promote(), m.frontier was ahead of checkpoint signed note")
+	}
+
+	if m.frontier.RootHash() != latestFromTiles.Tree.Hash {
+		return fmt.Errorf("shouldn't happen: during promote(), got frontier root hash of %s, but checkpoint signed note has %s",
+			m.frontier.RootHash(), latestFromTiles.Tree.Hash)
+	}
+
+	latestFromDB, err := m.treedb.LatestCheckpoint(ctx, m.logID.String())
+	if err != nil {
+		return err
+	}
+
+	err = latestFromDB.Valid()
+	if err != nil {
+		return err
+	}
+
+	latestTreeFromDB := tlog.Tree{
+		N: latestFromDB.TreeSize,
+		// This cast to an array is panic-safe because Valid() verified it.
+		Hash: tlog.Hash(latestFromDB.RootHash),
+	}
+
+	var signedNote []byte
+	if len(latestFromDB.MTCASignature) > 0 {
+		// If we have a signature from the DB, verify it.
+		signedNote, err = m.checkpointNote(latestTreeFromDB, latestFromDB.MTCASignature)
+		if err != nil {
+			return err
+		}
+		// If we have a signature from the DB, _and_ the DB checkpoint agrees
+		// with the signed checkpoint note, no work is needed.
+		if latestFromTiles.Tree == latestTreeFromDB {
+			return nil
+		}
+
+		if latestFromTiles.Tree.N > latestTreeFromDB.N {
+			return fmt.Errorf("shouldn't happen: during promote(), tree size from "+
+				"checkpoint signed note was ahead of tree size from DB checkpoint (%d vs %d)",
+				latestFromTiles.Tree.N, latestTreeFromDB.N)
+		}
+	}
+
+	// Re-generate the candidate frontier based on pending entries.
+	candidate, err := m.frontier.WithPendingEntries(ctx,
+		m.s3c, m.logID.TilePrefix(),
+		latestTreeFromDB)
+	if err != nil {
+		return err
+	}
+
+	// Write the tiles to a live serving location.
+	publishStart := m.clk.Now()
+	err = candidate.Publish(ctx, m.s3c, m.logID.TilePrefix())
+	if err != nil {
+		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "publish_frontier", "result": "failed"}).Observe(m.clk.Since(publishStart).Seconds())
+		return fmt.Errorf("publishing tiles: %s", err)
+	}
+	m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "publish_frontier", "result": "success"}).Observe(m.clk.Since(publishStart).Seconds())
+
+	if len(signedNote) == 0 {
+		// No signature in the DB, so we are in the happy path and will sign now.
+		var caSig []byte
+		signingStart := m.clk.Now()
+		caSig, signedNote, err = m.signCheckpoint(latestFromDB)
+		if err != nil {
+			m.metrics.signatureErrors.Inc()
+			return fmt.Errorf("signing checkpoint: %s", err)
+		}
+		m.metrics.signatureDuration.Observe(m.clk.Since(signingStart).Seconds())
+
+		err = m.treedb.AddMTCASignature(ctx, latestFromDB.ID, caSig, m.logID.String())
+		if err != nil {
+			return err
+		}
+	}
+
+	// Write the checkpoint signed note to tile storage. At this point the
+	// promotion is substantively done and subtree creation is optional. If we
+	// fail after this point, waiting Issue() RPCs get notified of an error and
+	// we don't retry creating subtrees.
+	err = m.writeCheckpoint(ctx, signedNote, checkpointETag)
+	if err != nil {
+		return err
+	}
+
+	m.frontier = candidate
+	m.metrics.treeSize.Set(float64(m.frontier.TreeSize()))
+	return nil
 }
 
 // signCheckpoint signs c and returns:
@@ -909,57 +952,12 @@ func (m *mtca) checkpointNote(tree tlog.Tree, mtcaCosignatureLine []byte) ([]byt
 	return signedNote, nil
 }
 
-// serveCheckpoint writes signedNote, the verified checkpoint of tree, to tile
-// storage. It must be called only after the tiles the tree covers are
-// published.
-func (m *mtca) serveCheckpoint(ctx context.Context, tree tlog.Tree, signedNote []byte) (err error) {
-	start := m.clk.Now()
-	defer func() {
-		// This func closes over the named value `err`, so can reference it
-		result := "success"
-		if err != nil {
-			result = "failed"
-		}
-		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "serve_checkpoint", "result": result}).Observe(m.clk.Since(start).Seconds())
-	}()
-	etag, err := m.writeCheckpoint(ctx, signedNote, m.servedCheckpointETag)
-	if errors.Is(err, ErrCheckpointChanged) {
-		// The served checkpoint may be a valid earlier one of ours, from before a
-		// restart or from a failed pass whose write succeeded but never
-		// responded.
-		served, servedETag, readErr := m.readCheckpoint(ctx)
-		if readErr != nil {
-			return fmt.Errorf("serving checkpoint of tree size %d: %w", tree.N, readErr)
-		}
-		cp, _, openErr := checkpoint.Open(served, m.verifier)
-		if openErr != nil || cp.Tree.N > tree.N || cp.Origin != m.logID.Origin() {
-			// It is not, so another process is writing checkpoints for this
-			// log, or the checkpoint was deleted.
-			return fmt.Errorf("serving checkpoint of tree size %d: %w", tree.N, err)
-		}
-
-		etag, err = m.writeCheckpoint(ctx, signedNote, servedETag)
-	}
-	if err != nil {
-		return fmt.Errorf("serving checkpoint of tree size %d: %w", tree.N, err)
-	}
-	m.servedCheckpointETag = etag
-	return nil
-}
-
-// readCheckpoint returns the served checkpoint and its ETag, or nil and an
-// empty string when none is served yet.
-func (m *mtca) readCheckpoint(ctx context.Context) ([]byte, string, error) {
+// readCheckpoint returns the checkpoint signed note from tile storage and its ETag.
+func (m *mtca) readCheckpoint(ctx context.Context) (*checkpoint.Checkpoint, string, error) {
 	bucket := m.s3c.Bucket()
 	path := m.logID.CheckpointPath()
 	out, err := m.s3c.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &path})
 	if err != nil {
-		respErr, ok := errors.AsType[*awshttp.ResponseError](err)
-		if ok && respErr.HTTPStatusCode() == http.StatusNotFound {
-			// Nothing is served yet. A new log has no checkpoint until InitLog
-			// writes one.
-			return nil, "", nil
-		}
 		return nil, "", fmt.Errorf("reading s3://%s/%s: %w", bucket, path, err)
 	}
 	defer out.Body.Close()
@@ -972,16 +970,35 @@ func (m *mtca) readCheckpoint(ctx context.Context) ([]byte, string, error) {
 		// This should never happen. Every read returns the ETag.
 		return nil, "", fmt.Errorf("reading s3://%s/%s: no ETag", bucket, path)
 	}
-	return served, *out.ETag, nil
+	cp, _, err := checkpoint.Open(served, m.verifier)
+	if err != nil {
+		return nil, "", fmt.Errorf("validating checkpoint from s3://%s/%s: %s", bucket, path, err)
+	}
+	if cp.Origin != m.logID.Origin() {
+		return nil, "", fmt.Errorf("validating checkpoint from s3://%s/%s: got origin %q, want %q",
+			bucket, path, cp.Origin, m.logID.Origin())
+	}
+	return cp, *out.ETag, nil
 }
 
-// writeCheckpoint stores signedNote as the served checkpoint and returns its
-// new ETag. When prevETag is empty it creates the checkpoint, otherwise it
+// writeCheckpoint stores signedNote as the served checkpoint.
+//
+// When prevETag is empty it creates the checkpoint, otherwise it
 // replaces the checkpoint whose ETag is prevETag. It returns
 // ErrCheckpointChanged when a checkpoint is already served but prevETag is
 // empty, or when the served checkpoint's ETag is not prevETag, including when
 // none is served.
-func (m *mtca) writeCheckpoint(ctx context.Context, signedNote []byte, prevETag string) (string, error) {
+func (m *mtca) writeCheckpoint(ctx context.Context, signedNote []byte, prevETag string) (err error) {
+	start := m.clk.Now()
+	defer func() {
+		// This func closes over the named value `err`, so can reference it
+		result := "success"
+		if err != nil {
+			result = "failed"
+		}
+		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "write_checkpoint", "result": result}).Observe(m.clk.Since(start).Seconds())
+	}()
+
 	bucket := m.s3c.Bucket()
 	contentType := "text/plain; charset=utf-8"
 	cacheControl := "no-store"
@@ -1006,14 +1023,14 @@ func (m *mtca) writeCheckpoint(ctx context.Context, signedNote []byte, prevETag 
 		if ok && (respErr.HTTPStatusCode() == http.StatusPreconditionFailed || respErr.HTTPStatusCode() == http.StatusNotFound) {
 			// The served checkpoint is not the one prevETag describes, or none
 			// is served.
-			return "", fmt.Errorf("writing s3://%s/%s: %w", bucket, path, ErrCheckpointChanged)
+			return fmt.Errorf("writing s3://%s/%s: %w", bucket, path, ErrCheckpointChanged)
 		}
-		return "", fmt.Errorf("writing s3://%s/%s: %w", bucket, path, err)
+		return fmt.Errorf("writing s3://%s/%s: %w", bucket, path, err)
 	}
 
 	if out.ETag == nil {
 		// This should never happen. Every write returns the new ETag.
-		return "", fmt.Errorf("writing s3://%s/%s: no ETag in response", bucket, path)
+		return fmt.Errorf("writing s3://%s/%s: no ETag in response", bucket, path)
 	}
-	return *out.ETag, nil
+	return nil
 }
