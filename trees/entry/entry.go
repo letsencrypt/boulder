@@ -327,12 +327,13 @@ func (b *BundleBuilder) Add(mtcLogEntry *MTCLogEntry) {
 // BundleReader reads records of MTCLogEntry from the underlying buffer in the
 // entry bundle format.
 type BundleReader struct {
+	err    error
 	reader cryptobyte.String
 }
 
 // NewBundleReader returns a new BundleReader.
 func NewBundleReader(buf []byte) *BundleReader {
-	return &BundleReader{cryptobyte.String(buf)}
+	return &BundleReader{nil, cryptobyte.String(buf)}
 }
 
 // ReadEntry reads the bytes of a single entry.
@@ -342,12 +343,15 @@ func NewBundleReader(buf []byte) *BundleReader {
 //
 // Returns MTCLogEntry{}, nil, io.EOF when there is no more to read.
 func (br *BundleReader) ReadEntry() (*MTCLogEntry, []byte, error) {
+	if br.err != nil {
+		return nil, nil, br.err
+	}
 	if br.reader.Empty() {
 		return nil, nil, io.EOF
 	}
 	var body cryptobyte.String
 	if !br.reader.ReadUint16LengthPrefixed(&body) {
-		return nil, nil, fmt.Errorf("malformed length")
+		return nil, nil, fmt.Errorf("malformed bundle")
 	}
 
 	mtcle, err := unmarshalMTCLE(body)
@@ -356,6 +360,24 @@ func (br *BundleReader) ReadEntry() (*MTCLogEntry, []byte, error) {
 	}
 
 	return mtcle, body, nil
+}
+
+// Empty reports whether the BundleReader is empty.
+func (br *BundleReader) Empty() bool {
+	return br.reader.Empty()
+}
+
+// Skip skips over n entries. Negative numbers or zero skip nothing.
+//
+// Malformed bundle errors are deferred until ReadEntry().
+func (br *BundleReader) Skip(n int) {
+	for range n {
+		var body cryptobyte.String
+		if !br.reader.ReadUint16LengthPrefixed(&body) {
+			br.err = fmt.Errorf("malformed bundle")
+			return
+		}
+	}
 }
 
 // ToTBSCertificate generates a TBSCertificate corresponding to a TBSCertificateLogEntry.
