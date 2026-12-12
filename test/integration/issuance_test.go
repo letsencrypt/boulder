@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -11,11 +12,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -189,7 +192,8 @@ func TestIssuanceProfiles(t *testing.T) {
 	test.AssertEquals(t, shortlived.NotAfter.Add(time.Second).Sub(shortlived.NotBefore), 160*time.Hour)
 }
 
-// TestIssuanceMTC issues from an MTC profile.
+// TestIssuanceMTC issues from an MTC profile, and checks how the resulting
+// standalone and landmark-relative certificates are served.
 func TestIssuanceMTC(t *testing.T) {
 	t.Parallel()
 	if os.Getenv("BOULDER_CONFIG_DIR") != "test/config-next" {
@@ -222,6 +226,48 @@ func TestIssuanceMTC(t *testing.T) {
 
 	// Ensure that the SANs are correct.
 	test.AssertSliceContains(t, ir.certs[0].DNSNames, idents[0].Value)
+
+	// The order's certificate URL serves the standalone certificate. Fetch it
+	// with the Accept header that draft-ietf-plants-merkle-tree-certs-07
+	// Section 9.2 says MTC-aware clients send, and expect a response of that
+	// type: a CertificatePropertyList block followed by the certificate.
+	resp, body, err := fetchWithAccept(client, ir.Certificate, "application/pem-certificate-chain-with-properties")
+	if err != nil {
+		t.Fatalf("fetching standalone certificate: %s", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fetching standalone certificate: got status %d, want 200; body %q", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/pem-certificate-chain-with-properties" {
+		t.Errorf("standalone certificate Content-Type = %q, want application/pem-certificate-chain-with-properties", ct)
+	}
+	props, rest := pem.Decode(body)
+	if props == nil || props.Type != "CERTIFICATE PROPERTIES" {
+		t.Errorf("standalone certificate response does not start with a CERTIFICATE PROPERTIES block: %q", body)
+	}
+	cert, _ := pem.Decode(rest)
+	if cert == nil || cert.Type != "CERTIFICATE" || !bytes.Equal(cert.Bytes, ir.certs[0].Raw) {
+		t.Errorf("standalone certificate response does not contain the issued certificate after the properties: %q", body)
+	}
+
+	// The standalone certificate links to the landmark-relative certificate as
+	// an optional alternate. That certificate is not yet available, so per
+	// Section 9.1 the server responds with 202 Accepted and a Retry-After.
+	lrURL := linkWithRel(resp.Header, "acme-optional-alternate")
+	if lrURL == "" {
+		t.Fatalf("no acme-optional-alternate Link header on standalone certificate response: %v", resp.Header)
+	}
+	resp, body, err = fetchWithAccept(client, lrURL, "")
+	if err != nil {
+		t.Fatalf("fetching landmark-relative certificate: %s", err)
+	}
+	if resp.StatusCode != http.StatusAccepted {
+		t.Errorf("fetching landmark-relative certificate: got status %d, want 202; body %q", resp.StatusCode, body)
+	}
+	retryAfter := resp.Header.Get("Retry-After")
+	if _, err := strconv.Atoi(retryAfter); err != nil {
+		t.Errorf("landmark-relative certificate Retry-After = %q, want a number of seconds", retryAfter)
+	}
 }
 
 // TestMTCCheckpointMirrored issues a standalone certificate, then checks that

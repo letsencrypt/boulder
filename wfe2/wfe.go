@@ -52,20 +52,21 @@ import (
 // lowercase plus hyphens. If you violate that assumption you should update
 // measured_http.
 const (
-	directoryPath     = "/directory"
-	newNoncePath      = "/acme/new-nonce"
-	newAcctPath       = "/acme/new-acct"
-	newOrderPath      = "/acme/new-order"
-	rolloverPath      = "/acme/key-change"
-	revokeCertPath    = "/acme/revoke-cert"
-	acctPath          = "/acme/acct/"
-	orderPath         = "/acme/order/"
-	authzPath         = "/acme/authz/"
-	challengePath     = "/acme/chall/"
-	finalizeOrderPath = "/acme/finalize/"
-	certPath          = "/acme/cert/"
-	renewalInfoPath   = "/acme/renewal-info/"
-	mtcPath           = "/acme/mtc/"
+	directoryPath           = "/directory"
+	newNoncePath            = "/acme/new-nonce"
+	newAcctPath             = "/acme/new-acct"
+	newOrderPath            = "/acme/new-order"
+	rolloverPath            = "/acme/key-change"
+	revokeCertPath          = "/acme/revoke-cert"
+	acctPath                = "/acme/acct/"
+	orderPath               = "/acme/order/"
+	authzPath               = "/acme/authz/"
+	challengePath           = "/acme/chall/"
+	finalizeOrderPath       = "/acme/finalize/"
+	certPath                = "/acme/cert/"
+	renewalInfoPath         = "/acme/renewal-info/"
+	mtcStandalonePath       = "/acme/mtc/sa/"
+	mtcLandmarkRelativePath = "/amce/mtc/lr/"
 
 	// Non-ACME paths.
 	getCertPath     = "/get/cert/"
@@ -453,7 +454,8 @@ func (wfe *WebFrontEndImpl) Handler(stats prometheus.Registerer) http.Handler {
 	wfe.HandleFunc(m, renewalInfoPath, wfe.RenewalInfo, "GET", "POST")
 
 	// POST-as-GETable ACME endpoints
-	wfe.HandleFunc(m, mtcPath+"{acctID}/{orderID}/{mtcLogID}/{mtcSerial}", wfe.MerkleTreeCertificate, "POST")
+	wfe.HandleFunc(m, mtcStandalonePath+"{acctID}/{orderID}/{mtcLogID}/{mtcSerial}", wfe.MTCStandalone, "POST")
+	wfe.HandleFunc(m, mtcLandmarkRelativePath+"{acctID}/{orderID}/{mtcLogID}/{mtcSerial}", wfe.MTCLandmarkRelative, "POST")
 
 	// Boulder specific endpoints
 	wfe.HandleFunc(m, getCertPath, wfe.Certificate, "GET")
@@ -1844,8 +1846,9 @@ func (wfe *WebFrontEndImpl) Certificate(ctx context.Context, logEvent *web.Reque
 	}
 }
 
-// MerkleTreeCertificate is used by clients to request a copy of their merkle tree certificate.
-func (wfe *WebFrontEndImpl) MerkleTreeCertificate(ctx context.Context, logEvent *web.RequestEvent, response http.ResponseWriter, request *http.Request) {
+// MTCStandalone is used by clients to request the standalone version of their
+// merkle tree certificate.
+func (wfe *WebFrontEndImpl) MTCStandalone(ctx context.Context, logEvent *web.RequestEvent, response http.ResponseWriter, request *http.Request) {
 	acct, err := wfe.validPOSTAsGETForAccount(request, ctx, logEvent)
 	if err != nil {
 		wfe.sendError(response, logEvent, web.ProblemDetailsForError(err, "Unable to validate JWS"), err)
@@ -1862,6 +1865,7 @@ func (wfe *WebFrontEndImpl) MerkleTreeCertificate(ctx context.Context, logEvent 
 		wfe.sendError(response, logEvent, err, nil)
 		return
 	}
+	reqMtcLogID := request.PathValue("mtcLogID")
 	reqMtcSerial, err := parsePositiveUint(request.PathValue("mtcSerial"))
 	if err != nil {
 		wfe.sendError(response, logEvent, err, nil)
@@ -1876,73 +1880,23 @@ func (wfe *WebFrontEndImpl) MerkleTreeCertificate(ctx context.Context, logEvent 
 		return
 	}
 
-	// MerkleTreeCertificate does not need deployability protection via
-	// WFECallsRAForGetOrder, and always looks up orders via the RA.
-	order, err := wfe.ra.GetOrder(ctx, &rapb.GetOrderRequest{OrderID: reqOrderID})
-	if err != nil {
-		if errors.Is(err, berrors.NotFound) {
-			wfe.sendError(response, logEvent, probs.NotFound(fmt.Sprintf("No order for ID %d", reqOrderID)), nil)
-			return
-		}
-		wfe.sendError(response, logEvent, web.ProblemDetailsForError(err,
-			fmt.Sprintf("Failed to retrieve order for ID %d", reqOrderID)), err)
-		return
-	}
-
-	if core.IsAnyNilOrZero(order.Id, order.Status, order.RegistrationID, order.Expires) {
-		wfe.sendError(response, logEvent, probs.ServerInternal(fmt.Sprintf("Failed to retrieve order for ID %d", reqOrderID)), errIncompleteGRPCResponse)
-		return
-	}
-
-	if order.Status != string(core.StatusValid) {
-		wfe.sendError(response, logEvent, probs.NotFound(fmt.Sprintf("No order for ID %d", reqOrderID)), nil)
-		return
-	}
-
-	if acct.ID != order.RegistrationID {
-		wfe.sendError(response, logEvent, probs.NotFound(fmt.Sprintf("No order for ID %d", reqOrderID)), nil)
-		return
-	}
-
-	if order.Expires.AsTime().Before(wfe.clk.Now()) {
-		wfe.sendError(response, logEvent, probs.NotFound(fmt.Sprintf("No certificate for expired Order ID %d", reqOrderID)), nil)
-		return
-	}
-
-	if core.IsAnyNilOrZero(order.MtcLogID, order.MtcSerialNumber, order.MtcSubtreeID) {
-		wfe.sendError(response, logEvent, probs.NotFound(fmt.Sprintf("No merkle tree certificate for order ID %d", reqOrderID)), nil)
-		return
-	}
-
-	if request.PathValue("mtcLogID") != order.MtcLogID || reqMtcSerial != order.MtcSerialNumber {
-		wfe.sendError(response, logEvent, probs.Malformed("MTC request URL details do not match order details"), nil)
-		return
-	}
-
-	// Now ask the RA for the standalone certificate.
-	standalone, err := wfe.ra.GetStandalone(ctx,
-		&rapb.StandaloneRequest{
-			MtcLogID:        order.MtcLogID,
-			MtcSerialNumber: order.MtcSerialNumber,
-			MtcSubtreeID:    order.MtcSubtreeID,
-		})
+	res, err := wfe.ra.GetStandaloneForOrder(ctx, &rapb.GetMTCForOrderRequest{
+		RegID:           reqAcctID,
+		OrderID:         reqOrderID,
+		MtcLogID:        reqMtcLogID,
+		MtcSerialNumber: reqMtcSerial,
+	})
 	if err != nil {
 		wfe.sendError(response, logEvent, web.ProblemDetailsForError(err, "Failed to retrieve merkle tree certificate"), err)
 		return
 	}
 
-	if core.IsAnyNilOrZero(standalone.CertDER) {
+	if core.IsAnyNilOrZero(res.CertDER) {
 		wfe.sendError(response, logEvent, probs.ServerInternal("Problem getting merkle tree certificate"), errIncompleteGRPCResponse)
 		return
 	}
 
-	// TODO(#9125): inspect the Accept header, and supply a Certificate
-	// Properties block at the top of the PEM file if the header indicates the
-	// `application/pem-certificate-chain-with-properties` type.
-	standalonePEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: standalone.CertDER,
-	})
+	contentType, standalonePEM := mtcResponsePEM(request.Header.Get("Accept"), res)
 
 	// We explicitly set the Content-Length header here, otherwise our responses
 	// to HEAD requests would have the wrong Content-Length, per HTTP spec (MUST
@@ -1950,13 +1904,128 @@ func (wfe *WebFrontEndImpl) MerkleTreeCertificate(ctx context.Context, logEvent 
 	// net/http only adds Content-Length automatically "if the total size of all
 	// written data is under a few KB".
 	response.Header().Set("Content-Length", strconv.Itoa(len(standalonePEM)))
-	response.Header().Set("Content-Type", "application/pem-certificate-chain")
-	// TODO(#9126): add a "link rel=acme-optional-alternate" header pointing at
-	// the landmark-relative URL.
+	response.Header().Set("Content-Type", contentType)
+
+	landmarkRelativeURL := web.RelativeEndpoint(request, mtcLandmarkRelativePath,
+		fmt.Sprintf("%d", reqAcctID), fmt.Sprintf("%d", reqOrderID),
+		reqMtcLogID, fmt.Sprintf("%d", reqMtcSerial))
+	response.Header().Add("Link", link(landmarkRelativeURL, "acme-optional-alternate"))
+
 	response.WriteHeader(http.StatusOK)
 	if _, err = response.Write(standalonePEM); err != nil {
 		wfe.log.Warningf("Could not write response: %s", err)
 	}
+}
+
+// MTCLandmarkRelative is used by clients to request the landmark-relative
+// version of their merkle tree certificate.
+func (wfe *WebFrontEndImpl) MTCLandmarkRelative(ctx context.Context, logEvent *web.RequestEvent, response http.ResponseWriter, request *http.Request) {
+	acct, err := wfe.validPOSTAsGETForAccount(request, ctx, logEvent)
+	if err != nil {
+		wfe.sendError(response, logEvent, web.ProblemDetailsForError(err, "Unable to validate JWS"), err)
+		return
+	}
+
+	reqAcctID, err := parsePositiveInt(request.PathValue("acctID"))
+	if err != nil {
+		wfe.sendError(response, logEvent, err, nil)
+		return
+	}
+	reqOrderID, err := parsePositiveInt(request.PathValue("orderID"))
+	if err != nil {
+		wfe.sendError(response, logEvent, err, nil)
+		return
+	}
+	reqMtcLogID := request.PathValue("mtcLogID")
+	reqMtcSerial, err := parsePositiveUint(request.PathValue("mtcSerial"))
+	if err != nil {
+		wfe.sendError(response, logEvent, err, nil)
+		return
+	}
+
+	logEvent.Extra["RequestedMtcSerial"] = reqMtcSerial
+
+	// Verify that the request path account ID matches the POST-as-GET-validated account ID
+	if reqAcctID != acct.ID {
+		wfe.sendError(response, logEvent, probs.Unauthorized(fmt.Sprintf("Not allowed for ID %d", acct.ID)), nil)
+		return
+	}
+
+	res, err := wfe.ra.GetLandmarkRelativeForOrder(ctx, &rapb.GetMTCForOrderRequest{
+		RegID:           reqAcctID,
+		OrderID:         reqOrderID,
+		MtcLogID:        reqMtcLogID,
+		MtcSerialNumber: reqMtcSerial,
+	})
+	if err != nil {
+		wfe.sendError(response, logEvent, web.ProblemDetailsForError(err, "Failed to retrieve merkle tree certificate"), err)
+		return
+	}
+
+	switch payload := res.Payload.(type) {
+	case *rapb.LandmarkRelativeResponse_RetryAfter:
+		response.Header().Set(headerRetryAfter, strconv.Itoa(int(payload.RetryAfter.AsDuration().Seconds())))
+		response.WriteHeader(http.StatusAccepted)
+		return
+
+	case *rapb.LandmarkRelativeResponse_MtcResponse:
+		if core.IsAnyNilOrZero(payload.MtcResponse.CertDER) {
+			wfe.sendError(response, logEvent, probs.ServerInternal("Problem getting merkle tree certificate"), errIncompleteGRPCResponse)
+			return
+		}
+
+		contentType, respPEM := mtcResponsePEM(request.Header.Get("Accept"), payload.MtcResponse)
+
+		// We explicitly set the Content-Length header here, otherwise our responses
+		// to HEAD requests would have the wrong Content-Length, per HTTP spec (MUST
+		// be the same as if the request had used GET, if set for HEAD at all).
+		// net/http only adds Content-Length automatically "if the total size of all
+		// written data is under a few KB".
+		response.Header().Set("Content-Length", strconv.Itoa(len(respPEM)))
+		response.Header().Set("Content-Type", contentType)
+
+		standaloneURL := web.RelativeEndpoint(request, mtcStandalonePath,
+			fmt.Sprintf("%d", reqAcctID), fmt.Sprintf("%d", reqOrderID),
+			reqMtcLogID, fmt.Sprintf("%d", reqMtcSerial))
+		response.Header().Add("Link", link(standaloneURL, "alternate"))
+
+		response.WriteHeader(http.StatusOK)
+		if _, err = response.Write(respPEM); err != nil {
+			wfe.log.Warningf("Could not write response: %s", err)
+		}
+		return
+
+	default:
+		wfe.sendError(response, logEvent, probs.ServerInternal("Problem getting merkle tree certificate"), errIncompleteGRPCResponse)
+		return
+	}
+}
+
+// mtcResponsePEM encodes a merkle tree certificate for an HTTP response. If the
+// client accepts application/pem-certificate-chain-with-properties, the result
+// begins with the certificate's CertificatePropertyList. Otherwise the result
+// is a plain application/pem-certificate-chain.
+func mtcResponsePEM(accept string, res *rapb.MTCResponse) (string, []byte) {
+	var respPEM []byte
+	contentType := "application/pem-certificate-chain"
+	if strings.Contains(accept, "application/pem-certificate-chain-with-properties") {
+		contentType = "application/pem-certificate-chain-with-properties"
+		propList := res.CertPropList
+		if len(propList) == 0 {
+			// An empty CertificatePropertyList is encoded as just its two-byte
+			// length prefix.
+			propList = []byte{0, 0}
+		}
+		respPEM = append(respPEM, pem.EncodeToMemory(&pem.Block{
+			Type:  "CERTIFICATE PROPERTIES",
+			Bytes: propList,
+		})...)
+	}
+	respPEM = append(respPEM, pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: res.CertDER,
+	})...)
+	return contentType, respPEM
 }
 
 // BuildID tells the requester what build we're running.
@@ -2220,7 +2289,7 @@ func (wfe *WebFrontEndImpl) orderToOrderJSON(request *http.Request, order *corep
 	if respObj.Status == core.StatusValid {
 		if order.MtcSerialNumber != 0 {
 			respObj.Certificate = web.RelativeEndpoint(request,
-				mtcPath,
+				mtcStandalonePath,
 				fmt.Sprintf("%d", order.RegistrationID),
 				fmt.Sprintf("%d", order.Id),
 				order.MtcLogID,

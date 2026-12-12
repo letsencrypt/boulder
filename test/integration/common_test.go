@@ -6,18 +6,23 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
+	"strings"
 
 	challTestSrvClient "github.com/letsencrypt/boulder/test/chall-test-srv-client"
 
 	"github.com/eggsampler/acme/v3"
+	"github.com/go-jose/go-jose/v4"
 )
 
 var testSrvClient = challTestSrvClient.NewClient("")
@@ -199,4 +204,87 @@ func makeCSR(k crypto.Signer, idents []acme.Identifier, cn bool) (*x509.Certific
 		return nil, fmt.Errorf("parsing csr: %s", err)
 	}
 	return csr, nil
+}
+
+// staticNonce is a jose.NonceSource which always returns the same nonce.
+type staticNonce string
+
+func (n staticNonce) Nonce() (string, error) {
+	return string(n), nil
+}
+
+// fetchWithAccept is like eggsampler's acme.Client.Fetch (which does a
+// POST-as-GET), except that it allows us to specify an Accept: header.
+func fetchWithAccept(c *client, requestURL string, accept string) (*http.Response, []byte, error) {
+	nonceResp, err := http.Head(c.Directory().NewNonce)
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetching nonce: %w", err)
+	}
+	nonceResp.Body.Close()
+	nonce := nonceResp.Header.Get("Replay-Nonce")
+	if nonce == "" {
+		return nil, nil, fmt.Errorf("no Replay-Nonce header from %s", c.Directory().NewNonce)
+	}
+
+	var alg jose.SignatureAlgorithm
+	switch c.Account.PrivateKey.(type) {
+	case *ecdsa.PrivateKey:
+		alg = jose.ES256
+	case *mldsa.PrivateKey:
+		alg = jose.MLDSA44
+	default:
+		return nil, nil, fmt.Errorf("unsupported account key type %T", c.Account.PrivateKey)
+	}
+
+	signer, err := jose.NewSigner(
+		jose.SigningKey{
+			Algorithm: alg,
+			Key:       &jose.JSONWebKey{Key: c.Account.PrivateKey, KeyID: c.Account.URL},
+		},
+		&jose.SignerOptions{
+			NonceSource:  staticNonce(nonce),
+			ExtraHeaders: map[jose.HeaderKey]any{"url": requestURL},
+		})
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating JWS signer: %w", err)
+	}
+	jws, err := signer.Sign([]byte{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("signing request: %w", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, requestURL, strings.NewReader(jws.FullSerialize()))
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/jose+json")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sending request: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading response: %w", err)
+	}
+	return resp, body, nil
+}
+
+// linkWithRel returns the target of the first Link header with the given
+// relation type, or "" if there is none.
+func linkWithRel(h http.Header, rel string) string {
+	for _, l := range h.Values("Link") {
+		if !strings.Contains(l, fmt.Sprintf(`rel="%s"`, rel)) {
+			continue
+		}
+		end := strings.Index(l, ">")
+		if !strings.HasPrefix(l, "<") || end < 0 {
+			continue
+		}
+		return l[1:end]
+	}
+	return ""
 }
