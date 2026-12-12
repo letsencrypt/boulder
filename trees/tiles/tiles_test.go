@@ -720,3 +720,260 @@ func TestEntriesForPackage(t *testing.T) {
 		}
 	}
 }
+
+// treeOf returns the tree size and root hash of f.
+func treeOf(f *Frontier) tlog.Tree {
+	return tlog.Tree{N: f.TreeSize(), Hash: f.RootHash()}
+}
+
+func TestPendingTileFetches(t *testing.T) {
+	testCases := []struct {
+		oldTreeSize, newTreeSize int64
+		want                     []pendingTileFetch
+	}{
+		// No change in tree size means nothing to fetch.
+		{1, 1, nil},
+		{256, 256, nil},
+		// Within the first tile.
+		{0, 1, []pendingTileFetch{{n: 0, skip: 0, width: 1}}},
+		{1, 2, []pendingTileFetch{{n: 0, skip: 1, width: 2}}},
+		{1, 255, []pendingTileFetch{{n: 0, skip: 1, width: 255}}},
+		// Ending exactly on a tile boundary fetches a full tile.
+		{200, 256, []pendingTileFetch{{n: 0, skip: 200, width: 256}}},
+		// Starting exactly on a tile boundary skips nothing.
+		{256, 300, []pendingTileFetch{{n: 1, skip: 0, width: 44}}},
+		{256, 512, []pendingTileFetch{{n: 1, skip: 0, width: 256}}},
+		// Crossing a tile boundary.
+		{255, 257, []pendingTileFetch{{n: 0, skip: 255, width: 256}, {n: 1, skip: 0, width: 1}}},
+		{300, 512, []pendingTileFetch{{n: 1, skip: 44, width: 256}}},
+		// Crossing two boundaries: only the first tile skips, only the last is partial.
+		{250, 600, []pendingTileFetch{
+			{n: 0, skip: 250, width: 256},
+			{n: 1, skip: 0, width: 256},
+			{n: 2, skip: 0, width: 88},
+		}},
+	}
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("%d to %d", tc.oldTreeSize, tc.newTreeSize), func(t *testing.T) {
+			got := pendingTileFetches(tc.oldTreeSize, tc.newTreeSize)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("pendingTileFetches(%d, %d) = %+v, want %+v", tc.oldTreeSize, tc.newTreeSize, got, tc.want)
+			}
+		})
+	}
+}
+
+// stageCandidate clones base, appends test entries until the clone has n
+// entries, and stages it. The entry at index i is testEntry(i + offset), so two
+// candidates staged with different offsets have different contents.
+func stageCandidate(t *testing.T, base *Frontier, fs3 *bs3test.FakeS3, n int, offset int, prefix string) *Frontier {
+	t.Helper()
+	candidate := base.Clone()
+	pk := testPubkey()
+	for i := int(base.TreeSize()); i < n; i++ {
+		_, err := candidate.AppendEntry(testEntry(i+offset), pk)
+		if err != nil {
+			t.Fatalf("AppendEntry(%d): %s", i, err)
+		}
+	}
+	err := candidate.Stage(t.Context(), fs3, prefix)
+	if err != nil {
+		t.Fatalf("staging candidate of size %d: %s", n, err)
+	}
+	return candidate
+}
+
+// pendingDir returns the key prefix under which a Frontier with the given tree
+// is staged.
+func pendingDir(prefix string, tree tlog.Tree) string {
+	return fmt.Sprintf("pending/%s/%d-%x/", prefix, tree.N, tree.Hash[:])
+}
+
+// TestWithPendingEntries checks that a frontier at the live tree size can be
+// rolled forward from staged tiles alone, both from the in-memory frontier and
+// from one freshly loaded from storage, and that publishing the result produces
+// a loadable tree.
+func TestWithPendingEntries(t *testing.T) {
+	testCases := []struct {
+		oldTreeSize, newTreeSize int
+	}{
+		{1, 2},
+		{1, 6},
+		{5, 6},
+		{200, 256},
+		{255, 256},
+		{255, 257},
+		{256, 257},
+		{256, 512},
+		{200, 300},
+		{250, 600},
+		// Enough to add a level to the tree.
+		{65530, 65540},
+	}
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("%d to %d", tc.oldTreeSize, tc.newTreeSize), func(t *testing.T) {
+			fs3 := bs3test.New()
+			prefix := "p"
+			base := buildFrontier(t, fs3, tc.oldTreeSize, prefix, 100000)
+			baseTree := treeOf(base)
+			want := treeOf(stageCandidate(t, base, fs3, tc.newTreeSize, 0, prefix))
+
+			loaded, err := LoadFrontier(t.Context(), fs3, baseTree.N, prefix)
+			if err != nil {
+				t.Fatalf("LoadFrontier(%d): %s", baseTree.N, err)
+			}
+
+			for name, receiver := range map[string]*Frontier{"in-memory": base, "loaded": loaded} {
+				got, err := receiver.WithPendingEntries(t.Context(), fs3, prefix, want)
+				if err != nil {
+					t.Fatalf("WithPendingEntries on %s frontier: %s", name, err)
+				}
+				if treeOf(got) != want {
+					t.Errorf("WithPendingEntries on %s frontier: got size %d root %s, want size %d root %s",
+						name, got.TreeSize(), got.RootHash(), want.N, want.Hash)
+				}
+				if treeOf(receiver) != baseTree {
+					t.Errorf("WithPendingEntries modified its %s receiver: now size %d root %s, want size %d root %s",
+						name, receiver.TreeSize(), receiver.RootHash(), baseTree.N, baseTree.Hash)
+				}
+
+			}
+
+			got, err := loaded.WithPendingEntries(t.Context(), fs3, prefix, want)
+			if err != nil {
+				t.Fatalf("WithPendingEntries: %s", err)
+			}
+			err = got.Publish(t.Context(), fs3, prefix)
+			if err != nil {
+				t.Fatalf("publishing the result: %s", err)
+			}
+			published, err := LoadFrontier(t.Context(), fs3, want.N, prefix)
+			if err != nil {
+				t.Fatalf("loading the published tree: %s", err)
+			}
+			if treeOf(published) != want {
+				t.Errorf("published tree: got size %d root %s, want size %d root %s",
+					published.TreeSize(), published.RootHash(), want.N, want.Hash)
+			}
+		})
+	}
+}
+
+func TestWithPendingEntriesErrors(t *testing.T) {
+	prefix := "p"
+	const oldTreeSize = 250
+	const newTreeSize = 260
+
+	// setup returns storage holding a published tree of oldTreeSize and a
+	// staged candidate of newTreeSize, the frontier of the former, and the tree
+	// of the latter.
+	setup := func(t *testing.T) (*bs3test.FakeS3, *Frontier, tlog.Tree) {
+		t.Helper()
+		fs3 := bs3test.New()
+		base := buildFrontier(t, fs3, oldTreeSize, prefix, 100000)
+		staged := treeOf(stageCandidate(t, base, fs3, newTreeSize, 0, prefix))
+		return fs3, base, staged
+	}
+
+	t.Run("same tree size", func(t *testing.T) {
+		fs3, base, _ := setup(t)
+		_, err := base.WithPendingEntries(t.Context(), fs3, prefix, treeOf(base))
+		if err == nil {
+			t.Error("WithPendingEntries to the same tree size: got nil, want error")
+		}
+	})
+
+	t.Run("smaller tree size", func(t *testing.T) {
+		fs3, base, staged := setup(t)
+		_, err := base.WithPendingEntries(t.Context(), fs3, prefix, tlog.Tree{N: oldTreeSize - 1, Hash: staged.Hash})
+		if err == nil {
+			t.Error("WithPendingEntries to a smaller tree size: got nil, want error")
+		}
+	})
+
+	t.Run("nothing staged for that root hash", func(t *testing.T) {
+		fs3, base, staged := setup(t)
+		_, err := base.WithPendingEntries(t.Context(), fs3, prefix, tlog.Tree{N: staged.N, Hash: treeOf(base).Hash})
+		if err == nil {
+			t.Error("WithPendingEntries with nothing staged: got nil, want error")
+		}
+	})
+
+	for _, layer := range []string{"entries", "pubkeys"} {
+		t.Run("missing second "+layer+" tile", func(t *testing.T) {
+			fs3, base, staged := setup(t)
+			key := pendingDir(prefix, staged) + fmt.Sprintf("tile/%s/001.p/%d", layer, newTreeSize-256)
+			_, ok := fs3.Objects[key]
+			if !ok {
+				t.Fatalf("test assumptions failed: no staged object at %q", key)
+			}
+			delete(fs3.Objects, key)
+			_, err := base.WithPendingEntries(t.Context(), fs3, prefix, staged)
+			if err == nil {
+				t.Errorf("WithPendingEntries with a staged %s tile missing: got nil, want error", layer)
+			}
+		})
+	}
+
+	t.Run("staged entries don't hash to the expected root", func(t *testing.T) {
+		fs3, base, staged := setup(t)
+		// Stage a second candidate of the same size with different entries,
+		// then put its tiles where the first candidate's tiles should be.
+		other := treeOf(stageCandidate(t, base, fs3, newTreeSize, 1000, prefix))
+		if other == staged {
+			t.Fatal("test assumptions failed: candidates with different entries have the same tree")
+		}
+		replaced := 0
+		for key, obj := range fs3.Objects {
+			suffix, ok := strings.CutPrefix(key, pendingDir(prefix, other))
+			if !ok {
+				continue
+			}
+			fs3.Objects[pendingDir(prefix, staged)+suffix] = obj
+			replaced++
+		}
+		if replaced == 0 {
+			t.Fatal("test assumptions failed: no staged objects found to replace")
+		}
+
+		_, err := base.WithPendingEntries(t.Context(), fs3, prefix, staged)
+		if err == nil || !strings.Contains(err.Error(), "root hash") {
+			t.Errorf("WithPendingEntries over altered staged tiles: got %v, want a root hash error", err)
+		}
+	})
+
+	t.Run("staged entry tile has too few entries", func(t *testing.T) {
+		fs3, base, staged := setup(t)
+		// Put a narrower tile's contents where the wider tile should be.
+		narrower := treeOf(stageCandidate(t, base, fs3, newTreeSize-1, 0, prefix))
+		from := pendingDir(prefix, narrower) + fmt.Sprintf("tile/entries/001.p/%d", newTreeSize-1-256)
+		to := pendingDir(prefix, staged) + fmt.Sprintf("tile/entries/001.p/%d", newTreeSize-256)
+		obj, ok := fs3.Objects[from]
+		if !ok {
+			t.Fatalf("test assumptions failed: no staged object at %q", from)
+		}
+		fs3.Objects[to] = obj
+
+		_, err := base.WithPendingEntries(t.Context(), fs3, prefix, staged)
+		if err == nil {
+			t.Error("WithPendingEntries with a short staged entry tile: got nil, want error")
+		}
+	})
+
+	t.Run("staged entry tile has too many entries", func(t *testing.T) {
+		fs3, base, staged := setup(t)
+		wider := treeOf(stageCandidate(t, base, fs3, newTreeSize+1, 0, prefix))
+		from := pendingDir(prefix, wider) + fmt.Sprintf("tile/entries/001.p/%d", newTreeSize+1-256)
+		to := pendingDir(prefix, staged) + fmt.Sprintf("tile/entries/001.p/%d", newTreeSize-256)
+		obj, ok := fs3.Objects[from]
+		if !ok {
+			t.Fatalf("test assumptions failed: no staged object at %q", from)
+		}
+		fs3.Objects[to] = obj
+
+		_, err := base.WithPendingEntries(t.Context(), fs3, prefix, staged)
+		if err == nil || !strings.Contains(err.Error(), "leftover") {
+			t.Errorf("WithPendingEntries with a long staged entry tile: got %v, want a leftover bytes error", err)
+		}
+	})
+}

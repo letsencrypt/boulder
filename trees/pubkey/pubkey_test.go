@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 
 	"golang.org/x/crypto/cryptobyte"
@@ -299,5 +300,45 @@ func TestPubkeyBundleReaderMalformed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBundleReaderSkip(t *testing.T) {
+	// Each call to testBundle generates a fresh key, so the three pubkeys differ.
+	first, second, third := testBundle(), testBundle(), testBundle()
+	input := slices.Concat(first, second, third)
+
+	br := NewBundleReader(input)
+	// Zero and negative skips do nothing.
+	br.Skip(0)
+	br.Skip(-1)
+	br.Skip(2)
+	if br.Empty() {
+		t.Fatal("after skipping 2 of 3 pubkeys: Empty() = true, want false")
+	}
+	_, pubkeyBytes, err := br.ReadPubkey()
+	if err != nil {
+		t.Fatalf("reading the third pubkey after skipping 2: %s", err)
+	}
+	// The returned bytes are the pubkey without its two-byte length prefix.
+	if !bytes.Equal(pubkeyBytes, third[2:]) {
+		t.Errorf("pubkey after skipping 2: got %x, want %x", pubkeyBytes, third[2:])
+	}
+	if !br.Empty() {
+		t.Error("after reading the last pubkey: Empty() = false, want true")
+	}
+
+	// Skipping past the end, or over a malformed pubkey, is reported by the
+	// next read, and is not mistaken for a clean end of the bundle.
+	for name, in := range map[string][]byte{
+		"past the end":     input,
+		"malformed pubkey": append(slices.Clone(first), 0xFF),
+	} {
+		br = NewBundleReader(in)
+		br.Skip(4)
+		_, _, err = br.ReadPubkey()
+		if err == nil || errors.Is(err, io.EOF) {
+			t.Errorf("ReadPubkey after skipping %s: got %v, want a non-EOF error", name, err)
+		}
 	}
 }

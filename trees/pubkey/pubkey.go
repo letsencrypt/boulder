@@ -134,12 +134,13 @@ func unmarshalMTCPK(input []byte) (*MTCPublicKey, error) {
 // BundleReader reads records of MTCPubkey from the underlying buffer in the
 // pubkey bundle format.
 type BundleReader struct {
+	err    error
 	reader cryptobyte.String
 }
 
 // NewBundleReader returns a new BundleReader.
 func NewBundleReader(buf []byte) *BundleReader {
-	return &BundleReader{cryptobyte.String(buf)}
+	return &BundleReader{nil, cryptobyte.String(buf)}
 }
 
 // ReadPubkey reads the bytes of a single pubkey.
@@ -149,12 +150,15 @@ func NewBundleReader(buf []byte) *BundleReader {
 //
 // Returns MTCPubkey{}, nil, io.EOF when there is no more to read.
 func (br *BundleReader) ReadPubkey() (*MTCPublicKey, []byte, error) {
+	if br.err != nil {
+		return nil, nil, br.err
+	}
 	if br.reader.Empty() {
 		return nil, nil, io.EOF
 	}
 	var body cryptobyte.String
 	if !br.reader.ReadUint16LengthPrefixed(&body) {
-		return nil, nil, fmt.Errorf("malformed length")
+		return nil, nil, fmt.Errorf("malformed bundle")
 	}
 
 	mtcpk, err := unmarshalMTCPK(body)
@@ -163,4 +167,22 @@ func (br *BundleReader) ReadPubkey() (*MTCPublicKey, []byte, error) {
 	}
 
 	return mtcpk, body, nil
+}
+
+// Empty reports whether the BundleReader is empty.
+func (br *BundleReader) Empty() bool {
+	return br.reader.Empty()
+}
+
+// Skip skips over n pubkeys. Negative numbers or zero skip nothing.
+//
+// Malformed bundle errors are deferred until ReadPubkey().
+func (br *BundleReader) Skip(n int) {
+	for range n {
+		var body cryptobyte.String
+		if !br.reader.ReadUint16LengthPrefixed(&body) {
+			br.err = fmt.Errorf("malformed bundle")
+			return
+		}
+	}
 }
