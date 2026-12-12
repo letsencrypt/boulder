@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/cryptobyte"
@@ -132,59 +133,65 @@ func testPublisher(t *testing.T, key *mldsa.PrivateKey, checkpoints *fakeCheckpo
 	return p
 }
 
-// publishTo runs a checkpoint pass with every mirror but mirror busy.
+// publishTo runs publishCheckpoint, then submits the checkpoint it sent to
+// mirror and discards the ones it sent to the other mirrors, as if only
+// mirror's checkpointWorker were running.
 func publishTo(t *testing.T, p *mtpublisher, mirror *publisherMirror) error {
 	t.Helper()
-	for _, other := range p.mirrors {
-		if other != mirror {
-			other.submitting.Store(true)
-		}
-	}
-	err := runPass(t, p, p.publishCheckpoint)
-	for _, other := range p.mirrors {
-		if other != mirror {
-			other.submitting.Store(false)
-		}
-	}
-	return err
-}
-
-// cosignWith runs a subtree pass with every mirror but mirror busy.
-func cosignWith(t *testing.T, p *mtpublisher, mirror *publisherMirror) error {
-	t.Helper()
-	for _, other := range p.mirrors {
-		if other != mirror {
-			other.signing.Store(true)
-		}
-	}
-	err := runPass(t, p, p.cosignSubtrees)
-	for _, other := range p.mirrors {
-		if other != mirror {
-			other.signing.Store(false)
-		}
-	}
-	return err
-}
-
-// runPass runs pass, waits for its goroutines, and returns the error it
-// returned or the first one logged.
-func runPass(t *testing.T, p *mtpublisher, pass func(context.Context) error) error {
-	t.Helper()
-	log, ok := p.log.(*blog.Mock)
-	if !ok {
-		t.Fatalf("publisher logger is %T, want *blog.Mock", p.log)
-	}
-	log.Clear()
-	err := pass(t.Context())
-	p.wg.Wait()
+	err := p.publishCheckpoint(t.Context())
 	if err != nil {
 		return err
 	}
-	failed := log.GetAllMatching("Publish failed")
-	if len(failed) > 0 {
-		return errors.New(failed[0])
+	for _, other := range p.mirrors {
+		if other == mirror {
+			continue
+		}
+		select {
+		case <-other.nextCheckpoint:
+		default:
+		}
 	}
-	return nil
+	if len(mirror.nextCheckpoint) != 1 {
+		t.Fatalf("p.publishCheckpoint() sent mirror %s %d checkpoints, want 1", mirror.ID(), len(mirror.nextCheckpoint))
+	}
+	work := <-mirror.nextCheckpoint
+	return p.submitCheckpoint(t.Context(), mirror, work.latest, work.cp, work.signedNote)
+}
+
+// waitForSubtrees starts a goroutine that waits for one batch on mirror's
+// nextSubtrees, standing in for its subtreeWorker, until ctx is canceled. The
+// returned channel holds the batch, if one was received. The caller must call
+// synctest.Wait before cosignSubtrees sends.
+func waitForSubtrees(ctx context.Context, mirror *publisherMirror) chan []*treedb.SubtreeModel {
+	received := make(chan []*treedb.SubtreeModel, 1)
+	go func() {
+		select {
+		case subtrees := <-mirror.nextSubtrees:
+			received <- subtrees
+		case <-ctx.Done():
+		}
+	}()
+	return received
+}
+
+// cosignWith runs cosignSubtrees, then has mirror sign the batch it was sent,
+// if any, as if only mirror's subtreeWorker were running. It must be called
+// inside synctest.Test.
+func cosignWith(t *testing.T, p *mtpublisher, mirror *publisherMirror) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	received := waitForSubtrees(ctx, mirror)
+	synctest.Wait()
+	err := p.cosignSubtrees(t.Context())
+	if err != nil {
+		return err
+	}
+	synctest.Wait()
+	if len(received) == 0 {
+		return nil
+	}
+	return p.signSubtrees(t.Context(), mirror, <-received)
 }
 
 // testCAKey returns a deterministic ML-DSA-44 key standing in for the mtca's
@@ -319,113 +326,146 @@ func refusingMirror(t *testing.T, key *mldsa.PrivateKey) *mtpublishertest.TestMi
 // that the first cosignature returned is the one stored, and that one mirror
 // refusing the checkpoint does not hold back the others.
 func TestPublishMultipleMirrors(t *testing.T) {
-	key := testKey(t)
-	latest, subtree := testCheckpoint(t)
-	checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
-	second := testMirrorWithID(t, "32473.10", key)
-	p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), second}, nil, blog.NewMock())
-	if err != nil {
-		t.Fatalf("New: %s", err)
-	}
-
-	first := p.mirrors[0]
-	for _, m := range p.mirrors {
-		err = publishTo(t, p, m)
+	synctest.Test(t, func(t *testing.T) {
+		key := testKey(t)
+		latest, subtree := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
+		second := testMirrorWithID(t, "32473.10", key)
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), second}, nil, blog.NewMock())
 		if err != nil {
-			t.Fatalf("publishTo() to mirror %s: %s", m.ID(), err)
+			t.Fatalf("New: %s", err)
 		}
-	}
-	if latest.MirrorID == nil || *latest.MirrorID != mirrorID {
-		t.Errorf("stored mirrorID = %v, want the first mirror %q", latest.MirrorID, mirrorID)
-	}
-	mirrored, _, err := second.LatestCheckpoint(t.Context(), testLogID.Origin())
-	if err != nil {
-		t.Fatalf("second mirror did not receive the checkpoint: %s", err)
-	}
-	if mirrored.Tree.N != 512 {
-		t.Errorf("second mirror is at size %d, want 512", mirrored.Tree.N)
-	}
 
-	for _, m := range p.mirrors {
-		err = cosignWith(t, p, m)
-		if err != nil {
-			t.Fatalf("cosignWith() with mirror %s: %s", m.ID(), err)
+		first := p.mirrors[0]
+		for _, m := range p.mirrors {
+			err = publishTo(t, p, m)
+			if err != nil {
+				t.Fatalf("publishTo() to mirror %s: %s", m.ID(), err)
+			}
 		}
-	}
-	if subtree.MirrorID == nil || *subtree.MirrorID != mirrorID {
-		t.Errorf("subtree mirrorID = %v, want the first mirror %q", subtree.MirrorID, mirrorID)
-	}
-
-	// Both mirrors now refuse the checkpoint, so another pass succeeds only
-	// if it skips the checkpoint it already completed.
-	for _, m := range p.mirrors {
-		m.Mirror = refusingMirror(t, key)
-	}
-	for i, m := range p.mirrors {
-		err = publishTo(t, p, m)
-		if err != nil {
-			t.Fatalf("publishTo() to mirror %d again: %s", i, err)
+		if latest.MirrorID == nil || *latest.MirrorID != mirrorID {
+			t.Errorf("stored mirrorID = %v, want the first mirror %q", latest.MirrorID, mirrorID)
 		}
-	}
-	p.mirrors[1].Mirror = second
-
-	// The first mirror still refuses the next checkpoint, and the second
-	// cosigns it.
-	next := testCheckpointAt(t, 2, 1024, time.Unix(123456789, 0))
-	checkpoints.latest = next
-	err = publishTo(t, p, first)
-	if err == nil {
-		t.Error("publish to a mirror refusing the checkpoint = nil error, want error")
-	}
-	err = publishTo(t, p, p.mirrors[1])
-	if err != nil {
-		t.Fatalf("publishTo() to the second mirror: %s", err)
-	}
-	if next.MirrorID == nil || *next.MirrorID != "32473.10" {
-		t.Errorf("stored mirrorID = %v, want the second mirror %q", next.MirrorID, "32473.10")
-	}
-}
-
-// TestPassesStartEveryMirror checks that one pass submits the latest
-// checkpoint to every mirror and has a cosigner mirror sign the subtree.
-func TestPassesStartEveryMirror(t *testing.T) {
-	key := testKey(t)
-	latest, subtree := testCheckpoint(t)
-	checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
-	p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), testMirrorWithID(t, "32473.10", key)}, []Mirror{testMirrorWithID(t, "32473.11", key)}, blog.NewMock())
-	if err != nil {
-		t.Fatalf("New: %s", err)
-	}
-
-	err = p.publishCheckpoint(t.Context())
-	if err != nil {
-		t.Fatalf("p.publishCheckpoint(): %s", err)
-	}
-	p.wg.Wait()
-	if !latest.Mirrored() {
-		t.Error("latest checkpoint was not cosigned")
-	}
-	for _, m := range p.mirrors {
-		mirrored, _, err := m.LatestCheckpoint(t.Context(), testLogID.Origin())
+		mirrored, _, err := second.LatestCheckpoint(t.Context(), testLogID.Origin())
 		if err != nil {
-			t.Fatalf("mirror %s did not receive the checkpoint: %s", m.ID(), err)
+			t.Fatalf("second mirror did not receive the checkpoint: %s", err)
 		}
 		if mirrored.Tree.N != 512 {
-			t.Errorf("mirror %s is at size %d, want 512", m.ID(), mirrored.Tree.N)
+			t.Errorf("second mirror is at size %d, want 512", mirrored.Tree.N)
 		}
-	}
 
-	err = p.cosignSubtrees(t.Context())
-	if err != nil {
-		t.Fatalf("p.cosignSubtrees(): %s", err)
-	}
-	p.wg.Wait()
-	if !subtree.Mirrored() {
-		t.Fatal("subtree was not cosigned")
-	}
-	if *subtree.MirrorID == "32473.11" {
-		t.Error("submit-only mirror's subtree signature was stored")
-	}
+		for _, m := range p.mirrors {
+			err = cosignWith(t, p, m)
+			if err != nil {
+				t.Fatalf("cosignWith() with mirror %s: %s", m.ID(), err)
+			}
+		}
+		if subtree.MirrorID == nil || *subtree.MirrorID != mirrorID {
+			t.Errorf("subtree mirrorID = %v, want the first mirror %q", subtree.MirrorID, mirrorID)
+		}
+
+		// Both mirrors now refuse the checkpoint, so another pass succeeds only
+		// if it skips the checkpoint it already completed.
+		for _, m := range p.mirrors {
+			m.Mirror = refusingMirror(t, key)
+		}
+		for i, m := range p.mirrors {
+			err = publishTo(t, p, m)
+			if err != nil {
+				t.Fatalf("publishTo() to mirror %d again: %s", i, err)
+			}
+		}
+		p.mirrors[1].Mirror = second
+
+		// The first mirror still refuses the next checkpoint, and the second
+		// cosigns it.
+		next := testCheckpointAt(t, 2, 1024, time.Unix(123456789, 0))
+		checkpoints.latest = next
+		err = publishTo(t, p, first)
+		if err == nil {
+			t.Error("publish to a mirror refusing the checkpoint = nil error, want error")
+		}
+		err = publishTo(t, p, p.mirrors[1])
+		if err != nil {
+			t.Fatalf("publishTo() to the second mirror: %s", err)
+		}
+		if next.MirrorID == nil || *next.MirrorID != "32473.10" {
+			t.Errorf("stored mirrorID = %v, want the second mirror %q", next.MirrorID, "32473.10")
+		}
+	})
+}
+
+// TestSendToEveryMirror checks that one tick sends the latest checkpoint to
+// every mirror and the unsigned subtrees to the cosigner mirrors only.
+func TestSendToEveryMirror(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := testKey(t)
+		latest, subtree := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), testMirrorWithID(t, "32473.10", key)}, []Mirror{testMirrorWithID(t, "32473.11", key)}, blog.NewMock())
+		if err != nil {
+			t.Fatalf("New: %s", err)
+		}
+		// A submit-only mirror has no nextSubtrees channel. Give it one so that a
+		// batch wrongly sent to it is counted below.
+		p.mirrors[2].nextSubtrees = make(chan []*treedb.SubtreeModel)
+
+		err = p.publishCheckpoint(t.Context())
+		if err != nil {
+			t.Fatalf("p.publishCheckpoint(): %s", err)
+		}
+		for _, m := range p.mirrors {
+			if len(m.nextCheckpoint) != 1 {
+				t.Fatalf("mirror %s was sent %d checkpoints, want 1", m.ID(), len(m.nextCheckpoint))
+			}
+			work := <-m.nextCheckpoint
+			err = p.submitCheckpoint(t.Context(), m, work.latest, work.cp, work.signedNote)
+			if err != nil {
+				t.Fatalf("p.submitCheckpoint() to mirror %s: %s", m.ID(), err)
+			}
+			mirrored, _, err := m.LatestCheckpoint(t.Context(), testLogID.Origin())
+			if err != nil {
+				t.Fatalf("mirror %s did not receive the checkpoint: %s", m.ID(), err)
+			}
+			if mirrored.Tree.N != 512 {
+				t.Errorf("mirror %s is at size %d, want 512", m.ID(), mirrored.Tree.N)
+			}
+		}
+		if !latest.Mirrored() {
+			t.Error("latest checkpoint was not cosigned")
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var received []chan []*treedb.SubtreeModel
+		for _, m := range p.mirrors {
+			received = append(received, waitForSubtrees(ctx, m))
+		}
+		synctest.Wait()
+		err = p.cosignSubtrees(t.Context())
+		if err != nil {
+			t.Fatalf("p.cosignSubtrees(): %s", err)
+		}
+		synctest.Wait()
+		for i, m := range p.mirrors {
+			if !m.cosigner {
+				if len(received[i]) != 0 {
+					t.Errorf("submit-only mirror %s was sent %d batches of subtrees, want 0", m.ID(), len(received[i]))
+				}
+				continue
+			}
+			if len(received[i]) != 1 {
+				t.Fatalf("mirror %s was sent %d batches of subtrees, want 1", m.ID(), len(received[i]))
+			}
+			err = p.signSubtrees(t.Context(), m, <-received[i])
+			if err != nil {
+				t.Fatalf("p.signSubtrees() with mirror %s: %s", m.ID(), err)
+			}
+		}
+		if !subtree.Mirrored() {
+			t.Error("subtree was not cosigned")
+		}
+	})
 }
 
 // blockingMirror counts the checkpoints submitted to a TestMirror and holds
@@ -442,41 +482,199 @@ func (m *blockingMirror) SubmitCheckpoint(ctx context.Context, cp *checkpoint.Ch
 	return m.TestMirror.SubmitCheckpoint(ctx, cp, signedNote)
 }
 
-// TestPublishSkipsBusyMirror checks that a pass does not submit to a mirror
-// that an earlier pass is still submitting to, and does once it is done.
-func TestPublishSkipsBusyMirror(t *testing.T) {
-	latest, _ := testCheckpoint(t)
-	checkpoints := &fakeCheckpointDB{latest: latest}
-	mirror := &blockingMirror{TestMirror: testMirror(t, testKey(t)), release: make(chan struct{})}
-	p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, blog.NewMock())
-	if err != nil {
-		t.Fatalf("New: %s", err)
-	}
+// blockingSubtreeMirror counts the subtrees a TestMirror is asked to sign and
+// holds each request until release is closed.
+type blockingSubtreeMirror struct {
+	*mtpublishertest.TestMirror
+	requested atomic.Int64
+	release   chan struct{}
+}
 
-	for range 2 {
-		err = p.publishCheckpoint(t.Context())
+func (m *blockingSubtreeMirror) CosignSubtree(ctx context.Context, mirrored *checkpoint.Checkpoint, mirrorLine []byte, start, end int64, subtreeHash tlog.Hash) ([]byte, error) {
+	m.requested.Add(1)
+	<-m.release
+	return m.TestMirror.CosignSubtree(ctx, mirrored, mirrorLine, start, end, subtreeHash)
+}
+
+// TestBusyMirrorSignsSubtreeOnce checks that a subtreeWorker does not
+// ask its mirror to sign a subtree again when a tick read the subtree a second
+// time while the worker was still signing it.
+func TestBusyMirrorSignsSubtreeOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		latest, subtree := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
+		mirror := &blockingSubtreeMirror{TestMirror: testMirror(t, testKey(t)), release: make(chan struct{})}
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, blog.NewMock())
+		if err != nil {
+			t.Fatalf("New: %s", err)
+		}
+		err = publishTo(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("publishTo(): %s", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go p.subtreeWorker(ctx, p.mirrors[0])
+		synctest.Wait()
+
+		// The worker receives the subtree and blocks having the mirror sign
+		// it.
+		err = p.cosignSubtrees(ctx)
+		if err != nil {
+			t.Fatalf("p.cosignSubtrees(): %s", err)
+		}
+		synctest.Wait()
+
+		err = p.cosignSubtrees(ctx)
+		if err != nil {
+			t.Fatalf("p.cosignSubtrees() while the worker is busy: %s", err)
+		}
+
+		close(mirror.release)
+		synctest.Wait()
+		if !subtree.Mirrored() {
+			t.Error("subtree was not cosigned")
+		}
+		if mirror.requested.Load() != 1 {
+			t.Errorf("mirror was asked to sign %d subtrees, want 1", mirror.requested.Load())
+		}
+	})
+}
+
+// TestBusyMirrorTakesLatestCheckpoint checks that a mirror whose
+// checkpointWorker is still submitting a checkpoint is not submitted to again
+// until it is done, and that the worker then receives the latest checkpoint
+// and not one a later tick replaced.
+func TestBusyMirrorTakesLatestCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := testKey(t)
+		latest, _ := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest}
+		mirror := &blockingMirror{TestMirror: testMirrorWithID(t, "32473.10", key), release: make(chan struct{})}
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key)}, []Mirror{mirror}, blog.NewMock())
+		if err != nil {
+			t.Fatalf("New: %s", err)
+		}
+
+		// Only the submit-only mirror has a worker, so nothing is stored.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go p.checkpointWorker(ctx, p.mirrors[1])
+
+		// The worker receives the first checkpoint and blocks submitting it.
+		err = p.publishCheckpoint(ctx)
 		if err != nil {
 			t.Fatalf("p.publishCheckpoint(): %s", err)
 		}
-	}
-	close(mirror.release)
-	p.wg.Wait()
-	if mirror.submitted.Load() != 1 {
-		t.Errorf("mirror was submitted to %d times, want once", mirror.submitted.Load())
-	}
-	if !latest.Mirrored() {
-		t.Error("latest checkpoint was not cosigned")
-	}
+		synctest.Wait()
 
-	checkpoints.latest = testCheckpointAt(t, 2, 1024, time.Unix(123456789, 0))
-	err = p.publishCheckpoint(t.Context())
-	if err != nil {
-		t.Fatalf("p.publishCheckpoint() once the mirror is idle: %s", err)
+		for _, next := range []*treedb.CheckpointModel{
+			testCheckpointAt(t, 2, 1024, time.Unix(123456789, 0)),
+			testCheckpointAt(t, 3, 2048, time.Unix(123456789, 0)),
+		} {
+			checkpoints.latest = next
+			err = p.publishCheckpoint(ctx)
+			if err != nil {
+				t.Fatalf("p.publishCheckpoint() of checkpoint %d while the worker is busy: %s", next.ID, err)
+			}
+		}
+		synctest.Wait()
+		if mirror.submitted.Load() != 1 {
+			t.Errorf("mirror was submitted to %d times while busy, want once", mirror.submitted.Load())
+		}
+
+		// Once the worker is done it receives the latest checkpoint without
+		// another tick.
+		close(mirror.release)
+		synctest.Wait()
+		if mirror.submitted.Load() != 2 {
+			t.Errorf("mirror was submitted to %d times, want 2", mirror.submitted.Load())
+		}
+		mirrored, _, err := mirror.LatestCheckpoint(ctx, testLogID.Origin())
+		if err != nil {
+			t.Fatalf("mirror did not receive a checkpoint: %s", err)
+		}
+		if mirrored.Tree.N != 2048 {
+			t.Errorf("mirror is at size %d, want 2048", mirrored.Tree.N)
+		}
+	})
+}
+
+// failOnceMirror fails the first checkpoint submitted to a TestMirror.
+type failOnceMirror struct {
+	*mtpublishertest.TestMirror
+	failed atomic.Bool
+}
+
+func (m *failOnceMirror) SubmitCheckpoint(ctx context.Context, cp *checkpoint.Checkpoint, signedNote []byte) ([]byte, error) {
+	if m.failed.CompareAndSwap(false, true) {
+		return nil, errors.New("mirror is away")
 	}
-	p.wg.Wait()
-	if mirror.submitted.Load() != 2 {
-		t.Errorf("mirror was submitted to %d times, want 2", mirror.submitted.Load())
-	}
+	return m.TestMirror.SubmitCheckpoint(ctx, cp, signedNote)
+}
+
+// TestStart checks that Start submits the latest checkpoint to every mirror
+// and has the cosigner mirror sign the subtrees, that a mirror whose
+// checkpoint or subtrees failed is tried again on a later tick, and that Start
+// returns once ctx is canceled.
+func TestStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := testKey(t)
+		latest, subtree := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
+		cosigner := &failOnceMirror{TestMirror: testMirror(t, key)}
+		submitOnly := testMirrorWithID(t, "32473.11", key)
+		log := blog.NewMock()
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{cosigner}, []Mirror{submitOnly}, log)
+		if err != nil {
+			t.Fatalf("New: %s", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			p.Start(ctx)
+			close(done)
+		}()
+
+		// The cosigner mirror fails the first checkpoint, so it has no
+		// checkpoint yet and signing the subtree fails too.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		for _, operation := range []string{"Publishing checkpoint", "Cosigning subtrees"} {
+			failed := log.GetAllMatching("Publish failed.*" + operation)
+			if len(failed) != 1 || !strings.Contains(failed[0], mirrorID) {
+				t.Errorf("%q failures logged = %q, want one for mirror %s", operation, failed, mirrorID)
+			}
+		}
+		mirrored, _, err := submitOnly.LatestCheckpoint(ctx, testLogID.Origin())
+		if err != nil {
+			t.Fatalf("submit-only mirror did not receive the checkpoint: %s", err)
+		}
+		if mirrored.Tree.N != 512 {
+			t.Errorf("submit-only mirror is at size %d, want 512", mirrored.Tree.N)
+		}
+
+		// The second pass submits the checkpoint again. The third has the
+		// cosigner mirror sign the subtree, if the second did not.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if latest.MirrorID == nil || *latest.MirrorID != mirrorID {
+			t.Errorf("checkpoint mirrorID = %v, want %q", latest.MirrorID, mirrorID)
+		}
+		if subtree.MirrorID == nil || *subtree.MirrorID != mirrorID {
+			t.Errorf("subtree mirrorID = %v, want %q", subtree.MirrorID, mirrorID)
+		}
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("Start did not return after ctx was canceled")
+		}
+	})
 }
 
 // racingMirror cosigns like TestMirror, but another mirror's cosignature lands
@@ -507,264 +705,278 @@ func (m *racingMirror) CosignSubtree(ctx context.Context, mirrored *checkpoint.C
 // mirror while this one was cosigning is kept, and that losing the race is not
 // an error.
 func TestPublishAlreadyCosigned(t *testing.T) {
-	key := testKey(t)
-	latest, subtree := testCheckpoint(t)
-	checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
-	mirror := &racingMirror{testMirror(t, key), checkpoints}
-	p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, blog.NewMock())
-	if err != nil {
-		t.Fatalf("New: %s", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		key := testKey(t)
+		latest, subtree := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
+		mirror := &racingMirror{testMirror(t, key), checkpoints}
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, blog.NewMock())
+		if err != nil {
+			t.Fatalf("New: %s", err)
+		}
 
-	err = publishTo(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("publishTo(): %s", err)
-	}
-	if *latest.MirrorID != "32473.10" || string(latest.MirrorSignature) != "other mirror's cosignature" {
-		t.Errorf("stored cosignature is by %s, want the other mirror's kept", *latest.MirrorID)
-	}
-	_, _, err = mirror.LatestCheckpoint(t.Context(), testLogID.Origin())
-	if err != nil {
-		t.Errorf("mirror did not receive the checkpoint: %s", err)
-	}
+		err = publishTo(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("publishTo(): %s", err)
+		}
+		if *latest.MirrorID != "32473.10" || string(latest.MirrorSignature) != "other mirror's cosignature" {
+			t.Errorf("stored cosignature is by %s, want the other mirror's kept", *latest.MirrorID)
+		}
+		_, _, err = mirror.LatestCheckpoint(t.Context(), testLogID.Origin())
+		if err != nil {
+			t.Errorf("mirror did not receive the checkpoint: %s", err)
+		}
 
-	err = cosignWith(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("cosignWith(): %s", err)
-	}
-	if *subtree.MirrorID != "32473.10" || string(subtree.MirrorSignature) != "other mirror's signature" {
-		t.Errorf("stored subtree signature is by %s, want the other mirror's kept", *subtree.MirrorID)
-	}
+		err = cosignWith(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("cosignWith(): %s", err)
+		}
+		if *subtree.MirrorID != "32473.10" || string(subtree.MirrorSignature) != "other mirror's signature" {
+			t.Errorf("stored subtree signature is by %s, want the other mirror's kept", *subtree.MirrorID)
+		}
+	})
 }
 
 // TestPublishSubmitOnly checks that a submit-only mirror receives each
 // checkpoint but that its cosignature is never stored.
 func TestPublishSubmitOnly(t *testing.T) {
-	key := testKey(t)
-	latest, subtree := testCheckpoint(t)
-	checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
-	submitOnly := testMirrorWithID(t, "32473.10", key)
-	p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{refusingMirror(t, key)}, []Mirror{submitOnly}, blog.NewMock())
-	if err != nil {
-		t.Fatalf("New: %s", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		key := testKey(t)
+		latest, subtree := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
+		submitOnly := testMirrorWithID(t, "32473.10", key)
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{refusingMirror(t, key)}, []Mirror{submitOnly}, blog.NewMock())
+		if err != nil {
+			t.Fatalf("New: %s", err)
+		}
+		// A submit-only mirror has no nextSubtrees channel. Give it one so that a
+		// batch wrongly sent to it is signed and stored below.
+		p.mirrors[1].nextSubtrees = make(chan []*treedb.SubtreeModel)
 
-	// The cosigning mirror refuses the checkpoint, so only the submit-only
-	// mirror cosigns it, and that cosignature is not stored.
-	err = publishTo(t, p, p.mirrors[0])
-	if err == nil {
-		t.Error("publish to the cosigning mirror refusing the checkpoint = nil error, want error")
-	}
-	err = publishTo(t, p, p.mirrors[1])
-	if err != nil {
-		t.Fatalf("publishTo() to the submit-only mirror: %s", err)
-	}
-	mirrored, _, err := submitOnly.LatestCheckpoint(t.Context(), testLogID.Origin())
-	if err != nil {
-		t.Fatalf("submit-only mirror did not receive the checkpoint: %s", err)
-	}
-	if mirrored.Tree.N != 512 {
-		t.Errorf("submit-only mirror is at size %d, want 512", mirrored.Tree.N)
-	}
-	if latest.MirrorID != nil || latest.MirrorSignature != nil {
-		t.Errorf("submit-only mirror's cosignature %q was stored", latest.MirrorSignature)
-	}
-	err = p.cosignSubtrees(t.Context())
-	if err != nil {
-		t.Fatalf("p.cosignSubtrees(): %s", err)
-	}
-	p.wg.Wait()
-	if subtree.Mirrored() {
-		t.Error("submit-only mirror's subtree signature was stored")
-	}
+		// The cosigning mirror refuses the checkpoint, so only the submit-only
+		// mirror cosigns it, and that cosignature is not stored.
+		err = publishTo(t, p, p.mirrors[0])
+		if err == nil {
+			t.Error("publish to the cosigning mirror refusing the checkpoint = nil error, want error")
+		}
+		err = publishTo(t, p, p.mirrors[1])
+		if err != nil {
+			t.Fatalf("publishTo() to the submit-only mirror: %s", err)
+		}
+		mirrored, _, err := submitOnly.LatestCheckpoint(t.Context(), testLogID.Origin())
+		if err != nil {
+			t.Fatalf("submit-only mirror did not receive the checkpoint: %s", err)
+		}
+		if mirrored.Tree.N != 512 {
+			t.Errorf("submit-only mirror is at size %d, want 512", mirrored.Tree.N)
+		}
+		if latest.MirrorID != nil || latest.MirrorSignature != nil {
+			t.Errorf("submit-only mirror's cosignature %q was stored", latest.MirrorSignature)
+		}
+		err = cosignWith(t, p, p.mirrors[1])
+		if err != nil {
+			t.Fatalf("cosignWith() with the submit-only mirror: %s", err)
+		}
+		if subtree.Mirrored() {
+			t.Error("submit-only mirror's subtree signature was stored")
+		}
 
-	// The submit-only mirror now refuses the checkpoint, so another pass
-	// succeeds only if it skips the checkpoint it already completed.
-	p.mirrors[1].Mirror = refusingMirror(t, key)
-	err = publishTo(t, p, p.mirrors[1])
-	if err != nil {
-		t.Fatalf("publishTo() to the submit-only mirror again: %s", err)
-	}
+		// The submit-only mirror now refuses the checkpoint, so another pass
+		// succeeds only if it skips the checkpoint it already completed.
+		p.mirrors[1].Mirror = refusingMirror(t, key)
+		err = publishTo(t, p, p.mirrors[1])
+		if err != nil {
+			t.Fatalf("publishTo() to the submit-only mirror again: %s", err)
+		}
+	})
 }
 
 func TestPublish(t *testing.T) {
-	key := testKey(t)
-	checkpoints := &fakeCheckpointDB{}
-	p := testPublisher(t, key, checkpoints)
+	synctest.Test(t, func(t *testing.T) {
+		key := testKey(t)
+		checkpoints := &fakeCheckpointDB{}
+		p := testPublisher(t, key, checkpoints)
 
-	// A pass over a log that is not initialized is a no-op.
-	err := p.publishCheckpoint(t.Context())
-	if err != nil {
-		t.Fatalf("p.publishCheckpoint() on a log that is not initialized: %s", err)
-	}
+		// A pass over a log that is not initialized is a no-op.
+		err := p.publishCheckpoint(t.Context())
+		if err != nil {
+			t.Fatalf("p.publishCheckpoint() on a log that is not initialized: %s", err)
+		}
 
-	// The latest checkpoint, which we expect to be cosigned by p.Publish().
-	latest, subtree := testCheckpoint(t)
-	checkpoints.latest = latest
-	checkpoints.subtrees = []*treedb.SubtreeModel{subtree}
+		// The latest checkpoint, which we expect to be cosigned by p.Publish().
+		latest, subtree := testCheckpoint(t)
+		checkpoints.latest = latest
+		checkpoints.subtrees = []*treedb.SubtreeModel{subtree}
 
-	err = publishTo(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("publishTo(): %s", err)
-	}
-	err = cosignWith(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("cosignWith(): %s", err)
-	}
+		err = publishTo(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("publishTo(): %s", err)
+		}
+		err = cosignWith(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("cosignWith(): %s", err)
+		}
 
-	if latest.MirrorID == nil {
-		t.Fatal("latest checkpoint was not cosigned")
-	}
-	if *latest.MirrorID != mirrorID {
-		t.Errorf("mirrorID = %q, want %q", *latest.MirrorID, mirrorID)
-	}
+		if latest.MirrorID == nil {
+			t.Fatal("latest checkpoint was not cosigned")
+		}
+		if *latest.MirrorID != mirrorID {
+			t.Errorf("mirrorID = %q, want %q", *latest.MirrorID, mirrorID)
+		}
 
-	verifier, err := cosignature.NewVerifier(mirrorOID, key.PublicKey())
-	if err != nil {
-		t.Fatalf("NewVerifier: %s", err)
-	}
-	text := "oid/1.3.6.1.4.1." + mtcLogID + "\n512\n" + base64.StdEncoding.EncodeToString(make([]byte, 32)) + "\n"
-	_, _, err = checkpoint.Open([]byte(text+"\n"+string(latest.MirrorSignature)), verifier)
-	if err != nil {
-		t.Errorf("stored mirror cosignature does not verify against the checkpoint text: %s", err)
-	}
+		verifier, err := cosignature.NewVerifier(mirrorOID, key.PublicKey())
+		if err != nil {
+			t.Fatalf("NewVerifier: %s", err)
+		}
+		text := "oid/1.3.6.1.4.1." + mtcLogID + "\n512\n" + base64.StdEncoding.EncodeToString(make([]byte, 32)) + "\n"
+		_, _, err = checkpoint.Open([]byte(text+"\n"+string(latest.MirrorSignature)), verifier)
+		if err != nil {
+			t.Errorf("stored mirror cosignature does not verify against the checkpoint text: %s", err)
+		}
 
-	if subtree.MirrorID == nil {
-		t.Fatal("subtree was not cosigned")
-	}
-	if *subtree.MirrorID != mirrorID {
-		t.Errorf("subtree mirrorID = %q, want %q", *subtree.MirrorID, mirrorID)
-	}
-	if !verifier.VerifySubtreeSignature(testLogID.Origin(), 0, 512, tlog.Hash(subtree.SubtreeHash), subtree.MirrorSignature) {
-		t.Error("stored subtree signature does not verify")
-	}
+		if subtree.MirrorID == nil {
+			t.Fatal("subtree was not cosigned")
+		}
+		if *subtree.MirrorID != mirrorID {
+			t.Errorf("subtree mirrorID = %q, want %q", *subtree.MirrorID, mirrorID)
+		}
+		if !verifier.VerifySubtreeSignature(testLogID.Origin(), 0, 512, tlog.Hash(subtree.SubtreeHash), subtree.MirrorSignature) {
+			t.Error("stored subtree signature does not verify")
+		}
+	})
 }
 
 // TestPublishRejectsBadMTCASignature checks that a checkpoint or subtree whose
 // stored MTCA signature does not verify is neither submitted nor cosigned.
 func TestPublishRejectsBadMTCASignature(t *testing.T) {
-	latest, subtree := testCheckpoint(t)
-	checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
-	p := testPublisher(t, testKey(t), checkpoints)
-	err := publishTo(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("publishTo(): %s", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		latest, subtree := testCheckpoint(t)
+		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
+		p := testPublisher(t, testKey(t), checkpoints)
+		err := publishTo(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("publishTo(): %s", err)
+		}
 
-	// The next checkpoint carries a well-formed MTCA signature over the wrong
-	// tree size.
-	timestamp := time.Unix(123456789, 0)
-	next := testCheckpointAt(t, 2, 1024, timestamp)
-	next.MTCASignature = caSignatureLine(t, 999, timestamp)
-	checkpoints.latest = next
-	err = publishTo(t, p, p.mirrors[0])
-	if err == nil {
-		t.Error("publish with a bad MTCA signature = nil error, want error")
-	}
-	if next.MirrorID != nil || next.MirrorSignature != nil {
-		t.Error("cosignature was stored despite the MTCA signature failing verification")
-	}
+		// The next checkpoint carries a well-formed MTCA signature over the wrong
+		// tree size.
+		timestamp := time.Unix(123456789, 0)
+		next := testCheckpointAt(t, 2, 1024, timestamp)
+		next.MTCASignature = caSignatureLine(t, 999, timestamp)
+		checkpoints.latest = next
+		err = publishTo(t, p, p.mirrors[0])
+		if err == nil {
+			t.Error("publish with a bad MTCA signature = nil error, want error")
+		}
+		if next.MirrorID != nil || next.MirrorSignature != nil {
+			t.Error("cosignature was stored despite the MTCA signature failing verification")
+		}
 
-	// The rejected checkpoint does not hold back the subtrees the mirror's
-	// checkpoint includes.
-	err = cosignWith(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("cosignWith(): %s", err)
-	}
-	if !subtree.Mirrored() {
-		t.Error("subtree was not cosigned after the checkpoint was rejected")
-	}
+		// The rejected checkpoint does not hold back the subtrees the mirror's
+		// checkpoint includes.
+		err = cosignWith(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("cosignWith(): %s", err)
+		}
+		if !subtree.Mirrored() {
+			t.Error("subtree was not cosigned after the checkpoint was rejected")
+		}
 
-	latest, subtree = testCheckpoint(t)
-	subtree.MTCASignature = caSubtreeSignature(t, 999)
-	p = testPublisher(t, testKey(t), &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}})
-	err = publishTo(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("publishTo(): %s", err)
-	}
-	err = cosignWith(t, p, p.mirrors[0])
-	if err == nil {
-		t.Error("cosigning a subtree with a bad MTCA signature = nil error, want error")
-	}
-	if subtree.Mirrored() {
-		t.Error("subtree signature was stored despite the MTCA signature failing verification")
-	}
+		latest, subtree = testCheckpoint(t)
+		subtree.MTCASignature = caSubtreeSignature(t, 999)
+		p = testPublisher(t, testKey(t), &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}})
+		err = publishTo(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("publishTo(): %s", err)
+		}
+		err = cosignWith(t, p, p.mirrors[0])
+		if err == nil {
+			t.Error("cosigning a subtree with a bad MTCA signature = nil error, want error")
+		}
+		if subtree.Mirrored() {
+			t.Error("subtree signature was stored despite the MTCA signature failing verification")
+		}
+	})
 }
 
 // TestCosignSubtreesWithinMirrorCheckpoint checks that a pass signs every
 // subtree the mirror's checkpoint includes and leaves those beyond it for a
 // later pass.
 func TestCosignSubtreesWithinMirrorCheckpoint(t *testing.T) {
-	_, subtree := testCheckpoint(t)
-	subtrees := []*treedb.SubtreeModel{subtree}
-	for i, end := range []int64{256, 1024, 2048} {
-		subtrees = append(subtrees, &treedb.SubtreeModel{
-			ID:            subtree.ID + int64(i) + 1,
-			MTCLogID:      mtcLogID,
-			MTCASignature: caSubtreeSignature(t, end),
-			SubtreeEnd:    end,
-			SubtreeHash:   make([]byte, 32),
-		})
-	}
-	timestamp := time.Unix(123456789, 0)
-	checkpoints := &fakeCheckpointDB{latest: testCheckpointAt(t, 2, 1024, timestamp), subtrees: subtrees}
-	p := testPublisher(t, testKey(t), checkpoints)
-	err := publishTo(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("publishTo(): %s", err)
-	}
-
-	// The mirror is at 1024, so the pass signs [0, 1024), [0, 512), and
-	// [0, 256), and leaves [0, 2048).
-	err = cosignWith(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("cosignWith(): %s", err)
-	}
-	for _, s := range subtrees[:3] {
-		if !s.Mirrored() {
-			t.Errorf("subtree [0, %d) within the mirror's checkpoint was not cosigned", s.SubtreeEnd)
+	synctest.Test(t, func(t *testing.T) {
+		_, subtree := testCheckpoint(t)
+		subtrees := []*treedb.SubtreeModel{subtree}
+		for i, end := range []int64{256, 1024, 2048} {
+			subtrees = append(subtrees, &treedb.SubtreeModel{
+				ID:            subtree.ID + int64(i) + 1,
+				MTCLogID:      mtcLogID,
+				MTCASignature: caSubtreeSignature(t, end),
+				SubtreeEnd:    end,
+				SubtreeHash:   make([]byte, 32),
+			})
 		}
-	}
-	if subtrees[3].Mirrored() {
-		t.Error("subtree beyond the mirror's checkpoint was cosigned")
-	}
+		timestamp := time.Unix(123456789, 0)
+		checkpoints := &fakeCheckpointDB{latest: testCheckpointAt(t, 2, 1024, timestamp), subtrees: subtrees}
+		p := testPublisher(t, testKey(t), checkpoints)
+		err := publishTo(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("publishTo(): %s", err)
+		}
 
-	// Once the mirror is at 2048, the next pass signs [0, 2048).
-	checkpoints.latest = testCheckpointAt(t, 3, 2048, timestamp)
-	err = publishTo(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("publishTo(): %s", err)
-	}
-	err = cosignWith(t, p, p.mirrors[0])
-	if err != nil {
-		t.Fatalf("cosignWith(): %s", err)
-	}
-	if !subtrees[3].Mirrored() {
-		t.Error("subtree within the mirror's new checkpoint was not cosigned")
-	}
+		// The mirror is at 1024, so the pass signs [0, 1024), [0, 512), and
+		// [0, 256), and leaves [0, 2048).
+		err = cosignWith(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("cosignWith(): %s", err)
+		}
+		for _, s := range subtrees[:3] {
+			if !s.Mirrored() {
+				t.Errorf("subtree [0, %d) within the mirror's checkpoint was not cosigned", s.SubtreeEnd)
+			}
+		}
+		if subtrees[3].Mirrored() {
+			t.Error("subtree beyond the mirror's checkpoint was cosigned")
+		}
+
+		// Once the mirror is at 2048, the next pass signs [0, 2048).
+		checkpoints.latest = testCheckpointAt(t, 3, 2048, timestamp)
+		err = publishTo(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("publishTo(): %s", err)
+		}
+		err = cosignWith(t, p, p.mirrors[0])
+		if err != nil {
+			t.Fatalf("cosignWith(): %s", err)
+		}
+		if !subtrees[3].Mirrored() {
+			t.Error("subtree within the mirror's new checkpoint was not cosigned")
+		}
+	})
 }
 
 // TestPublishMirrorError checks that a failed cosigning stores nothing.
 func TestPublishMirrorError(t *testing.T) {
-	latest, subtree := testCheckpoint(t)
-	p := testPublisher(t, testKey(t), &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}})
-	p.mirrors[0].Mirror = refusingMirror(t, testKey(t))
+	synctest.Test(t, func(t *testing.T) {
+		latest, subtree := testCheckpoint(t)
+		p := testPublisher(t, testKey(t), &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}})
+		p.mirrors[0].Mirror = refusingMirror(t, testKey(t))
 
-	err := publishTo(t, p, p.mirrors[0])
-	if err == nil {
-		t.Error("publish with a mirror refusing the checkpoint = nil error, want error")
-	}
-	if latest.MirrorID != nil || latest.MirrorSignature != nil {
-		t.Error("cosignature was stored despite the mirror refusing the checkpoint")
-	}
+		err := publishTo(t, p, p.mirrors[0])
+		if err == nil {
+			t.Error("publish with a mirror refusing the checkpoint = nil error, want error")
+		}
+		if latest.MirrorID != nil || latest.MirrorSignature != nil {
+			t.Error("cosignature was stored despite the mirror refusing the checkpoint")
+		}
 
-	err = cosignWith(t, p, p.mirrors[0])
-	if err == nil {
-		t.Error("cosigning subtrees with a mirror refusing them = nil error, want error")
-	}
-	if subtree.Mirrored() {
-		t.Error("subtree signature was stored despite the mirror refusing it")
-	}
+		err = cosignWith(t, p, p.mirrors[0])
+		if err == nil {
+			t.Error("cosigning subtrees with a mirror refusing them = nil error, want error")
+		}
+		if subtree.Mirrored() {
+			t.Error("subtree signature was stored despite the mirror refusing it")
+		}
+	})
 }
 
 // TestPublishRetriesStore checks that a checkpoint whose cosignature could not
