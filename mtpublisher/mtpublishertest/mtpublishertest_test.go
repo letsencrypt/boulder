@@ -8,7 +8,6 @@ import (
 
 	"github.com/letsencrypt/boulder/core/reloid"
 	"github.com/letsencrypt/boulder/must"
-	"github.com/letsencrypt/boulder/privatekey"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
 )
@@ -18,7 +17,7 @@ const (
 	mirrorID = "32473.9"
 )
 
-// testMirror returns a TestMirror and the deterministic key it cosigns with.
+// testMirror returns a TestMirror and the fixed-seed key it cosigns with.
 func testMirror(t *testing.T) (*TestMirror, *mldsa.PrivateKey) {
 	t.Helper()
 	seed := make([]byte, 32)
@@ -29,7 +28,7 @@ func testMirror(t *testing.T) (*TestMirror, *mldsa.PrivateKey) {
 	if err != nil {
 		t.Fatalf("NewPrivateKey: %s", err)
 	}
-	mirror, err := NewTestMirror(mirrorID, "oid/1.3.6.1.4.1."+mtcLogID, privatekey.NewDeterministicSigner(key))
+	mirror, err := NewTestMirror(mirrorID, "oid/1.3.6.1.4.1."+mtcLogID, key)
 	if err != nil {
 		t.Fatalf("NewTestMirror: %s", err)
 	}

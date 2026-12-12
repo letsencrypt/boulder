@@ -12,11 +12,14 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +40,6 @@ import (
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
 	"github.com/letsencrypt/boulder/mtpublisher/mtpublishertest"
 	"github.com/letsencrypt/boulder/must"
-	"github.com/letsencrypt/boulder/privatekey"
 	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
@@ -48,16 +50,38 @@ import (
 	"github.com/letsencrypt/boulder/trees/treedb"
 )
 
+const testCAID = "44947.4.1"
+
 const logNumber = 3
 
 const testTimeUnix = 888888888
 
 // setup returns a working mtca, its fake tile storage, and a cleanup
 // function, or an error.
-func setup() (*mtca, *bs3test.FakeS3, error) {
+func setup(t *testing.T) (*mtca, *bs3test.FakeS3, error) {
 	clk := clock.NewFake()
 
 	clk.Set(time.Unix(testTimeUnix, 0))
+
+	ca, err := test.ThrowAwayMTCA(testCAID)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(ca.Key)
+	if err != nil {
+		return nil, nil, err
+	}
+	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "mtca.privkey.pem")
+	err = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600)
+	if err != nil {
+		return nil, nil, err
+	}
+	certFile := filepath.Join(dir, "mtca.cert.pem")
+	err = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Cert.Raw}), 0600)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	issuer, err := issuance.LoadIssuer(issuance.IssuerConfig{
 		Profiles:   []string{"some profile"},
@@ -65,8 +89,8 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 		CRLURLBase: "http://ignored.letsencrypt.org/",
 		CRLShards:  1,
 		Location: issuance.IssuerLoc{
-			File:     "../test/certs/webpki/mtca-1.privkey.pem",
-			CertFile: "../test/certs/webpki/mtca-1.cert.pem",
+			File:     keyFile,
+			CertFile: certFile,
 		},
 	}, clk)
 	if err != nil {
@@ -95,7 +119,7 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 		return nil, nil, err
 	}
 
-	logID, err := issuancelog.Config{CAID: "44947.4.1", LogNumber: logNumber}.Load()
+	logID, err := issuancelog.Config{CAID: testCAID, LogNumber: logNumber}.Load()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -470,7 +494,7 @@ func issueMany(t *testing.T, m *mtca, n int) <-chan issueResult {
 // when given no ETag, replaces only the checkpoint whose ETag is prevETag, and
 // otherwise returns ErrCheckpointChanged without writing.
 func TestWriteCheckpoint(t *testing.T) {
-	m, fs3, err := setup()
+	m, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -524,7 +548,7 @@ func TestWriteCheckpoint(t *testing.T) {
 // TestInitLogRefusesServedCheckpoint checks that InitLog fails when a
 // checkpoint is already served, leaving it in place.
 func TestInitLogRefusesServedCheckpoint(t *testing.T) {
-	m, _, err := setup()
+	m, _, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -549,7 +573,7 @@ func TestInitLogRefusesServedCheckpoint(t *testing.T) {
 // checkpoint, covering a process that stopped between publishing tiles and
 // serving.
 func TestPreflightServesCheckpoint(t *testing.T) {
-	m, fs3, err := setup()
+	m, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -575,7 +599,7 @@ func TestPreflightServesCheckpoint(t *testing.T) {
 // writer's checkpoint, or a larger one of ours fails with ErrCheckpointChanged
 // and keeps failing.
 func TestServeCheckpointMismatch(t *testing.T) {
-	m, fs3, err := setup()
+	m, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -681,7 +705,7 @@ func mirrorCosign(t *testing.T, m *mtca) {
 	if err != nil {
 		t.Fatalf("NewPrivateKey: %s", err)
 	}
-	mirror, err := mtpublishertest.NewTestMirror("32473.9", m.logID.Origin(), privatekey.NewDeterministicSigner(key))
+	mirror, err := mtpublishertest.NewTestMirror("32473.9", m.logID.Origin(), key)
 	if err != nil {
 		t.Fatalf("mtpublishertest.NewTestMirror: %s", err)
 	}
@@ -899,7 +923,7 @@ func collectResults(t *testing.T, results <-chan issueResult, n int) map[int64]i
 }
 
 func TestSequence(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -997,7 +1021,7 @@ func TestSequence(t *testing.T) {
 // in-memory frontier consistent with the database, and that sequencing
 // recovers cleanly once storage is healthy again.
 func TestSequenceStorageFailure(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -1057,7 +1081,7 @@ func TestSequenceStorageFailure(t *testing.T) {
 // checkpoint does not advance, and no metadata is left behind. Sequencing must
 // then recover, reusing the same indexes.
 func TestSequenceAddSerialsFailure(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -1114,7 +1138,7 @@ func TestSequenceAddSerialsFailure(t *testing.T) {
 }
 
 func TestInitLog(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -1173,7 +1197,7 @@ func verifyCheckpoint(t *testing.T, mtca *mtca, dbCheckpoint *treedb.CheckpointM
 }
 
 func TestSequenceWithMetrics(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}

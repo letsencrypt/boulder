@@ -16,10 +16,9 @@ import (
 	"golang.org/x/crypto/cryptobyte/asn1"
 	"golang.org/x/mod/sumdb/tlog"
 
-	"github.com/letsencrypt/boulder/core"
 	"github.com/letsencrypt/boulder/core/reloid"
 	"github.com/letsencrypt/boulder/must"
-	"github.com/letsencrypt/boulder/privatekey"
+	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees/cosigned"
 	"github.com/letsencrypt/boulder/trees/entry"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
@@ -143,20 +142,20 @@ func mkMTCLE(t *testing.T, issuerSubject []byte, dnsName string) (*entry.MTCLogE
 	return mtcle, spki
 }
 
-// testMTCA is the MTCA from test/certs/mtpki, operating log number 5.
+// testMTCA is a throwaway MTCA, operating log number 5.
 type testMTCA struct {
 	cert    *x509.Certificate
 	logID   *issuancelog.ID
 	privKey crypto.Signer
 }
 
-func loadMTCA(t *testing.T) *testMTCA {
+func newMTCA(t *testing.T) *testMTCA {
 	t.Helper()
-	cert, err := core.LoadCert("../../test/certs/webpki/mtca-1.cert.pem")
+	ca, err := test.ThrowAwayMTCA("44947.4.1")
 	if err != nil {
-		t.Fatalf("LoadCert: %s", err)
+		t.Fatalf("ThrowAwayMTCA: %s", err)
 	}
-	mtcaID, err := MTCAID(cert.Issuer)
+	mtcaID, err := MTCAID(ca.Cert.Issuer)
 	if err != nil {
 		t.Fatalf("MTCAID: %s", err)
 	}
@@ -164,14 +163,10 @@ func loadMTCA(t *testing.T) *testMTCA {
 	if err != nil {
 		t.Fatalf("Load: %s", err)
 	}
-	privKey, _, err := privatekey.Load("../../test/certs/webpki/mtca-1.privkey.pem")
-	if err != nil {
-		t.Fatalf("privatekey.Load: %s", err)
-	}
 	return &testMTCA{
-		cert:    cert,
+		cert:    ca.Cert,
 		logID:   logID,
-		privKey: privKey,
+		privKey: ca.Key,
 	}
 }
 
@@ -236,7 +231,7 @@ func TestStandalone(t *testing.T) {
 
 	mirrorOID := must.Do(reloid.FromString("32473.9"))
 
-	mtca := loadMTCA(t)
+	mtca := newMTCA(t)
 	mismatchedKeyIssuer := newIssuer(t, mtca.cert.RawSubject)
 	mismatchedSubjectIssuer := newIssuer(t, nil)
 
@@ -394,7 +389,7 @@ func TestStandalone(t *testing.T) {
 
 func TestStandaloneUnparsable(t *testing.T) {
 	t.Parallel()
-	err := VerifyStandalone([]byte("not a certificate"), loadMTCA(t).cert)
+	err := VerifyStandalone([]byte("not a certificate"), newMTCA(t).cert)
 	if err == nil {
 		t.Fatal("Standalone: got nil error, want error")
 	}
@@ -407,7 +402,7 @@ func TestStandaloneUnparsable(t *testing.T) {
 // doesn't fit in a uint64.
 func TestStandaloneOversizeSerial(t *testing.T) {
 	t.Parallel()
-	mtca := loadMTCA(t)
+	mtca := newMTCA(t)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %s", err)

@@ -20,7 +20,6 @@ import (
 
 	"github.com/letsencrypt/boulder/core/reloid"
 	"github.com/letsencrypt/boulder/must"
-	"github.com/letsencrypt/boulder/privatekey"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/subtree"
 )
@@ -41,8 +40,8 @@ var (
 	caID = must.Do(reloid.FromString("32473.2"))
 )
 
-// testSigner returns a deterministic signer over a fixed-seed ML-DSA-44 key,
-// so cosignature tests are reproducible.
+// testSigner returns a fixed-seed ML-DSA-44 key, so every call returns the same
+// key.
 func testSigner(t *testing.T) crypto.Signer {
 	t.Helper()
 	seed := make([]byte, 32)
@@ -53,7 +52,7 @@ func testSigner(t *testing.T) crypto.Signer {
 	if err != nil {
 		t.Fatalf("NewPrivateKey: %s", err)
 	}
-	return privatekey.NewDeterministicSigner(key)
+	return key
 }
 
 func testPubKey(t *testing.T) *mldsa.PublicKey {
