@@ -25,12 +25,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"path"
 	"slices"
 	"strings"
 
-	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/mod/sumdb/tlog"
@@ -47,9 +45,6 @@ const pubkeyTilesLayer int = -2
 
 // The lowest Tile Layer, for dirtyLevel tracking
 const lowestTilesLayer int = pubkeyTilesLayer
-
-// ErrTileExists is returned when trying to write a tile that already exists in storage.
-var ErrTileExists = errors.New("tile exists")
 
 // simpleS3Reader matches the subset of the bs3.Client interface which reads
 // use, to allow simpler mocking in tests.
@@ -363,8 +358,11 @@ func pendingTileFetches(oldTreeSize, newTreeSize int64) []pendingTileFetch {
 
 // LoadFrontier loads the current frontier from storage, given the current tree size.
 //
-// Succeeds only if all the frontier tiles for that tree size exist in storage.
-func LoadFrontier(ctx context.Context, s3c simpleS3Reader, treeSize int64, prefix string) (*Frontier, error) {
+// Succeeds only if all the frontier tiles for that tree size exist in storage
+// and produce a root hash that matches the provided tree.
+func LoadFrontier(ctx context.Context, s3c simpleS3Reader, tree tlog.Tree,
+	prefix string) (*Frontier, error) {
+	treeSize := tree.N
 	if !(0 < treeSize && treeSize <= trees.MaxSize) {
 		return nil, fmt.Errorf("invalid tree size: %d", treeSize)
 	}
@@ -467,13 +465,21 @@ func LoadFrontier(ctx context.Context, s3c simpleS3Reader, treeSize int64, prefi
 		})
 	}
 
-	return &Frontier{
+	f := &Frontier{
 		hashesTiles: hashesTiles,
 		entryTile:   entryTile,
 		pubkeyTile:  pubkeyTile,
 		treeSize:    treeSize,
 		dirtyLevel:  lowestTilesLayer,
-	}, nil
+	}
+
+	calculatedRootHash := f.RootHash()
+	if calculatedRootHash != tree.Hash {
+		return nil, fmt.Errorf("loading frontier tiles: got root hash %s, want %s",
+			&calculatedRootHash, tree.Hash)
+	}
+
+	return f, nil
 }
 
 // TreeSize returns the current tree size.
@@ -679,8 +685,6 @@ func (f *Frontier) Stage(ctx context.Context, s3c simpleS3, prefix string) error
 // Publish writes all dirty tiles to storage and clears their dirty status.
 //
 // Errors if the tree is empty.
-//
-// TODO(#8902): This should use CopyObject, and allow overwriting.
 func (f *Frontier) Publish(ctx context.Context, s3c simpleS3, prefix string) error {
 	err := f.store(ctx, s3c, prefix)
 	if err != nil {
@@ -787,7 +791,6 @@ func writeTile(
 
 	contentType := "application/octet-stream"
 	cacheControl := "public, max-age=604800, immutable"
-	star := "*"
 
 	bucket := s3c.Bucket()
 	_, err := s3c.PutObject(ctx, &s3.PutObjectInput{
@@ -797,19 +800,8 @@ func writeTile(
 		ContentType:     &contentType,
 		CacheControl:    &cacheControl,
 		Body:            bytes.NewReader(body),
-		// Error if the file exists
-		IfNoneMatch: &star,
 	})
 	if err != nil {
-		respErr, ok := errors.AsType[*awshttp.ResponseError](err)
-		// PreconditionFailed, in this case, means our IfNoneMatch: "*"
-		// failed, which in turn means the file already existed. By the
-		// way the spec is designed, we should never write a tile twice.
-		// Partial tiles are written at different paths based on width.
-		// https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/http-412-precondition-failed.html
-		if ok && respErr.HTTPStatusCode() == http.StatusPreconditionFailed {
-			return fmt.Errorf("writing s3://%s/%s: %w", s3c.Bucket(), key, ErrTileExists)
-		}
 		return fmt.Errorf("writing s3://%s/%s: %w", s3c.Bucket(), key, err)
 	}
 	return nil
