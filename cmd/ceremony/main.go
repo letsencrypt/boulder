@@ -407,9 +407,6 @@ func (kc keyConfig) validate() error {
 	if err != nil {
 		return err
 	}
-	if kc.Key.Type == "mldsa" {
-		return errors.New("key.type 'mldsa' is not yet supported for standalone key ceremonies")
-	}
 
 	// Output fields
 	err = checkOutputFile(kc.Outputs.PublicKeyPath, "public-key-path")

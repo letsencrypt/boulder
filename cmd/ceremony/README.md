@@ -268,9 +268,10 @@ This config generates a CSR signed by a key in the HSM, identified by the object
 
     | Field | Description |
     | --- | --- |
-    | `type` | Specifies the type of key to be generated, either `rsa` or `ecdsa`. If `rsa` the generated key will have an exponent of 65537 and a modulus length specified by `rsa-mod-length`. If `ecdsa` the curve is specified by `ecdsa-curve`. |
+    | `type` | Specifies the type of key to be generated, one of `rsa`, `ecdsa`, or `mldsa`. If `rsa` the generated key will have an exponent of 65537 and a modulus length specified by `rsa-mod-length`. If `ecdsa` the curve is specified by `ecdsa-curve`. If `mldsa` the parameter set is specified by `mldsa-parameter-set`. |
     | `ecdsa-curve` | Specifies the ECDSA curve to use when generating key, either `P-256`, `P-384`, or `P-521`. |
     | `rsa-mod-length` | Specifies the length of the RSA modulus, either `2048` or `4096`. |
+    | `mldsa-parameter-set` | Specifies the ML-DSA parameter set to use when generating key, either `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87`. |
 
 - `outputs`: object containing paths to write outputs.
 
