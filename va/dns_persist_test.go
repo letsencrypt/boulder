@@ -17,142 +17,156 @@ import (
 	"github.com/letsencrypt/boulder/test"
 )
 
+func TestCraftdigest(t *testing.T) {
+	// this are from example values from draft-ietf-acme-dns-persist-04
+	accountURI := "https://ca.example/acct/123"
+	thumbprint := "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+	domain := "example.com"
+
+	digest, _ := craftAccountDigest("sha-256", domain, thumbprint, accountURI)
+	test.AssertEquals(t, digest, "sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw")
+	// test if it will ignore some other accounthash attached
+	digest, _ = craftAccountDigest("sha-256/somestring", "*", thumbprint, accountURI)
+	test.AssertEquals(t, digest, "sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug")
+}
+
 func TestParseDNSPersistRecord(t *testing.T) {
 	t.Parallel()
 
 	accountURI := accountURIPrefixes[0] + "1"
+	accountDigest, _ := craftAccountDigest("sha-256", "*", expectedThumbprint, accountURI)
 
 	testCases := []struct {
-		name               string
-		record             string
-		expectIssuer       string
-		expectAccountURI   string
-		expectPolicy       string
-		expectPersistUntil time.Time
-		expectErrContains  string
+		name                string
+		record              string
+		expectIssuer        string
+		expectAccountDigest string
+		expectPolicy        string
+		expectPersistUntil  time.Time
+		expectErrContains   string
 	}{
 		{
-			name:             "Valid record",
-			record:           "letsencrypt.org;accounturi=" + accountURI,
-			expectIssuer:     "letsencrypt.org",
-			expectAccountURI: accountURI,
+			name:                "Valid record",
+			record:              "letsencrypt.org;accountdigest=" + accountDigest,
+			expectIssuer:        "letsencrypt.org",
+			expectAccountDigest: accountDigest,
 		},
 		{
-			name:             "Issuer-domain-name is uppercase + trailing dot",
-			record:           "LETSENCRYPT.ORG.;accounturi=" + accountURI,
-			expectIssuer:     "letsencrypt.org",
-			expectAccountURI: accountURI,
+			name:                "Issuer-domain-name is uppercase + trailing dot",
+			record:              "LETSENCRYPT.ORG.;accountdigest=" + accountDigest,
+			expectIssuer:        "letsencrypt.org",
+			expectAccountDigest: accountDigest,
 		},
 		{
-			name:             "Non-matching issuer-domain-name is parsed",
-			record:           "other.example;accounturi=" + accountURI,
-			expectIssuer:     "other.example",
-			expectAccountURI: accountURI,
+			name:                "Non-matching issuer-domain-name is parsed",
+			record:              "other.example;accountdigest=" + accountDigest,
+			expectIssuer:        "other.example",
+			expectAccountDigest: accountDigest,
 		},
 		{
 			name:              "Missing issuer-domain-name is malformed",
-			record:            ";accounturi=" + accountURI,
+			record:            ";accountdigest=" + accountDigest,
 			expectErrContains: "empty issuer-domain-name",
 		},
 		{
-			name:               "All known fields with heavy whitespace",
-			record:             "   letsencrypt.org   ;   accounturi   =   " + accountURI + "   ;   policy   =   wildcard   ;   persistUntil   =   4102444800   ",
-			expectIssuer:       "letsencrypt.org",
-			expectAccountURI:   accountURI,
-			expectPolicy:       "wildcard",
-			expectPersistUntil: time.Unix(4102444800, 0).UTC(),
+			name:                "All known fields with heavy whitespace",
+			record:              "   letsencrypt.org   ;   accountdigest   =   " + accountDigest + "   ;   policy   =   wildcard   ;   persistUntil   =   4102444800   ",
+			expectIssuer:        "letsencrypt.org",
+			expectAccountDigest: accountDigest,
+			expectPolicy:        "wildcard",
+			expectPersistUntil:  time.Unix(4102444800, 0).UTC(),
 		},
 		{
-			name:             "Unknown tags are ignored",
-			record:           "letsencrypt.org;accounturi=" + accountURI + ";bad tag=value;\nweird=\\x01337",
-			expectIssuer:     "letsencrypt.org",
-			expectAccountURI: accountURI,
+			name:                "Unknown tags are ignored",
+			record:              "letsencrypt.org;accountdigest=" + accountDigest + ";bad tag=value;\nweird=\\x01337",
+			expectIssuer:        "letsencrypt.org",
+			expectAccountDigest: accountDigest,
 		},
 		{
-			name:             "Duplicate unknown parameter is ignored",
-			record:           "letsencrypt.org;accounturi=" + accountURI + ";foo=bar;foo=baz",
-			expectIssuer:     "letsencrypt.org",
-			expectAccountURI: accountURI,
+			name:                "Duplicate unknown parameter is ignored",
+			record:              "letsencrypt.org;accountdigest=" + accountDigest + ";foo=bar;foo=baz",
+			expectIssuer:        "letsencrypt.org",
+			expectAccountDigest: accountDigest,
 		},
 		{
 			name:              "Missing equals is malformed",
-			record:            "letsencrypt.org;accounturi=" + accountURI + ";invalidparam",
+			record:            "letsencrypt.org;accountdigest=" + accountDigest + ";invalidparam",
 			expectIssuer:      "letsencrypt.org",
 			expectErrContains: `malformed parameter "invalidparam" should be tag=value pair`,
 		},
 		{
 			name:              "Empty tag is malformed",
-			record:            "letsencrypt.org;accounturi=" + accountURI + ";=abc",
+			record:            "letsencrypt.org;accountdigest=" + accountDigest + ";=abc",
 			expectIssuer:      "letsencrypt.org",
 			expectErrContains: `malformed parameter "=abc", empty tag`,
 		},
 		{
-			name:              "Empty accounturi value is malformed",
-			record:            "letsencrypt.org;accounturi=",
+			name:              "Empty accountdigest value is malformed",
+			record:            "letsencrypt.org;accountdigest=",
 			expectIssuer:      "letsencrypt.org",
-			expectErrContains: "empty value provided for mandatory accounturi",
+			expectErrContains: "empty value provided for mandatory accountdigest",
 		},
 		{
-			name:              "Missing accounturi parameter is malformed",
+			name:              "Missing accountdigest parameter is malformed",
 			record:            "letsencrypt.org;policy=wildcard",
 			expectIssuer:      "letsencrypt.org",
-			expectErrContains: "missing mandatory accounturi parameter",
+			expectErrContains: "missing mandatory accountdigest parameter",
 		},
 		{
 			name:              "Invalid value character is malformed",
-			record:            "letsencrypt.org;accounturi=" + accountURI + ";policy=wild card",
+			record:            "letsencrypt.org;accountdigest=" + accountDigest + ";policy=wild card",
 			expectIssuer:      "letsencrypt.org",
 			expectErrContains: `malformed value "wild card" for tag "policy"`,
 		},
 		{
 			name:              "Non-numeric persistUntil is malformed",
-			record:            "letsencrypt.org;accounturi=" + accountURI + ";persistUntil=not-a-unix-timestamp",
+			record:            "letsencrypt.org;accountdigest=" + accountDigest + ";persistUntil=not-a-unix-timestamp",
 			expectIssuer:      "letsencrypt.org",
 			expectErrContains: `malformed persistUntil timestamp "not-a-unix-timestamp"`,
 		},
 		{
 			name:              "Trailing semicolon is malformed",
-			record:            "letsencrypt.org;accounturi=" + accountURI + ";",
+			record:            "letsencrypt.org;accountdigest=" + accountDigest + ";",
 			expectIssuer:      "letsencrypt.org",
 			expectErrContains: "empty parameter or trailing semicolon provided",
 		},
 		{
 			name:              "Duplicate parameter detection is case-insensitive",
-			record:            "letsencrypt.org;ACCOUNTURI=" + accountURI + ";accounturi=other",
+			record:            "letsencrypt.org;ACCOUNTDIGEST=" + accountDigest + ";accountdigest=other",
 			expectIssuer:      "letsencrypt.org",
-			expectErrContains: `duplicate parameter "accounturi"`,
+			expectErrContains: `duplicate parameter "accountdigest"`,
 		},
 		{
 			name:              "Empty persistUntil value is malformed",
-			record:            "letsencrypt.org;accounturi=" + accountURI + ";persistUntil=",
+			record:            "letsencrypt.org;accountdigest=" + accountDigest + ";persistUntil=",
 			expectIssuer:      "letsencrypt.org",
 			expectErrContains: `malformed persistUntil timestamp ""`,
 		},
 		{
-			name:             "Case-insensitive policy tag",
-			record:           "letsencrypt.org;accounturi=" + accountURI + ";pOlIcY=wildcard",
-			expectIssuer:     "letsencrypt.org",
-			expectAccountURI: accountURI,
-			expectPolicy:     "wildcard",
+			name:                "Case-insensitive policy tag",
+			record:              "letsencrypt.org;accountdigest=" + accountDigest + ";pOlIcY=wildcard",
+			expectIssuer:        "letsencrypt.org",
+			expectAccountDigest: accountDigest,
+			expectPolicy:        "wildcard",
 		},
 		{
 			name:              "Non-matching record with duplicate parameter returns error",
-			record:            "other.example;accounturi=" + accountURI + ";accounturi=other",
+			record:            "other.example;accountdigest=" + accountDigest + ";accountdigest=other",
 			expectIssuer:      "other.example",
-			expectErrContains: `duplicate parameter "accounturi"`,
+			expectErrContains: `duplicate parameter "accountdigest"`,
 		},
 		{
 			name:              "Issuer only without parameters is malformed",
 			record:            "letsencrypt.org",
 			expectIssuer:      "letsencrypt.org",
-			expectErrContains: "missing mandatory accounturi parameter",
+			expectErrContains: "missing mandatory accountdigest parameter",
 		},
 		{
-			name:               "Valid persistUntil is parsed",
-			record:             "letsencrypt.org;accounturi=" + accountURI + ";persistUntil=1721952000",
-			expectIssuer:       "letsencrypt.org",
-			expectAccountURI:   accountURI,
-			expectPersistUntil: time.Unix(1721952000, 0).UTC(),
+			name:                "Valid persistUntil is parsed",
+			record:              "letsencrypt.org;accountdigest=" + accountDigest + ";persistUntil=1721952000",
+			expectIssuer:        "letsencrypt.org",
+			expectAccountDigest: accountDigest,
+			expectPersistUntil:  time.Unix(1721952000, 0).UTC(),
 		},
 	}
 
@@ -170,7 +184,7 @@ func TestParseDNSPersistRecord(t *testing.T) {
 			test.AssertNotError(t, err, "unexpected parse error")
 			test.Assert(t, params != nil, "expected non-nil params")
 			test.AssertEquals(t, receivedIssuer, tc.expectIssuer)
-			test.AssertEquals(t, params.accountURI, tc.expectAccountURI)
+			test.AssertEquals(t, params.accountDigest, tc.expectAccountDigest)
 			if tc.expectPolicy != "" {
 				test.AssertEquals(t, params.policy, tc.expectPolicy)
 			}
@@ -184,65 +198,65 @@ func TestParseDNSPersistRecord(t *testing.T) {
 func TestCheckDNSPersistRecord(t *testing.T) {
 	t.Parallel()
 
-	accountURI := accountURIPrefixes[0] + "1"
+	accountDigest := "sha3-256/snip"
 	now := time.Now().UTC()
 
 	testCases := []struct {
 		name              string
 		params            *dnsPersistIssueValueParams
-		accountURI        string
+		alloweddigests    []string
 		wildcardName      bool
 		validatedAt       time.Time
 		exceptErr         error
 		expectErrContains string
 	}{
 		{
-			name:        "Valid non-wildcard",
-			params:      &dnsPersistIssueValueParams{accountURI: accountURI},
-			accountURI:  accountURI,
-			validatedAt: now,
+			name:           "Valid non-wildcard",
+			params:         &dnsPersistIssueValueParams{accountDigest: accountDigest},
+			alloweddigests: []string{accountDigest},
+			validatedAt:    now,
 		},
 		{
-			name:         "Valid wildcard",
-			params:       &dnsPersistIssueValueParams{accountURI: accountURI, policy: "wildcard"},
-			accountURI:   accountURI,
-			wildcardName: true,
-			validatedAt:  now,
+			name:           "Valid wildcard",
+			params:         &dnsPersistIssueValueParams{accountDigest: accountDigest, policy: "wildcard"},
+			alloweddigests: []string{accountDigest},
+			wildcardName:   true,
+			validatedAt:    now,
 		},
 		{
-			name:         "Wildcard accepts case-insensitive policy",
-			params:       &dnsPersistIssueValueParams{accountURI: accountURI, policy: "wIlDcArD"},
-			accountURI:   accountURI,
-			wildcardName: true,
-			validatedAt:  now,
+			name:           "Wildcard accepts case-insensitive policy",
+			params:         &dnsPersistIssueValueParams{accountDigest: accountDigest, policy: "wIlDcArD"},
+			alloweddigests: []string{accountDigest},
+			wildcardName:   true,
+			validatedAt:    now,
 		},
 		{
-			name:        "Policy other than wildcard is treated as absent for non-wildcard",
-			params:      &dnsPersistIssueValueParams{accountURI: accountURI, policy: "notwildcard"},
-			accountURI:  accountURI,
-			validatedAt: now,
+			name:           "Policy other than wildcard is treated as absent for non-wildcard",
+			params:         &dnsPersistIssueValueParams{accountDigest: accountDigest, policy: "notwildcard"},
+			alloweddigests: []string{accountDigest},
+			validatedAt:    now,
 		},
 		{
 			name: "Valid with future persistUntil",
 			params: &dnsPersistIssueValueParams{
-				accountURI:   accountURI,
-				persistUntil: now.Add(time.Hour),
+				accountDigest: accountDigest,
+				persistUntil:  now.Add(time.Hour),
 			},
-			accountURI:  accountURI,
-			validatedAt: now,
+			alloweddigests: []string{accountDigest},
+			validatedAt:    now,
 		},
 		{
-			name:              "Accounturi mismatch",
-			params:            &dnsPersistIssueValueParams{accountURI: "http://other/acme/reg/999"},
-			accountURI:        accountURI,
+			name:              "Accountdigest mismatch",
+			params:            &dnsPersistIssueValueParams{accountDigest: "http://other/acme/reg/999"},
+			alloweddigests:    []string{accountDigest},
 			validatedAt:       now,
 			exceptErr:         berrors.Unauthorized,
-			expectErrContains: "accounturi mismatch",
+			expectErrContains: "accountdigest mismatch",
 		},
 		{
 			name:              "Wildcard request with absent policy is unauthorized",
-			params:            &dnsPersistIssueValueParams{accountURI: accountURI},
-			accountURI:        accountURI,
+			params:            &dnsPersistIssueValueParams{accountDigest: accountDigest},
+			alloweddigests:    []string{accountDigest},
 			wildcardName:      true,
 			validatedAt:       now,
 			exceptErr:         berrors.Unauthorized,
@@ -250,8 +264,8 @@ func TestCheckDNSPersistRecord(t *testing.T) {
 		},
 		{
 			name:              "Wildcard policy mismatch",
-			params:            &dnsPersistIssueValueParams{accountURI: accountURI, policy: "notwildcard"},
-			accountURI:        accountURI,
+			params:            &dnsPersistIssueValueParams{accountDigest: accountDigest, policy: "notwildcard"},
+			alloweddigests:    []string{accountDigest},
 			wildcardName:      true,
 			validatedAt:       now,
 			exceptErr:         berrors.Unauthorized,
@@ -260,10 +274,10 @@ func TestCheckDNSPersistRecord(t *testing.T) {
 		{
 			name: "Expired persistUntil",
 			params: &dnsPersistIssueValueParams{
-				accountURI:   accountURI,
-				persistUntil: now.Add(-time.Hour),
+				accountDigest: accountDigest,
+				persistUntil:  now.Add(-time.Hour),
 			},
-			accountURI:        accountURI,
+			alloweddigests:    []string{accountDigest},
 			validatedAt:       now,
 			exceptErr:         berrors.Unauthorized,
 			expectErrContains: "validation time",
@@ -271,10 +285,10 @@ func TestCheckDNSPersistRecord(t *testing.T) {
 		{
 			name: "Negative persistUntil",
 			params: &dnsPersistIssueValueParams{
-				accountURI:   accountURI,
-				persistUntil: time.Unix(-1, 0).UTC(),
+				accountDigest: accountDigest,
+				persistUntil:  time.Unix(-1, 0).UTC(),
 			},
-			accountURI:        accountURI,
+			alloweddigests:    []string{accountDigest},
 			validatedAt:       now,
 			exceptErr:         berrors.Unauthorized,
 			expectErrContains: "validation time",
@@ -285,7 +299,7 @@ func TestCheckDNSPersistRecord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := checkDNSPersistRecord(tc.params, tc.accountURI, tc.wildcardName, tc.validatedAt)
+			err := checkDNSPersistRecord(tc.params, tc.alloweddigests, tc.wildcardName, tc.validatedAt)
 			if tc.exceptErr != nil {
 				test.AssertError(t, err, "expected check error")
 				test.AssertErrorIs(t, err, tc.exceptErr)
@@ -322,7 +336,9 @@ func TestValidateDNSPersist01(t *testing.T) {
 		domain    = "example.com"
 		challHost = "_validation-persist.example.com"
 	)
+
 	accountURI := accountURIPrefixes[0] + "1"
+	accountDigest, _ := craftAccountDigest("sha-256", domain, expectedThumbprint, accountURI)
 
 	testCases := []struct {
 		name                 string
@@ -346,28 +362,28 @@ func TestValidateDNSPersist01(t *testing.T) {
 		{
 			name: "Matching malformed and matching valid record succeeds",
 			txtRecords: []string{
-				"letsencrypt.org;accounturi=" + accountURI + ";accounturi=other",
-				"letsencrypt.org;accounturi=" + accountURI,
+				"letsencrypt.org;accountdigest=" + accountDigest + ";accountdigest=other",
+				"letsencrypt.org;accountdigest=" + accountDigest,
 			},
 		},
 		{
 			name: "Matching unauthorized and matching valid record succeeds",
 			txtRecords: []string{
-				"letsencrypt.org;accounturi=http://letsencrypt.org:4000/acme/reg/999",
-				"letsencrypt.org;accounturi=" + accountURI,
+				"letsencrypt.org;accountdigest=sha3-256/UQcO1rl30-2JBMC5Shc58yUWPVMhvSVkxMzzLaocqMo",
+				"letsencrypt.org;accountdigest=" + accountDigest,
 			},
 		},
 		{
 			name: "Valid wildcard record succeeds",
 			txtRecords: []string{
-				"letsencrypt.org;accounturi=" + accountURI + ";policy=wildcard",
+				"letsencrypt.org;accountdigest=" + accountDigest + ";policy=wildcard",
 			},
 			wildcard: true,
 		},
 		{
 			name: "Only matching malformed record returns malformed",
 			txtRecords: []string{
-				"letsencrypt.org;accounturi=" + accountURI + ";accounturi=other",
+				"letsencrypt.org;accountdigest=" + accountDigest + ";accountdigest=other",
 			},
 			expectProbType:       probs.MalformedProblem,
 			expectDetailContains: "duplicate parameter",
@@ -375,23 +391,23 @@ func TestValidateDNSPersist01(t *testing.T) {
 		{
 			name: "Only matching unauthorized record returns unauthorized",
 			txtRecords: []string{
-				"letsencrypt.org;accounturi=http://letsencrypt.org:4000/acme/reg/999",
+				"letsencrypt.org;accountdigest=sha-256/5s1o57iU38dq3JGDK8P9qMgopNR1B-2bjOtGOzhkqXA",
 			},
 			expectProbType:       probs.UnauthorizedProblem,
-			expectDetailContains: "accounturi mismatch",
+			expectDetailContains: "accountdigest mismatch",
 		},
 		{
-			name: "Missing accounturi returns malformed",
+			name: "Missing accountdigest returns malformed",
 			txtRecords: []string{
 				"letsencrypt.org;policy=wildcard",
 			},
 			expectProbType:       probs.MalformedProblem,
-			expectDetailContains: "missing mandatory accounturi parameter",
+			expectDetailContains: "missing mandatory accountdigest parameter",
 		},
 		{
 			name: "Expired persistUntil returns unauthorized",
 			txtRecords: []string{
-				"letsencrypt.org;accounturi=" + accountURI + ";persistUntil=0",
+				"letsencrypt.org;accountdigest=" + accountDigest + ";persistUntil=0",
 			},
 			expectProbType:       probs.UnauthorizedProblem,
 			expectDetailContains: "validation time",
@@ -399,7 +415,7 @@ func TestValidateDNSPersist01(t *testing.T) {
 		{
 			name: "Non-matching issuer with no valid records returns unauthorized",
 			txtRecords: []string{
-				"other.example;accounturi=" + accountURI,
+				"other.example;accountdigest=" + accountDigest,
 			},
 			expectProbType:       probs.UnauthorizedProblem,
 			expectDetailContains: "No valid TXT record found",
@@ -420,7 +436,7 @@ func TestValidateDNSPersist01(t *testing.T) {
 			fc.Set(time.Now())
 			va.clk = fc
 
-			_, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS(domain), accountURI, tc.wildcard)
+			_, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS(domain), accountURI, expectedKeyAuthorization, tc.wildcard)
 			if tc.expectProbType == "" {
 				test.AssertNotError(t, err, "expected validation to succeed")
 				return
@@ -454,12 +470,12 @@ func TestDNSPersist01MultiStringTXTRecord(t *testing.T) {
 	// server would do for RDATA exceeding 255 bytes.
 	va, _ := setup(nil, "", nil, &dnsPersistMultiStringDNS{
 		parts: []string{
-			"letsencrypt.org;accounturi=http://letsencrypt.org:4000",
-			"/acme/reg/1",
+			"letsencrypt.org;accountdigest=sha-512/L8wcAymuQVE6vI9acPVTCP2dXCklKH4IReHP",
+			"j8LFJGYgqJ4Cd8yJYB9Zqm6v51hFlYsgmJmeAvSGuYK_pJaGiQ",
 		},
 	})
 
-	records, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS("example.com"), accountURIPrefixes[0]+"1", false)
+	records, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS("example.com"), accountURIPrefixes[0]+"1", expectedKeyAuthorization, false)
 	test.AssertNotError(t, err, "expected multi-string TXT record to validate")
 	test.AssertEquals(t, len(records), 1)
 	test.AssertEquals(t, records[0].Hostname, "example.com")
@@ -469,6 +485,6 @@ func TestDNSPersist01ValidationErrorsForNonDNSIdentifier(t *testing.T) {
 	t.Parallel()
 
 	va, _ := setup(nil, "", nil, &dnsPersistFakeDNS{})
-	_, err := va.validateDNSPersist01(context.Background(), identifier.NewIP(netip.MustParseAddr("127.0.0.1")), accountURIPrefixes[0]+"1", false)
+	_, err := va.validateDNSPersist01(context.Background(), identifier.NewIP(netip.MustParseAddr("127.0.0.1")), accountURIPrefixes[0]+"1", expectedKeyAuthorization, false)
 	test.AssertErrorIs(t, err, berrors.Malformed)
 }

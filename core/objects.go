@@ -174,7 +174,7 @@ type Challenge struct {
 
 	// IssuerDomainNames contains the list of issuer domain name values accepted
 	// during dns-persist-01 challenge validation.
-	IssuerDomainNames []string `json:"issuer-domain-names,omitempty"`
+	IssuerDomainNames []string `json:"issuerDomainNames,omitempty"`
 
 	// Contains information about URLs used or redirected to and IPs resolved and
 	// used

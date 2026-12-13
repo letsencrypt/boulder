@@ -492,7 +492,7 @@ func (va *ValidationAuthorityImpl) validateChallenge(
 			wildcard := strings.HasPrefix(ident.Value, "*.")
 			// Strip a (potential) leading wildcard token from the identifier.
 			ident.Value = strings.TrimPrefix(ident.Value, "*.")
-			return va.validateDNSPersist01(ctx, ident, accountURI, wildcard)
+			return va.validateDNSPersist01(ctx, ident, accountURI, keyAuthorization, wildcard)
 		}
 	case core.ChallengeTypeTLSALPN01:
 		return va.validateTLSALPN01(ctx, ident, keyAuthorization)

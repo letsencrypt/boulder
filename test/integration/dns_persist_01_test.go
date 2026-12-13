@@ -3,6 +3,8 @@
 package integration
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"strings"
@@ -11,6 +13,27 @@ import (
 
 	"github.com/eggsampler/acme/v3"
 )
+
+// TODO : copied from eggsampler PR https://github.com/eggsampler/acme/pull/35 , use actual lib after merged.
+// encodeDNSPersist01AccountDigest encodes a dns-persist-01 TXT record value for the given issuer domain, account and domain.
+// An empty domain opts out of the domain correlation mitigation, so the record can be reused across domains.
+func encodeDNSPersist01AccountDigest(issuerdomain string, account acme.Account, domain string, iswild bool) string {
+	if domain == "" {
+		domain = "*"
+	}
+	// the domain length must be a single octet, which %c does not give for lengths of 128 and above
+	prehash := make([]byte, 0, 1+len(domain)+len(account.Thumbprint)+len(account.URL))
+	prehash = append(prehash, byte(len(domain)&0xFF))
+	prehash = append(prehash, domain...)
+	prehash = append(prehash, account.Thumbprint...)
+	prehash = append(prehash, account.URL...)
+	h := sha256.Sum256(prehash)
+	digest := "sha-256/" + base64.RawURLEncoding.EncodeToString(h[:])
+	if iswild {
+		return fmt.Sprintf("%s; accountdigest=%s; policy=wildcard", issuerdomain, digest)
+	}
+	return fmt.Sprintf("%s; accountdigest=%s", issuerdomain, digest)
+}
 
 func TestDNSPersist01HappyPath(t *testing.T) {
 	t.Parallel()
@@ -43,11 +66,14 @@ func TestDNSPersist01HappyPath(t *testing.T) {
 		t.Fatal("dns-persist-01 challenge not offered by server")
 	}
 
+	/* eggsampler/acme 1.3.X have old name for issuerDomainName, disable until they update
 	if len(chal.IssuerDomainNames) == 0 {
 		t.Fatal("dns-persist-01 challenge missing issuer-domain-names")
-	}
+	} */
 
-	record := fmt.Sprintf("%s;accounturi=%s", chal.IssuerDomainNames[0], c.Account.URL)
+	// FIXME: change back to chal's IssuerDomainNames and generate new recode per each dmoan cache after eggsampler updates
+	//record := fmt.Sprintf("%s;accounturi=%s", c.Client.Directory().Meta.CaaIdentities[0], c.Account.URL)
+	record := encodeDNSPersist01AccountDigest(c.Client.Directory().Meta.CaaIdentities[0], c.Account, domain, false)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -74,7 +100,7 @@ func TestDNSPersist01HappyPath(t *testing.T) {
 	}
 }
 
-func TestDNSPersist01WrongAccountURI(t *testing.T) {
+func TestDNSPersist01WrongAccountDigest(t *testing.T) {
 	t.Parallel()
 
 	if os.Getenv("BOULDER_CONFIG_DIR") == "test/config" {
@@ -105,8 +131,8 @@ func TestDNSPersist01WrongAccountURI(t *testing.T) {
 		t.Fatal("dns-persist-01 challenge not offered by server")
 	}
 
-	issuer := chal.IssuerDomainNames[0]
-	record := fmt.Sprintf("%s;accounturi=https://wrong.example/acct/999", issuer)
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
+	record := fmt.Sprintf("%s;accountdigest=sha-256/iBCtWB5Z8rw5KLJhcHpxMI9-E56wSCA2bcTVwY2YAiU", issuer)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -129,8 +155,8 @@ func TestDNSPersist01WrongAccountURI(t *testing.T) {
 	if prob.Type != "urn:ietf:params:acme:error:unauthorized" {
 		t.Fatalf("updating challenge: expected unauthorized error, got %s", prob.Type)
 	}
-	if !strings.Contains(prob.Detail, "accounturi mismatch") {
-		t.Fatalf("updating challenge: expected accounturi mismatch error, got %s", prob.Detail)
+	if !strings.Contains(prob.Detail, "accountdigest mismatch") {
+		t.Fatalf("updating challenge: expected accountdigest mismatch error, got %s", prob.Detail)
 	}
 }
 
@@ -214,8 +240,8 @@ func TestDNSPersist01WildcardDomain(t *testing.T) {
 		t.Fatal("dns-persist-01 challenge not offered by server")
 	}
 
-	issuer := chal.IssuerDomainNames[0]
-	record := fmt.Sprintf("%s;accounturi=%s;policy=wildcard", issuer, c.Account.URL)
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
+	record := encodeDNSPersist01AccountDigest(issuer, c.Account, domain, true)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -276,8 +302,8 @@ func TestDNSPersist01WildcardMissingPolicy(t *testing.T) {
 	}
 
 	// Omit policy=wildcard, this should fail for a wildcard order.
-	issuer := chal.IssuerDomainNames[0]
-	record := fmt.Sprintf("%s;accounturi=%s", issuer, c.Account.URL)
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
+	record := encodeDNSPersist01AccountDigest(issuer, c.Account, domain, false)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -337,7 +363,7 @@ func TestDNSPersist01MissingAccountURI(t *testing.T) {
 	}
 
 	// Record with matching issuer but no accounturi parameter.
-	issuer := chal.IssuerDomainNames[0]
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
 	record := fmt.Sprintf("%s;policy=wildcard", issuer)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
@@ -361,8 +387,8 @@ func TestDNSPersist01MissingAccountURI(t *testing.T) {
 	if prob.Type != "urn:ietf:params:acme:error:malformed" {
 		t.Fatalf("updating challenge: expected malformed error, got %s", prob.Type)
 	}
-	if !strings.Contains(prob.Detail, "missing mandatory accounturi parameter") {
-		t.Fatalf("updating challenge: expected missing accounturi error, got %s", prob.Detail)
+	if !strings.Contains(prob.Detail, "missing mandatory accountdigest parameter") {
+		t.Fatalf("updating challenge: expected missing accountdigest error, got %s", prob.Detail)
 	}
 }
 
@@ -399,7 +425,7 @@ func TestDNSPersist01WrongIssuer(t *testing.T) {
 	_ = chal
 
 	// Record with a non-matching issuer-domain-name.
-	record := fmt.Sprintf("wrong-issuer.example;accounturi=%s", c.Account.URL)
+	record := encodeDNSPersist01AccountDigest("wrong-issuer.example", c.Account, domain, false)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -460,8 +486,8 @@ func TestDNSPersist01NoAuthorizationReuse(t *testing.T) {
 		t.Fatal("dns-persist-01 challenge not offered by server")
 	}
 
-	issuer := chal.IssuerDomainNames[0]
-	record := fmt.Sprintf("%s;accounturi=%s", issuer, c.Account.URL)
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
+	record := encodeDNSPersist01AccountDigest(issuer, c.Account, domain, false)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -551,8 +577,9 @@ func TestDNSPersist01PersistUntilFuture(t *testing.T) {
 
 	// Set persistuntil to 1 hour in the future; validation should succeed.
 	futureTS := time.Now().Add(time.Hour).Unix()
-	issuer := chal.IssuerDomainNames[0]
-	record := fmt.Sprintf("%s;accounturi=%s;persistuntil=%d", issuer, c.Account.URL, futureTS)
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
+	record := encodeDNSPersist01AccountDigest(issuer, c.Account, domain, false)
+	record = record + fmt.Sprintf(";persistuntil=%d", futureTS)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -612,8 +639,9 @@ func TestDNSPersist01PersistUntilPast(t *testing.T) {
 
 	// Set persistuntil to 1 hour in the past; validation should fail.
 	pastTS := time.Now().Add(-time.Hour).Unix()
-	issuer := chal.IssuerDomainNames[0]
-	record := fmt.Sprintf("%s;accounturi=%s;persistuntil=%d", issuer, c.Account.URL, pastTS)
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
+	record := encodeDNSPersist01AccountDigest(issuer, c.Account, domain, false)
+	record = record + fmt.Sprintf(";persistuntil=%d", pastTS)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)

@@ -2,8 +2,12 @@ package va
 
 import (
 	"context"
+	"crypto"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"hash"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,15 +18,49 @@ import (
 )
 
 type dnsPersistIssueValueParams struct {
-	accountURI   string
-	policy       string
-	persistUntil time.Time
+	accountDigest string
+	policy        string
+	persistUntil  time.Time
 }
 
 // isWSP checks if a rune is an RFC 5234 WSP (SP / HTAB) character, as
 // referenced by RFC 8659.
 func isWSP(r rune) bool {
 	return r == '\t' || r == ' '
+}
+
+// craftAccountDigest makes valid accountDigest for given account, hash algoithem and domain name.
+// You can use entire accountdigest at hashalgstr to copy its hash algorithm, like in Posix crypt()
+func craftAccountDigest(hashalgstr, validationTargetDomain, thumbprint, accountURI string) (string, error) {
+	accountIdentSuffix := thumbprint + accountURI
+
+	hashalgstr, _, _ = strings.Cut(hashalgstr, "/")
+	var hashAlg hash.Hash
+	switch hashalgstr {
+	case "sha-256":
+		hashAlg = crypto.SHA256.New()
+	case "sha-384":
+		hashAlg = crypto.SHA384.New()
+	case "sha-512":
+		hashAlg = crypto.SHA512.New()
+	case "sha3-256":
+		hashAlg = crypto.SHA3_256.New()
+	case "sha3-384":
+		hashAlg = crypto.SHA3_384.New()
+	case "sha3-512":
+		hashAlg = crypto.SHA3_512.New()
+	default:
+		return "", berrors.MalformedError("accountdigest has unsupported hash algorithm %s", hashalgstr)
+	}
+
+	hashAlg.Reset()
+	// domain name never exceed 256 bits, but lets make G115 happy
+	accountHashIn := []byte{byte(len(validationTargetDomain) & 0xFF)}
+	accountHashIn = append(accountHashIn, []byte(validationTargetDomain)...)
+	accountHashIn = append(accountHashIn, accountIdentSuffix...)
+	hashAlg.Write(accountHashIn)
+	accountDigesthash := base64.RawURLEncoding.EncodeToString(hashAlg.Sum(nil))
+	return fmt.Sprintf("%s/%s", hashalgstr, accountDigesthash), nil
 }
 
 // parseDNSPersistRecord parses a raw TXT record string per RFC 8659 issue-value
@@ -84,13 +122,20 @@ func parseDNSPersistRecord(record string) (string, *dnsPersistIssueValueParams, 
 
 		switch canonicalTag {
 		case "accounturi":
+			// from draft-ietf-acme-dns-persist-04, validation parameter is replace to accountdigest.
+			// draft requires us to reject txt record with accounturi parameter
+			if value != "" {
+				return normalizedIssuer, nil, fmt.Errorf("raw accounturi parameters are rejected. use accountdigest")
+			}
+
+		case "accountdigest":
 			if seenTag(canonicalTag) {
 				return normalizedIssuer, nil, fmt.Errorf("duplicate parameter %q", tag)
 			}
 			if value == "" {
-				return normalizedIssuer, nil, fmt.Errorf("empty value provided for mandatory accounturi")
+				return normalizedIssuer, nil, fmt.Errorf("empty value provided for mandatory accountdigest")
 			}
-			params.accountURI = value
+			params.accountDigest = value
 
 		case "policy":
 			if seenTag(canonicalTag) {
@@ -109,29 +154,31 @@ func parseDNSPersistRecord(record string) (string, *dnsPersistIssueValueParams, 
 			params.persistUntil = time.Unix(persistUntilVal, 0).UTC()
 
 		default:
-			// Per draft-ietf-acme-dns-persist-01, "the server MUST ignore any
+			// Per draft-ietf-acme-dns-persist-04 section 4.1, "the server MUST ignore any
 			// parameter within the issue-value that has an unrecognized tag."
 			continue
 		}
 	}
-	if params.accountURI == "" {
-		return normalizedIssuer, nil, errors.New("missing mandatory accounturi parameter")
+	if params.accountDigest == "" {
+		return normalizedIssuer, nil, errors.New("missing mandatory accountdigest parameter")
 	}
 	return normalizedIssuer, params, nil
 }
 
 // checkDNSPersistRecord checks whether a parsed dns-persist-01 record
-// authorizes issuance for the given account URI and wildcard status at the
-// given time. It returns nil if the record authorizes issuance, or a
-// berrors.Unauthorized error for authorization failures.
-func checkDNSPersistRecord(params *dnsPersistIssueValueParams, validAccountURI string, wildcardName bool, validatedAt time.Time) error {
-	// Per draft-ietf-acme-dns-persist-01 section 4.1, accounturi values are
+// authorizes issuance for the given account URI , account's jwk thumbprint,
+// and wildcard status at the given time.
+// It returns nil if the record authorizes issuance, or a berrors.Unauthorized
+// error for authorization failures.
+func checkDNSPersistRecord(params *dnsPersistIssueValueParams, alloweddigests []string, wildcardName bool, validatedAt time.Time) error {
+	// Per draft-ietf-acme-dns-persist-04 section 4.1, accounturi values are
 	// compared using Simple String Comparison per RFC 3986 section 6.2.1, with
 	// no case-folding or other normalization.
-	if params.accountURI != validAccountURI {
-		return berrors.UnauthorizedError("accounturi mismatch: expected %q, got %q", validAccountURI, params.accountURI)
+
+	if !slices.Contains(alloweddigests, params.accountDigest) {
+		return berrors.UnauthorizedError("accountdigest mismatch: accountdigest %q is not valid for this challenge", params.accountDigest)
 	}
-	// Per draft-ietf-acme-dns-persist-01 section 4.1, the policy parameter's
+	// Per draft-ietf-acme-dns-persist-04 section 4.1, the policy parameter's
 	// defined values MUST be treated as case-insensitive. If the policy
 	// parameter's value is anything other than "wildcard", the CA MUST proceed
 	// as if the policy parameter were not present.
@@ -145,7 +192,7 @@ func checkDNSPersistRecord(params *dnsPersistIssueValueParams, validAccountURI s
 	return nil
 }
 
-func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ident identifier.ACMEIdentifier, validAccountURI string, wildcardName bool) ([]core.ValidationRecord, error) {
+func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ident identifier.ACMEIdentifier, AccountURI string, keyAuthorization string, wildcardName bool) ([]core.ValidationRecord, error) {
 	if ident.Type != identifier.TypeDNS {
 		return nil, berrors.MalformedError("Identifier type for DNS-PERSIST-01 challenge was not DNS")
 	}
@@ -155,6 +202,13 @@ func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ide
 		// perform DNS-PERSIST-01 validation if it does not have an issuer
 		// domain name configured for comparison.
 		return nil, berrors.InternalServerError("no issuer domain name configured for DNS-PERSIST-01 challenge validation")
+	}
+
+	// recalc account key's thumbprint from keyAuthorization
+	_, accThumbprintStr, found := strings.Cut(keyAuthorization, ".")
+	accThumbprint, err := base64.RawURLEncoding.DecodeString(accThumbprintStr)
+	if !found || err != nil || len(accThumbprint) != 32 {
+		return nil, berrors.InternalServerError("couldn't fetch account key thumbprint for %s", AccountURI)
 	}
 
 	challengeSubdomain := fmt.Sprintf("%s.%s", core.DNSPersistPrefix, ident.Value)
@@ -186,10 +240,19 @@ func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ide
 			continue
 		}
 
-		err = checkDNSPersistRecord(params, validAccountURI, wildcardName, validatedAt)
+		// get valid account hashes for this algorithms
+		domainDigest, err := craftAccountDigest(params.accountDigest, ident.Value, accThumbprintStr, AccountURI)
+		if err != nil {
+			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
+				"Checking DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err))
+			continue
+		}
+		globalDigest, _ := craftAccountDigest(params.accountDigest, "*", accThumbprintStr, AccountURI)
+
+		err = checkDNSPersistRecord(params, []string{domainDigest, globalDigest}, wildcardName, validatedAt)
 		if err != nil {
 			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
-				"Checking DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err))
+				"Checking DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s, %s", receivedIssuer, err, []string{domainDigest, globalDigest}))
 			continue
 		}
 
