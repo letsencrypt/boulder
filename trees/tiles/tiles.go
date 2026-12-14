@@ -281,14 +281,14 @@ func (f *Frontier) WithPendingEntries(
 		br.Skip(ptf.skip)
 		pkbr.Skip(ptf.skip)
 
-		for range ptf.width - ptf.skip {
+		for j := range ptf.width - ptf.skip {
 			mtcle, _, err := br.ReadEntry()
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("reading MTCLogEntry %d from entries tile %d: %s", ptf.skip+j, ptf.n, err)
 			}
 			mtcpk, _, err := pkbr.ReadPubkey()
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("reading MTCPublicKey %d from pubkeys tile %d: %s", ptf.skip+j, ptf.n, err)
 			}
 
 			// TODO: verify pubkey against TBSCertificateLogEntry's SPKI hash.
@@ -562,7 +562,7 @@ func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublic
 
 	mtcleBytes, err := mtcle.Marshal()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("marshaling MTCLogEntry: %s", err)
 	}
 
 	mtcleBuilder := cryptobyte.NewBuilder(nil)
@@ -571,14 +571,14 @@ func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublic
 	})
 	entryBytes, err := mtcleBuilder.Bytes()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("marshaling MTCLogEntry bundle entry: %s", err)
 	}
 
 	f.entryTile.append(entryBytes)
 
 	mtcpkBytes, err := mtcpk.Marshal()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("marshaling MTCPublicKey: %s", err)
 	}
 
 	mtcpkBuilder := cryptobyte.NewBuilder(nil)
@@ -587,7 +587,7 @@ func (f *Frontier) AppendEntry(mtcle *entry.MTCLogEntry, mtcpk *pubkey.MTCPublic
 	})
 	pubkeyBytes, err := mtcpkBuilder.Bytes()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("marshaling MTCPublicKey bundle entry: %s", err)
 	}
 
 	f.pubkeyTile.append(pubkeyBytes)
@@ -768,6 +768,8 @@ func writeTile(
 	}
 
 	key := path.Join(prefix, tilePath(coords))
+	bucket := s3c.Bucket()
+	url := fmt.Sprintf("s3://%s/%s", bucket, key)
 
 	var contentEncoding *string
 	if compress {
@@ -777,12 +779,12 @@ func writeTile(
 		gzipWriter := gzip.NewWriter(&buf)
 		_, err := gzipWriter.Write(body)
 		if err != nil {
-			return err
+			return fmt.Errorf("gzipping for %s: %s", url, err)
 		}
 
 		err = gzipWriter.Close()
 		if err != nil {
-			return err
+			return fmt.Errorf("closing gzipper for %s: %s", url, err)
 		}
 
 		body = buf.Bytes()
@@ -791,7 +793,6 @@ func writeTile(
 	contentType := "application/octet-stream"
 	cacheControl := "public, max-age=604800, immutable"
 
-	bucket := s3c.Bucket()
 	_, err := s3c.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:          &bucket,
 		Key:             &key,
@@ -801,7 +802,7 @@ func writeTile(
 		Body:            bytes.NewReader(body),
 	})
 	if err != nil {
-		return fmt.Errorf("writing s3://%s/%s: %w", s3c.Bucket(), key, err)
+		return fmt.Errorf("writing %s: %w", url, err)
 	}
 	return nil
 }
@@ -867,39 +868,41 @@ func getTile(ctx context.Context, s3c simpleS3Reader, coords tlog.Tile, prefix s
 
 	key := path.Join(prefix, tilePath(coords))
 	bucket := s3c.Bucket()
+	url := fmt.Sprintf("s3://%s/%s", bucket, key)
+
 	resp, err := s3c.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: &bucket,
 		Key:    &key,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("fetching s3://%s/%s: %w", bucket, key, err)
+		return nil, fmt.Errorf("fetching %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading tile storage response body for %s: %s", url, err)
 	}
 
 	if resp.ContentEncoding != nil && *resp.ContentEncoding == "gzip" {
 		gzipReader, err := gzip.NewReader(bytes.NewReader(body))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("reading gzip header for %s: %s", url, err)
 		}
 
 		decompressed, err := io.ReadAll(gzipReader)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("decompressing tile storage response body for %s: %s", url, err)
 		}
 
 		err = gzipReader.Close()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("closing gzip reader for %s: %s", url, err)
 		}
 		body = decompressed
 	}
 
 	if len(body) == 0 {
-		return nil, fmt.Errorf("shouldn't happen: read empty tile body")
+		return nil, fmt.Errorf("shouldn't happen: read empty tile body for %s", url)
 	}
 
 	return body, nil

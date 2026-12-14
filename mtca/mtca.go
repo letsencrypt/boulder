@@ -268,14 +268,14 @@ func (m *mtca) InitLog(ctx context.Context) error {
 
 		caSig, signedNote, err = m.signCheckpoint(firstCheckpoint)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("signing first checkpoint: %s", err)
 		}
 
 		firstCheckpoint.MTCASignature = caSig
 
 		err = tx.InsertFirstCheckpoint(ctx, firstCheckpoint)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("inserting first checkpoint into DB: %s", err)
 		}
 
 		return nil, nil
@@ -286,7 +286,7 @@ func (m *mtca) InitLog(ctx context.Context) error {
 
 	err = candidate.Publish(ctx, m.s3c, m.logID.TilePrefix())
 	if err != nil {
-		return err
+		return fmt.Errorf("publishing tiles: %s", err)
 	}
 
 	m.frontier = candidate
@@ -387,7 +387,7 @@ func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.Iss
 	dnsNames, ipAddresses, err := identifier.FromProtoSlice(req.Identifiers).ToValues()
 	if err != nil {
 		m.metrics.issueAttempts.With(prometheus.Labels{"result": "failed: identifier values"}).Inc()
-		return nil, err
+		return nil, fmt.Errorf("converting identifiers: %s", err)
 	}
 
 	// Placeholder serial; will be omitted from the TBSCertificateLogEntry.
@@ -595,7 +595,7 @@ func (m *mtca) sequence(ctx context.Context) error {
 	for _, e := range entries {
 		entryIndex, err := candidate.AppendEntry(e.mtcle, e.mtcpk)
 		if err != nil {
-			return err
+			return fmt.Errorf("adding entry to frontier: %s", err)
 		}
 		serial, err := core.EncodeMTCSerial(m.logID.LogNumber(), entryIndex)
 		if err != nil {
@@ -603,14 +603,14 @@ func (m *mtca) sequence(ctx context.Context) error {
 		}
 		mtcleBytes, err := e.mtcle.Marshal()
 		if err != nil {
-			return err
+			return fmt.Errorf("marshaling MTCLogEntry: %s", err)
 		}
 		entryHash := tlog.RecordHash(mtcleBytes)
 		// e.mtcpk.Pubkey() is nil when the entry is `null_entry` (for instance, the zeroth entry in a tree).
 		// Since the zeroth entry doesn't go through sequence() and we don't otherwise produce `null_entry`,
 		// treat it as an error just in case.
 		if e.mtcpk.Pubkey() == nil {
-			return fmt.Errorf("shouldn't happen: nil pubkey")
+			return fmt.Errorf("shouldn't happen: nil pubkey during sequence()")
 		}
 		spkiHash := sha256.Sum256(e.mtcpk.Pubkey())
 		serialMetadata = append(serialMetadata, &treedb.SerialMetadataModel{
@@ -667,10 +667,10 @@ func (m *mtca) sequence(ctx context.Context) error {
 		// Lock the latestCheckpoint row for this mtcLogID.
 		latestID, err := tx.SelectLatestForUpdate(ctx, m.logID.String())
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("SELECT ... FOR UPDATE of latestCheckpoint: %s", err)
 		}
 		if latestID != latest.ID {
-			return nil, fmt.Errorf("latestCheckpoint changed during sequencing from %d to %d. multiple writers?",
+			return nil, fmt.Errorf("latestCheckpoint changed from %d to %d. multiple writers?",
 				latest.ID, latestID)
 		}
 
@@ -680,24 +680,24 @@ func (m *mtca) sequence(ctx context.Context) error {
 		// Note: InsertCheckpoint() updates the ID field of its parameter.
 		err = tx.InsertCheckpoint(ctx, newCheckpoint)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("inserting new DB checkpoint: %s", err)
 		}
 
 		err = tx.AddSerials(ctx, serialMetadata)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("adding metadata for serial numbers: %s", err)
 		}
 
 		err = tx.SetLatestCheckpointID(ctx, m.logID.String(), latestID, newCheckpoint.ID)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("updating latestCheckpoint row: %s", err)
 		}
 
 		return nil, nil
 	})
 	if err != nil {
 		m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "failed"}).Observe(m.clk.Since(txStart).Seconds())
-		return err
+		return fmt.Errorf("in sequence precommit transaction: %s", err)
 	}
 	m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "success"}).Observe(m.clk.Since(txStart).Seconds())
 
@@ -806,7 +806,7 @@ func (m *mtca) promote(ctx context.Context) error {
 	if m.frontier == nil || m.frontier.TreeSize() < latestFromTiles.Tree.N {
 		frontier, err := tiles.LoadFrontier(ctx, m.s3c, latestFromTiles.Tree, m.logID.TilePrefix())
 		if err != nil {
-			return err
+			return fmt.Errorf("loading fresh frontier: %s", err)
 		}
 		m.frontier = frontier
 		m.metrics.treeSize.Set(float64(m.frontier.TreeSize()))
@@ -826,7 +826,7 @@ func (m *mtca) promote(ctx context.Context) error {
 
 	err = latestFromDB.Valid()
 	if err != nil {
-		return err
+		return fmt.Errorf("validating latest DB checkpoint data format: %s", err)
 	}
 
 	latestTreeFromDB := tlog.Tree{
@@ -840,7 +840,7 @@ func (m *mtca) promote(ctx context.Context) error {
 		// If we have a signature from the DB, verify it.
 		signedNote, err = m.checkpointNote(latestTreeFromDB, latestFromDB.MTCASignature)
 		if err != nil {
-			return err
+			return fmt.Errorf("verifying DB checkpoint signature: %s", err)
 		}
 		// If we have a signature from the DB, _and_ the DB checkpoint agrees
 		// with the signed checkpoint note, no work is needed.
@@ -860,7 +860,7 @@ func (m *mtca) promote(ctx context.Context) error {
 		m.s3c, m.logID.TilePrefix(),
 		latestTreeFromDB)
 	if err != nil {
-		return err
+		return fmt.Errorf("appending pending entries to frontier: %s", err)
 	}
 
 	// Write the tiles to a live serving location.
@@ -911,14 +911,14 @@ func (m *mtca) promote(ctx context.Context) error {
 func (m *mtca) signCheckpoint(c *treedb.CheckpointModel) ([]byte, []byte, error) {
 	err := c.Valid()
 	if err != nil {
-		return nil, nil, fmt.Errorf("validating checkpoint: %s", err)
+		return nil, nil, fmt.Errorf("validating DB checkpoint data format: %s", err)
 	}
 
 	if len(c.MTCASignature) > 0 {
-		return nil, nil, errors.New("already MTCA-signed")
+		return nil, nil, errors.New("DB checkpoint is already MTCA-signed")
 	}
 	if len(c.MirrorSignature) > 0 {
-		return nil, nil, errors.New("already mirror-signed")
+		return nil, nil, errors.New("DB checkpoint is already mirror-signed")
 	}
 
 	tree := tlog.Tree{N: c.TreeSize, Hash: tlog.Hash(c.RootHash)}
@@ -929,7 +929,7 @@ func (m *mtca) signCheckpoint(c *treedb.CheckpointModel) ([]byte, []byte, error)
 
 	signedNote, err := m.checkpointNote(tree, mtcaCosignatureLine)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("self-verifying checkpoint after signing: %s", err)
 	}
 	return mtcaCosignatureLine, signedNote, nil
 }
