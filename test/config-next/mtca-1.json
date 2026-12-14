@@ -5,6 +5,8 @@
 			"logNumber": 3
 		},
 		"sequencingPeriod": "100ms",
+		"sequencingTimeout": "8s",
+		"maxPoolSize": 100,
 		"db": {
 			"dbConnectFile": "test/secrets/mtca1_dburl"
 		},

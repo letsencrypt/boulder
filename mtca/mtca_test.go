@@ -106,6 +106,8 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 		map[string]*issuance.Profile{"mtcExample": profile},
 		logID,
 		100*time.Millisecond,
+		2*time.Second,
+		100,
 		newFakeDB(logID.String()),
 		fs3,
 		logger,
