@@ -67,7 +67,7 @@ func TestECGenerate(t *testing.T) {
 	_, _, err = generateKeyPair(s, "", gen)
 	test.AssertError(t, err, "generateKeyPair didn't fail on publicKey error")
 
-	// Test generateKeyPair fails when ecVerify fails
+	// Test generateKeyPair fails when GenerateRandom fails
 	ctx.GetAttributeValueFunc = func(pkcs11.SessionHandle, pkcs11.ObjectHandle, []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
 		return []*pkcs11.Attribute{
 			pkcs11.NewAttribute(pkcs11.CKA_EC_PARAMS, []byte{6, 8, 42, 134, 72, 206, 61, 3, 1, 7}),

@@ -64,7 +64,7 @@ func TestRSAGenerate(t *testing.T) {
 	_, _, err = generateKeyPair(s, "", newRSAKeyGen(1024))
 	test.AssertError(t, err, "generateKeyPair didn't fail on publicKey error")
 
-	// Test generateKeyPair fails when rsaVerify fails
+	// Test generateKeyPair fails when GenerateRandom fails
 	ctx.GetAttributeValueFunc = func(pkcs11.SessionHandle, pkcs11.ObjectHandle, []*pkcs11.Attribute) ([]*pkcs11.Attribute, error) {
 		return []*pkcs11.Attribute{
 			pkcs11.NewAttribute(pkcs11.CKA_PUBLIC_EXPONENT, big.NewInt(int64(priv.E)).Bytes()),
