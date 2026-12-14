@@ -516,7 +516,8 @@ func (m *mtca) sequenceWithMetrics(ctx context.Context, since time.Time) error {
 // sequence takes all entries from the pool, writes them to tile storage, and
 // writes a new unsigned checkpoint to the database, along with serial metadata.
 // Once that unsigned checkpoint is written, we consider ourselves committed to
-// that checkpoint.  Calls promote() to finish the process.
+// that checkpoint.  Calls promote() to finish the process, then signs and stores
+// the covering subtrees.
 //
 // Also, before doing any work, attempts to promote() any previously unfinished work.
 //
