@@ -152,6 +152,9 @@ func New(
 	if sequencingTimeout == 0 {
 		sequencingTimeout = 8 * time.Second
 	}
+	if maxPoolSize == 0 {
+		maxPoolSize = 100
+	}
 
 	m := &mtca{
 		issuer:   issuer,
