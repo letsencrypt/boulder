@@ -40,9 +40,6 @@ import (
 	"github.com/letsencrypt/boulder/trees/treedb"
 )
 
-// maximum pool size, and upper bound for associated metric buckets
-const maxPoolSize int = 100
-
 var ErrIssuanceLogAlreadyInitialized = errors.New("issuance log already initialized")
 var ErrCheckpointNotReady = errors.New("not ready - no mirror signature")
 var ErrCheckpointChanged = errors.New("served checkpoint is not the one this MTCA last wrote")
@@ -75,7 +72,7 @@ func roundedExponentialBucketsRange(min, max float64, count, decimals int) []flo
 	return rounded
 }
 
-func newMTCAMetrics(register prometheus.Registerer) *mtcaMetrics {
+func newMTCAMetrics(register prometheus.Registerer, maxPoolSize int) *mtcaMetrics {
 	issueAttempts := promauto.With(register).NewCounterVec(prometheus.CounterOpts{
 		Name: "mtca_issue_attempts_total",
 		Help: "Total count of Issue attempts, with result as success, or a selection of error reasons",
@@ -134,6 +131,8 @@ func New(
 	profiles map[string]*issuance.Profile,
 	logID *issuancelog.ID,
 	sequencingPeriod time.Duration,
+	sequencingTimeout time.Duration,
+	maxPoolSize int,
 	treeDB checkpointDB,
 	s3c simpleS3,
 	logger blog.Logger,
@@ -150,6 +149,9 @@ func New(
 	if sequencingPeriod == 0 {
 		return nil, errors.New("sequencingPeriod must be non-zero")
 	}
+	if sequencingTimeout == 0 {
+		sequencingTimeout = 8 * time.Second
+	}
 
 	m := &mtca{
 		issuer:   issuer,
@@ -157,7 +159,8 @@ func New(
 		logID:    logID,
 		pool:     &pool{maxSize: maxPoolSize},
 
-		sequencingPeriod: sequencingPeriod,
+		sequencingPeriod:  sequencingPeriod,
+		sequencingTimeout: sequencingTimeout,
 
 		treedb: treeDB,
 		s3c:    s3c,
@@ -165,7 +168,7 @@ func New(
 		// A consistent "issuer" label (as the string of the CA relative OID)
 		// makes every MTCA metric more ergonomic versus, for example, a
 		// deployment instance ID.
-		metrics: newMTCAMetrics(prometheus.WrapRegistererWith(prometheus.Labels{"issuer": logID.CAID().String()}, registry)),
+		metrics: newMTCAMetrics(prometheus.WrapRegistererWith(prometheus.Labels{"issuer": logID.CAID().String()}, registry), maxPoolSize),
 		clk:     clk,
 	}
 
@@ -211,7 +214,8 @@ type mtca struct {
 	// Not safe for concurrent reading and writing.
 	frontier *tiles.Frontier
 
-	sequencingPeriod time.Duration
+	sequencingPeriod  time.Duration
+	sequencingTimeout time.Duration
 
 	// TODO: decide whether we want to route this through the SA or an SA-like object,
 	// or keep a direct DB connection from the MTCA.
@@ -534,14 +538,17 @@ func (m *mtca) Loop(ctx context.Context) {
 // sequenceWithMetrics is a wrapper around the primary sequence() call to
 // facilitate collection and testability of metrics.
 func (m *mtca) sequenceWithMetrics(ctx context.Context, since time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, m.sequencingTimeout)
+	defer cancel()
+
 	// sequence pass duration measurement (via `start``) is distinct from total
 	// sequencing period timeout measurement (via parameter `since`)
 	start := m.clk.Now()
 	err := m.sequence(ctx)
 	if err != nil {
 		if errors.Is(err, ErrCheckpointNotReady) {
-			if m.clk.Since(since) > 10*m.sequencingPeriod {
-				m.log.Error(ctx, "can't sequence, latest checkpoint lacks mirror cosignature", err,
+			if m.clk.Since(since) > 10*m.sequencingTimeout {
+				m.log.Error(ctx, "sequencing stalled, latest checkpoint lacks mirror cosignature", err,
 					slog.Duration("wait", m.clk.Since(since).Round(time.Millisecond)))
 				m.metrics.sequenceDuration.With(prometheus.Labels{"result": "timeout"}).Observe(m.clk.Since(start).Seconds())
 			}

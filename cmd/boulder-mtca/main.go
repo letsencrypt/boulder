@@ -53,8 +53,23 @@ type Config struct {
 			Issuers []issuance.IssuerConfig `validate:"min=1,dive"`
 		}
 
-		// SequencingPeriod controls how frequently the MTCA sequences a batch and signs a checkpoint.
+		// SequencingPeriod controls how frequently the MTCA tries to sequence a
+		// batch and signs a checkpoint.  In practice, the MTCA will not
+		// sequence any faster than it takes to get a mirror checkpoint
+		// signature via the mtpublisher, since the MTCA will refuse to make
+		// progress until it has one.
+		//
+		// However, since this also controls how frequently the MTCA checks to
+		// see if such a signature is available, it should be set low on the
+		// order of 50ms.
 		SequencingPeriod config.Duration `validate:"required"`
+
+		// SequencingTimeout controls when to give up on sequencing and error.
+		// This should be fairly generous, on the order of seconds.
+		SequencingTimeout config.Duration
+
+		// MaxPoolSize controls how many entries the MTCA can hold for the next sequencing run. Past this, MTCA errors.
+		MaxPoolSize int
 	}
 
 	Syslog        blog.Config
@@ -162,6 +177,8 @@ func main() {
 		profiles,
 		logID,
 		c.MTCA.SequencingPeriod.Duration,
+		c.MTCA.SequencingTimeout.Duration,
+		c.MTCA.MaxPoolSize,
 		treedb.New(dbMap),
 		s3c,
 		slogger,
