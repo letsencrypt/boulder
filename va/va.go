@@ -479,6 +479,7 @@ func (va *ValidationAuthorityImpl) validateChallenge(
 	token string,
 	keyAuthorization string,
 	accountURI string,
+	ClientPayload []byte,
 ) ([]core.ValidationRecord, error) {
 	switch kind {
 	case core.ChallengeTypeHTTP01:
@@ -492,7 +493,7 @@ func (va *ValidationAuthorityImpl) validateChallenge(
 			wildcard := strings.HasPrefix(ident.Value, "*.")
 			// Strip a (potential) leading wildcard token from the identifier.
 			ident.Value = strings.TrimPrefix(ident.Value, "*.")
-			return va.validateDNSPersist01(ctx, ident, accountURI, keyAuthorization, wildcard)
+			return va.validateDNSPersist01(ctx, ident, accountURI, keyAuthorization, wildcard, ClientPayload)
 		}
 	case core.ChallengeTypeTLSALPN01:
 		return va.validateTLSALPN01(ctx, ident, keyAuthorization)
@@ -814,6 +815,7 @@ func (va *ValidationAuthorityImpl) DoDCV(ctx context.Context, req *vapb.PerformV
 		chall.Token,
 		req.ExpectedKeyAuthorization,
 		accountURI,
+		req.ClientPayload,
 	)
 
 	// Stop the clock for local validation latency.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -192,9 +193,38 @@ func checkDNSPersistRecord(params *dnsPersistIssueValueParams, alloweddigests []
 	return nil
 }
 
-func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ident identifier.ACMEIdentifier, AccountURI string, keyAuthorization string, wildcardName bool) ([]core.ValidationRecord, error) {
+func (va *ValidationAuthorityImpl) validateDNSPersist01(
+	ctx context.Context,
+	ident identifier.ACMEIdentifier,
+	AccountURI string,
+	keyAuthorization string,
+	wildcardName bool,
+	ClientPayload []byte) ([]core.ValidationRecord, error) {
 	if ident.Type != identifier.TypeDNS {
 		return nil, berrors.MalformedError("Identifier type for DNS-PERSIST-01 challenge was not DNS")
+	}
+	targetdomain := ident.Value
+	var challengeUpdate struct {
+		AncestorDomain string `json:"ancestorDomain,omitempty"`
+	}
+	// do rough early check here so we can send client error early without invalidating order
+	err := json.Unmarshal(ClientPayload, &challengeUpdate)
+	if len(ClientPayload) != 0 && err != nil {
+		return nil, berrors.MalformedError("Error unmarshaling challenge response: %s", err)
+	}
+
+	if challengeUpdate.AncestorDomain != "" {
+		if !strings.HasSuffix(ident.Value, challengeUpdate.AncestorDomain) ||
+			ident.Value == challengeUpdate.AncestorDomain {
+			return nil, berrors.MalformedError("%s is not ancestor domain of %s",
+				challengeUpdate.AncestorDomain, ident.Value)
+		}
+		if !strings.Contains(challengeUpdate.AncestorDomain, ".") {
+			return nil, berrors.MalformedError("%s is not valid domain",
+				challengeUpdate.AncestorDomain)
+		}
+		targetdomain = challengeUpdate.AncestorDomain
+		wildcardName = true
 	}
 
 	if va.issuerDomain == "" {
@@ -211,7 +241,7 @@ func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ide
 		return nil, berrors.InternalServerError("couldn't fetch account key thumbprint for %s", AccountURI)
 	}
 
-	challengeSubdomain := fmt.Sprintf("%s.%s", core.DNSPersistPrefix, ident.Value)
+	challengeSubdomain := fmt.Sprintf("%s.%s", core.DNSPersistPrefix, targetdomain)
 	txts, resolver, err := va.dnsClient.LookupTXT(ctx, challengeSubdomain)
 	if err != nil {
 		return nil, berrors.DNSError("Retrieving TXT records for DNS-PERSIST-01 challenge: %s", err)
@@ -241,7 +271,7 @@ func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ide
 		}
 
 		// get valid account hashes for this algorithms
-		domainDigest, err := craftAccountDigest(params.accountDigest, ident.Value, accThumbprintStr, AccountURI)
+		domainDigest, err := craftAccountDigest(params.accountDigest, targetdomain, accThumbprintStr, AccountURI)
 		if err != nil {
 			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
 				"Checking DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err))
@@ -252,12 +282,12 @@ func (va *ValidationAuthorityImpl) validateDNSPersist01(ctx context.Context, ide
 		err = checkDNSPersistRecord(params, []string{domainDigest, globalDigest}, wildcardName, validatedAt)
 		if err != nil {
 			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
-				"Checking DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s, %s", receivedIssuer, err, []string{domainDigest, globalDigest}))
+				"Checking DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err))
 			continue
 		}
 
 		return []core.ValidationRecord{{
-			Hostname:      ident.Value,
+			Hostname:      targetdomain,
 			ResolverAddrs: []string{resolver},
 		}}, nil
 	}

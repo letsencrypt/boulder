@@ -139,7 +139,8 @@
 			"WFECallsRAForGetOrder": true,
 			"PropagateCancels": true,
 			"CheckIdentifiersPaused": true,
-			"DNSPersist01Enabled": true
+			"DNSPersist01Enabled": true,
+			"PassChallengeUpdatePayload": true
 		},
 		"certProfiles": {
 			"legacy": "The normal profile you know and love",

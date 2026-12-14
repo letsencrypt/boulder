@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -36,6 +37,7 @@ import (
 	"github.com/letsencrypt/boulder/features"
 	"github.com/letsencrypt/boulder/goodkey"
 	bgrpc "github.com/letsencrypt/boulder/grpc"
+	"github.com/letsencrypt/boulder/iana"
 	"github.com/letsencrypt/boulder/identifier"
 	"github.com/letsencrypt/boulder/issuance"
 	blog "github.com/letsencrypt/boulder/log"
@@ -1575,6 +1577,33 @@ func (ra *RegistrationAuthorityImpl) PerformValidation(
 		return nil, berrors.InternalServerError("could not compute expected key authorization value")
 	}
 
+	if features.Get().PassChallengeUpdatePayload {
+		var challengeUpdate struct {
+			AncestorDomain string `json:"ancestorDomain,omitempty"`
+		}
+		// do rough early check here so we can send client error early without invalidating order
+		err := json.Unmarshal(req.ClientPayload, &challengeUpdate)
+		if err != nil {
+			return nil, berrors.MalformedError("Error unmarshaling challenge response: %s", err)
+		}
+		if challengeUpdate.AncestorDomain != "" {
+			if ch.Type != core.ChallengeTypeDNSPersist01 {
+				return nil, berrors.UnauthorizedError("This challenge type does not allow validating by ancestor domain")
+			} else {
+				if !strings.HasSuffix(authz.Identifier.Value, "."+challengeUpdate.AncestorDomain) {
+					return nil, berrors.MalformedError("%s is not ancestor domain of %s",
+						challengeUpdate.AncestorDomain, authz.Identifier.Value)
+				}
+				// if PA is not willing to issue this domain it'd likely public suffix itself
+				publicsuffix, err := iana.ExtractSuffix(challengeUpdate.AncestorDomain)
+				if publicsuffix == challengeUpdate.AncestorDomain || err != nil {
+					return nil, berrors.MalformedError("ancestorDomain %s is too generic",
+						challengeUpdate.AncestorDomain)
+				}
+			}
+		}
+	}
+
 	// Double check before sending to VA
 	if cErr := ch.CheckPending(); cErr != nil {
 		return nil, berrors.MalformedError("cannot validate challenge: %s", cErr.Error())
@@ -1599,6 +1628,7 @@ func (ra *RegistrationAuthorityImpl) PerformValidation(
 				Challenge:                &corepb.Challenge{Type: string(ch.Type), Status: string(ch.Status), Token: ch.Token},
 				Authz:                    &vapb.AuthzMeta{Id: authz.ID, RegID: authz.RegistrationID},
 				ExpectedKeyAuthorization: expectedKeyAuthorization,
+				ClientPayload:            req.ClientPayload,
 			},
 			&vapb.IsCAAValidRequest{
 				Identifier:       authz.Identifier.ToProto(),

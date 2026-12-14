@@ -66,14 +66,12 @@ func TestDNSPersist01HappyPath(t *testing.T) {
 		t.Fatal("dns-persist-01 challenge not offered by server")
 	}
 
-	/* eggsampler/acme 1.3.X have old name for issuerDomainName, disable until they update
 	if len(chal.IssuerDomainNames) == 0 {
 		t.Fatal("dns-persist-01 challenge missing issuer-domain-names")
-	} */
+	}
 
 	// FIXME: change back to chal's IssuerDomainNames and generate new recode per each dmoan cache after eggsampler updates
-	//record := fmt.Sprintf("%s;accounturi=%s", c.Client.Directory().Meta.CaaIdentities[0], c.Account.URL)
-	record := encodeDNSPersist01AccountDigest(c.Client.Directory().Meta.CaaIdentities[0], c.Account, domain, false)
+	record := acme.EncodeDNSPersist01AccountDigest(c.Client.Directory().Meta.IssuerDomainNames[0], c.Account, domain, false)
 	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
 	if err != nil {
 		t.Fatalf("adding DNS response: %s", err)
@@ -666,5 +664,71 @@ func TestDNSPersist01PersistUntilPast(t *testing.T) {
 	}
 	if !strings.Contains(prob.Detail, "is after persistUntil") {
 		t.Fatalf("updating challenge: expected persistUntil error, got %s", prob.Detail)
+	}
+}
+
+func TestDNSPersist01UsingAncestor(t *testing.T) {
+	t.Parallel()
+
+	if os.Getenv("BOULDER_CONFIG_DIR") == "test/config" {
+		t.Skip("Test requires dns-persist-01 to be enabled")
+	}
+
+	domain := random_domain()
+	subDomain := fmt.Sprintf("sub.%s", domain)
+
+	c, err := makeClient()
+	if err != nil {
+		t.Fatalf("creating client: %s", err)
+	}
+
+	idents := []acme.Identifier{{Type: "dns", Value: subDomain}}
+
+	order, err := c.Client.NewOrder(c.Account, idents)
+	if err != nil {
+		t.Fatalf("creating new order: %s", err)
+	}
+
+	authzURL := order.Authorizations[0]
+	auth, err := c.Client.FetchAuthorization(c.Account, authzURL)
+	if err != nil {
+		t.Fatalf("fetching authorization: %s", err)
+	}
+
+	chal, ok := auth.ChallengeMap[acme.ChallengeTypeDNSPersist01]
+	if !ok {
+		t.Fatal("dns-persist-01 challenge not offered by server")
+	}
+
+	issuer := c.Client.Directory().Meta.CaaIdentities[0]
+	record := encodeDNSPersist01AccountDigest(issuer, c.Account, domain, true)
+	_, err = testSrvClient.AddDNSPersist01Response(domain, record)
+	if err != nil {
+		t.Fatalf("adding DNS response: %s", err)
+	}
+	t.Cleanup(func() {
+		_, err := testSrvClient.RemoveDNSPersist01Response(domain)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	var cupdate struct {
+		AncestorDomain string `json:"ancestorDomain,omitempty"`
+	}
+	cupdate.AncestorDomain = domain
+	// use payload
+	chal, err = c.Client.UpdateChallengeWithPayload(c.Account, chal, cupdate)
+	if err != nil {
+		t.Fatalf("updating challenge: %s", err)
+	}
+
+	auth, err = c.Client.FetchAuthorization(c.Account, authzURL)
+	if err != nil {
+		t.Fatalf("fetching authorization after challenge update: %s", err)
+	}
+
+	if auth.Status != "valid" {
+		t.Fatalf("expected authorization status to be 'valid', got '%s'", auth.Status)
 	}
 }

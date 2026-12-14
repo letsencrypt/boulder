@@ -1383,7 +1383,8 @@ func (wfe *WebFrontEndImpl) postChallenge(
 		// a KeyAuthorization field. This is no longer the case, since both sides can
 		// calculate the key authorization as needed. We unmarshal here only to check
 		// that the POST body is valid JSON. Any data/fields included are ignored to
-		// be kind to ACMEv2 implementations that still send a key authorization.
+		// be kind to ACMEv2 implementations that still send a key authorization,
+		// unless challenge type itself expects some payload/parameter in it.
 		var challengeUpdate struct {
 			AncestorDomain string `json:"ancestorDomain,omitempty"`
 		}
@@ -1397,7 +1398,7 @@ func (wfe *WebFrontEndImpl) postChallenge(
 			if authz.Challenges[challengeIndex].Type != core.ChallengeTypeDNSPersist01 {
 				wfe.sendError(response, logEvent, probs.ServerInternal("Currently does not support ancestordomain"), err)
 				return
-			} else {
+			} else if !features.Get().PassChallengeUpdatePayload {
 				wfe.sendError(response, logEvent, probs.Malformed("Ancestordomain challenge parmenter is only for dns-persist-01 challenge"), err)
 				return
 			}
@@ -1409,10 +1410,16 @@ func (wfe *WebFrontEndImpl) postChallenge(
 			return
 		}
 
-		authzPB, err = wfe.ra.PerformValidation(ctx, &rapb.PerformValidationRequest{
+		reqParam := &rapb.PerformValidationRequest{
 			Authz:          authzPB,
 			ChallengeIndex: int64(challengeIndex),
-		})
+		}
+
+		if features.Get().PassChallengeUpdatePayload {
+			reqParam.ClientPayload = body
+		}
+
+		authzPB, err = wfe.ra.PerformValidation(ctx, reqParam)
 		if err != nil || core.IsAnyNilOrZero(authzPB.Id, authzPB.Identifier, authzPB.Status, authzPB.Expires) {
 			wfe.sendError(response, logEvent, web.ProblemDetailsForError(err, "Unable to update challenge"), err)
 			return

@@ -2,6 +2,7 @@ package va
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"testing"
@@ -436,7 +437,81 @@ func TestValidateDNSPersist01(t *testing.T) {
 			fc.Set(time.Now())
 			va.clk = fc
 
-			_, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS(domain), accountURI, expectedKeyAuthorization, tc.wildcard)
+			_, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS(domain), accountURI, expectedKeyAuthorization, tc.wildcard, []byte{})
+			if tc.expectProbType == "" {
+				test.AssertNotError(t, err, "expected validation to succeed")
+				return
+			}
+
+			test.AssertError(t, err, "expected validation failure")
+			prob := detailedError(err)
+			test.AssertEquals(t, prob.Type, tc.expectProbType)
+			test.AssertContains(t, prob.Detail, tc.expectDetailContains)
+		})
+	}
+}
+
+func TestValidateDNSPersist01WithAncestor(t *testing.T) {
+	t.Parallel()
+
+	const (
+		domain    = "example.com"
+		challHost = "_validation-persist.example.com"
+		subdomain = "sub.example.com"
+	)
+
+	accountURI := accountURIPrefixes[0] + "1"
+	accountDigest, _ := craftAccountDigest("sha-256", domain, expectedThumbprint, accountURI)
+
+	testCases := []struct {
+		name                 string
+		txtRecords           []string
+		wildcard             bool
+		dnsErr               error
+		expectProbType       probs.ProblemType
+		expectDetailContains string
+		subdomain            string
+	}{
+		{
+			name: "Valid wildcard record succeeds",
+			txtRecords: []string{
+				"letsencrypt.org;accountdigest=" + accountDigest + ";policy=wildcard",
+			},
+			wildcard:  true,
+			subdomain: subdomain,
+		},
+		{
+			name: "if using ancestor wildcard policy is required",
+			txtRecords: []string{
+				"letsencrypt.org;accountdigest=" + accountDigest,
+			},
+			wildcard:             false,
+			subdomain:            subdomain,
+			expectProbType:       probs.UnauthorizedProblem,
+			expectDetailContains: "policy mismatch",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var challengeUpdate struct {
+				AncestorDomain string `json:"ancestorDomain,omitempty"`
+			}
+			challengeUpdate.AncestorDomain = domain
+			cpayload, _ := json.Marshal(challengeUpdate)
+
+			va, _ := setup(nil, "", nil, &dnsPersistFakeDNS{
+				records: map[string][]string{
+					challHost: tc.txtRecords,
+				},
+				err: tc.dnsErr,
+			})
+			fc := clock.NewFake()
+			fc.Set(time.Now())
+			va.clk = fc
+
+			_, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS(subdomain), accountURI, expectedKeyAuthorization, tc.wildcard, cpayload)
 			if tc.expectProbType == "" {
 				test.AssertNotError(t, err, "expected validation to succeed")
 				return
@@ -475,7 +550,7 @@ func TestDNSPersist01MultiStringTXTRecord(t *testing.T) {
 		},
 	})
 
-	records, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS("example.com"), accountURIPrefixes[0]+"1", expectedKeyAuthorization, false)
+	records, err := va.validateDNSPersist01(context.Background(), identifier.NewDNS("example.com"), accountURIPrefixes[0]+"1", expectedKeyAuthorization, false, []byte("{}"))
 	test.AssertNotError(t, err, "expected multi-string TXT record to validate")
 	test.AssertEquals(t, len(records), 1)
 	test.AssertEquals(t, records[0].Hostname, "example.com")
@@ -485,6 +560,6 @@ func TestDNSPersist01ValidationErrorsForNonDNSIdentifier(t *testing.T) {
 	t.Parallel()
 
 	va, _ := setup(nil, "", nil, &dnsPersistFakeDNS{})
-	_, err := va.validateDNSPersist01(context.Background(), identifier.NewIP(netip.MustParseAddr("127.0.0.1")), accountURIPrefixes[0]+"1", expectedKeyAuthorization, false)
+	_, err := va.validateDNSPersist01(context.Background(), identifier.NewIP(netip.MustParseAddr("127.0.0.1")), accountURIPrefixes[0]+"1", expectedKeyAuthorization, false, []byte("{}"))
 	test.AssertErrorIs(t, err, berrors.Malformed)
 }
