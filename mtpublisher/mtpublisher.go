@@ -141,6 +141,11 @@ func (p *mtpublisher) publishCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("selecting the latest checkpoint: %w", err)
 	}
 
+	if len(latest.MTCASignature) == 0 {
+		p.log.Info(ctx, "Waiting for latest checkpoint to have MTCA signature", blog.MTCLogID(p.logID.String()))
+		return nil
+	}
+
 	err = p.publishCheckpointInner(ctx, latest)
 	if err != nil {
 		return fmt.Errorf("checkpoint ID %d (%s size %d hash %s): %v",
@@ -157,10 +162,6 @@ func (p *mtpublisher) publishCheckpointInner(ctx context.Context, latest *treedb
 	// Assemble the checkpoint for submission to the mirrors.
 	tree := tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}
 	cp := &checkpoint.Checkpoint{Origin: p.logID.Origin(), Tree: tree}
-
-	if len(latest.MTCASignature) == 0 {
-		return fmt.Errorf("no MTCA signature")
-	}
 
 	// Reconstruct the signed note for submission to the mirrors, and verify
 	// the MTCA signature before submitting it.

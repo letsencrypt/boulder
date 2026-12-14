@@ -17,6 +17,7 @@ import (
 	"io"
 	"maps"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,6 @@ import (
 	"github.com/letsencrypt/boulder/issuance"
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
 	"github.com/letsencrypt/boulder/mtpublisher/mtpublishertest"
-	"github.com/letsencrypt/boulder/must"
 	"github.com/letsencrypt/boulder/privatekey"
 	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees"
@@ -44,6 +44,7 @@ import (
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/entry"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
+	"github.com/letsencrypt/boulder/trees/pubkey"
 	"github.com/letsencrypt/boulder/trees/tiles"
 	"github.com/letsencrypt/boulder/trees/treedb"
 )
@@ -52,9 +53,28 @@ const logNumber = 3
 
 const testTimeUnix = 888888888
 
-// setup returns a working mtca, its fake tile storage, and a cleanup
-// function, or an error.
+// setup returns a working mtca with an initialized log, and its fake tile
+// storage, or an error.
 func setup() (*mtca, *bs3test.FakeS3, error) {
+	fs3 := bs3test.New()
+	mtca, err := newTestMTCA(nil, fs3)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	err = mtca.InitLog(context.Background())
+	if err != nil {
+		return nil, nil, fmt.Errorf("initializing log: %w", err)
+	}
+
+	return mtca, fs3, nil
+}
+
+// newTestMTCA returns an mtca over the given database and tile storage, without
+// initializing the log or loading any state from them. Building a second mtca
+// over the stores of an earlier one simulates a process restart. If db is nil,
+// a new empty fakeDB is used.
+func newTestMTCA(db checkpointDB, s3c simpleS3) (*mtca, error) {
 	clk := clock.NewFake()
 
 	clk.Set(time.Unix(testTimeUnix, 0))
@@ -70,7 +90,7 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 		},
 	}, clk)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	logger := blog.NewMock()
@@ -92,35 +112,28 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 		},
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	logID, err := issuancelog.Config{CAID: "44947.4.1", LogNumber: logNumber}.Load()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	fs3 := bs3test.New()
-	mtca, err := New(
+	if db == nil {
+		db = newFakeDB(logID.String())
+	}
+
+	return New(
 		issuer,
 		map[string]*issuance.Profile{"mtcExample": profile},
 		logID,
 		100*time.Millisecond,
-		newFakeDB(logID.String()),
-		fs3,
+		db,
+		s3c,
 		logger,
 		prometheus.NewRegistry(),
 		clk)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	err = mtca.InitLog(context.Background())
-	if err != nil {
-		return nil, nil, fmt.Errorf("initializing log: %w", err)
-	}
-
-	return mtca, fs3, nil
 }
 
 type fakeDB struct {
@@ -132,6 +145,15 @@ type fakeDB struct {
 	serials map[uint64]treedb.SerialMetadataModel
 	// addSerialsErr, if non-nil, is returned by AddSerials.
 	addSerialsErr error
+	// commitErr, if non-nil, is returned by WithTransaction after the
+	// transaction has taken effect, like a commit whose response was lost.
+	commitErr error
+	// addMTCASignatureErr, if non-nil, is returned by AddMTCASignature. The
+	// signature is stored anyway if addMTCASignatureLands is set.
+	addMTCASignatureErr   error
+	addMTCASignatureLands bool
+	// insertSubtreeErr, if non-nil, is returned by InsertSubtree.
+	insertSubtreeErr error
 }
 
 func newFakeDB(mtcLogID string) *fakeDB {
@@ -168,6 +190,9 @@ func (f *fakeDB) InsertCheckpoint(ctx context.Context, c *treedb.CheckpointModel
 func (f *fakeDB) InsertSubtree(ctx context.Context, s *treedb.SubtreeModel) (_ int64, _ error) {
 	if s.MTCLogID != f.mtcLogID {
 		return 0, fmt.Errorf("wrong log")
+	}
+	if f.insertSubtreeErr != nil {
+		return 0, f.insertSubtreeErr
 	}
 	if len(f.subtrees) == 0 {
 		s.ID = 19000 // arbitrary start point for fake autoincrement
@@ -228,8 +253,12 @@ func (f *fakeDB) WithTransaction(ctx context.Context, txFunc treedb.TxFunc) (_ a
 	res, err := txFunc(f)
 	if err != nil {
 		f.serials = before
+		return res, err
 	}
-	return res, err
+	if f.commitErr != nil {
+		return nil, f.commitErr
+	}
+	return res, nil
 }
 
 func (f *fakeDB) AlreadyInitialized(ctx context.Context, mtcLogID string) (bool, error) {
@@ -256,10 +285,13 @@ func (f *fakeDB) AddMTCASignature(ctx context.Context, id int64, caSig []byte, m
 	if mtcLogID != f.mtcLogID {
 		return fmt.Errorf("wrong log")
 	}
+	if f.addMTCASignatureErr != nil && !f.addMTCASignatureLands {
+		return f.addMTCASignatureErr
+	}
 	for i, c := range f.checkpoints {
 		if c.ID == id {
 			f.checkpoints[i].MTCASignature = caSig
-			return nil
+			return f.addMTCASignatureErr
 		}
 	}
 	return fmt.Errorf("id %d not found", id)
@@ -468,7 +500,8 @@ func issueMany(t *testing.T, m *mtca, n int) <-chan issueResult {
 
 // TestWriteCheckpoint checks that writeCheckpoint creates the checkpoint only
 // when given no ETag, replaces only the checkpoint whose ETag is prevETag, and
-// otherwise returns ErrCheckpointChanged without writing.
+// otherwise returns ErrCheckpointChanged without writing. ETags come from
+// readCheckpoint, as they do in promote().
 func TestWriteCheckpoint(t *testing.T) {
 	m, fs3, err := setup()
 	if err != nil {
@@ -477,47 +510,79 @@ func TestWriteCheckpoint(t *testing.T) {
 	key := m.logID.CheckpointPath()
 	delete(fs3.Objects, key)
 
-	first, err := m.writeCheckpoint(t.Context(), []byte("first note\n"), "")
+	// signedNote returns a checkpoint signed note for a tree of the given size,
+	// which readCheckpoint will accept.
+	signedNote := func(treeSize int64) []byte {
+		t.Helper()
+		_, note, err := m.signCheckpoint(&treedb.CheckpointModel{
+			MTCLogID: m.logID.String(),
+			TreeSize: treeSize,
+			RootHash: make([]byte, tlog.HashSize),
+		})
+		if err != nil {
+			t.Fatalf("signing checkpoint of size %d: %s", treeSize, err)
+		}
+		return note
+	}
+	// readETag reads the served checkpoint, checks that it has the given tree
+	// size, and returns its ETag.
+	readETag := func(wantTreeSize int64) string {
+		t.Helper()
+		cp, etag, err := m.readCheckpoint(t.Context())
+		if err != nil {
+			t.Fatalf("reading checkpoint: %s", err)
+		}
+		if cp.Tree.N != wantTreeSize {
+			t.Errorf("served checkpoint has tree size %d, want %d", cp.Tree.N, wantTreeSize)
+		}
+		return etag
+	}
+
+	err = m.writeCheckpoint(t.Context(), signedNote(1), "")
 	if err != nil {
 		t.Fatalf("writing the first checkpoint: %s", err)
 	}
-	if string(fs3.Objects[key].Data) != "first note\n" {
-		t.Errorf("stored checkpoint = %q, want %q", fs3.Objects[key].Data, "first note\n")
-	}
+	first := readETag(1)
 
-	second, err := m.writeCheckpoint(t.Context(), []byte("second note\n"), first)
+	err = m.writeCheckpoint(t.Context(), signedNote(2), first)
 	if err != nil {
 		t.Fatalf("replacing the checkpoint: %s", err)
 	}
-	if string(fs3.Objects[key].Data) != "second note\n" {
-		t.Errorf("stored checkpoint = %q, want %q", fs3.Objects[key].Data, "second note\n")
-	}
-
+	second := readETag(2)
 	if second == first {
 		t.Error("ETag did not change with the checkpoint's contents")
 	}
 
-	_, err = m.writeCheckpoint(t.Context(), []byte("third note\n"), "")
+	// The ETag from before the last write no longer matches.
+	err = m.writeCheckpoint(t.Context(), signedNote(3), first)
 	if !errors.Is(err, ErrCheckpointChanged) {
-		t.Errorf("writeCheckpoint creating over an existing checkpoint = %s, want ErrCheckpointChanged", err)
+		t.Errorf("writeCheckpoint with a stale ETag = %v, want ErrCheckpointChanged", err)
 	}
-	if string(fs3.Objects[key].Data) != "second note\n" {
-		t.Errorf("stored checkpoint = %q, want %q", fs3.Objects[key].Data, "second note\n")
+	readETag(2)
+
+	err = m.writeCheckpoint(t.Context(), signedNote(3), "")
+	if !errors.Is(err, ErrCheckpointChanged) {
+		t.Errorf("writeCheckpoint creating over an existing checkpoint = %v, want ErrCheckpointChanged", err)
 	}
+	readETag(2)
 
 	fs3.Objects[key] = bs3test.StoredObject{Data: []byte("foreign note\n"), ETag: "\"foreign\""}
-	_, err = m.writeCheckpoint(t.Context(), []byte("fourth note\n"), second)
+	err = m.writeCheckpoint(t.Context(), signedNote(4), second)
 	if !errors.Is(err, ErrCheckpointChanged) {
-		t.Errorf("writeCheckpoint over another writer's checkpoint = %s, want ErrCheckpointChanged", err)
+		t.Errorf("writeCheckpoint over another writer's checkpoint = %v, want ErrCheckpointChanged", err)
 	}
 	if string(fs3.Objects[key].Data) != "foreign note\n" {
 		t.Errorf("stored checkpoint = %q, want the other writer's %q", fs3.Objects[key].Data, "foreign note\n")
 	}
 
 	delete(fs3.Objects, key)
-	_, err = m.writeCheckpoint(t.Context(), []byte("fifth note\n"), second)
+	err = m.writeCheckpoint(t.Context(), signedNote(5), second)
 	if !errors.Is(err, ErrCheckpointChanged) {
-		t.Errorf("writeCheckpoint replacing a deleted checkpoint = %s, want ErrCheckpointChanged", err)
+		t.Errorf("writeCheckpoint replacing a deleted checkpoint = %v, want ErrCheckpointChanged", err)
+	}
+	_, ok := fs3.Objects[key]
+	if ok {
+		t.Error("writeCheckpoint with an ETag created a checkpoint where none was served")
 	}
 }
 
@@ -532,7 +597,6 @@ func TestInitLogRefusesServedCheckpoint(t *testing.T) {
 	fs3 := bs3test.New()
 	m.s3c = fs3
 	m.treedb = newFakeDB(m.logID.String())
-	m.servedCheckpointETag = ""
 	key := m.logID.CheckpointPath()
 	fs3.Objects[key] = bs3test.StoredObject{Data: []byte("foreign note\n"), ETag: "\"foreign\""}
 
@@ -545,16 +609,14 @@ func TestInitLogRefusesServedCheckpoint(t *testing.T) {
 	}
 }
 
-// TestPreflightServesCheckpoint checks that Preflight serves the latest
-// checkpoint, covering a process that stopped between publishing tiles and
-// serving.
-func TestPreflightServesCheckpoint(t *testing.T) {
+// TestPreflight checks that Preflight succeeds over a served checkpoint, and
+// returns an error when no checkpoint is available in tile storage.
+func TestPreflight(t *testing.T) {
 	m, fs3, err := setup()
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
 
-	m.servedCheckpointETag = ""
 	err = m.Preflight(t.Context())
 	if err != nil {
 		t.Fatalf("Preflight over our served checkpoint: %s", err)
@@ -562,100 +624,9 @@ func TestPreflightServesCheckpoint(t *testing.T) {
 	verifyStores(t, m, fs3)
 
 	delete(fs3.Objects, m.logID.CheckpointPath())
-	m.servedCheckpointETag = ""
 	err = m.Preflight(t.Context())
-	if err != nil {
-		t.Fatalf("Preflight with nothing served: %s", err)
-	}
-	verifyStores(t, m, fs3)
-}
-
-// TestServeCheckpointMismatch checks that a serve over an earlier checkpoint
-// of ours adopts its ETag and succeeds, and that a serve over nothing, another
-// writer's checkpoint, or a larger one of ours fails with ErrCheckpointChanged
-// and keeps failing.
-func TestServeCheckpointMismatch(t *testing.T) {
-	m, fs3, err := setup()
-	if err != nil {
-		t.Fatalf("setup: %s", err)
-	}
-	latest := verifyStores(t, m, fs3)
-	tree := tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}
-	key := m.logID.CheckpointPath()
-	signedNote := fs3.Objects[key].Data
-
-	fs3.Objects[key] = bs3test.StoredObject{Data: signedNote, ETag: "\"lost response\""}
-	err = m.serveCheckpoint(t.Context(), tree, signedNote)
-	if err != nil {
-		t.Fatalf("serving over our own checkpoint under an unknown ETag: %s", err)
-	}
-	if m.servedCheckpointETag == "\"lost response\"" {
-		t.Error("servedCheckpointETag still holds the ETag of the replaced checkpoint")
-	}
-
-	delete(fs3.Objects, key)
-	err = m.serveCheckpoint(t.Context(), tree, signedNote)
-	if !errors.Is(err, ErrCheckpointChanged) {
-		t.Errorf("serving after the checkpoint was deleted = %s, want ErrCheckpointChanged", err)
-	}
-	fs3.Objects[key] = bs3test.StoredObject{Data: signedNote}
-	m.servedCheckpointETag = ""
-
-	larger := tlog.Tree{N: latest.TreeSize + 1, Hash: tlog.Hash(latest.RootHash)}
-	timestamp := time.Now()
-	largerLine, err := m.cosigner.CosignCheckpoint(larger, timestamp)
-	if err != nil {
-		t.Fatalf("CosignCheckpoint: %s", err)
-	}
-	largerNote, err := m.checkpointNote(larger, largerLine)
-	if err != nil {
-		t.Fatalf("checkpointNote: %s", err)
-	}
-	fs3.Objects[key] = bs3test.StoredObject{Data: largerNote, ETag: "\"larger\""}
-	m.servedCheckpointETag = ""
-	err = m.serveCheckpoint(t.Context(), tree, signedNote)
-	if !errors.Is(err, ErrCheckpointChanged) {
-		t.Errorf("serving over a larger checkpoint of ours = %s, want ErrCheckpointChanged", err)
-	}
-
-	// Build a checkpoint signed by the same key, but for a different log origin. It should error.
-	otherLog := must.Do(issuancelog.Config{CAID: m.logID.CAID().String(), LogNumber: logNumber + 1}.Load())
-	otherCosigner, err := cosignature.NewCosigner(otherLog.CAID(), otherLog.Origin(), m.issuer.Signer)
-	if err != nil {
-		t.Fatalf("NewCosigner: %s", err)
-	}
-	timestamp = time.Now()
-	otherLine, err := otherCosigner.CosignCheckpoint(tree, timestamp)
-	if err != nil {
-		t.Fatalf("CosignCheckpoint: %s", err)
-	}
-	otherNote, err := (&checkpoint.Checkpoint{Origin: otherLog.Origin(), Tree: tree}).SignedNote(otherLine)
-	if err != nil {
-		t.Fatalf("SignedNote: %s", err)
-	}
-	_, _, err = checkpoint.Open(otherNote, m.verifier)
-	if err != nil {
-		t.Fatalf("opening checkpoint of another log: %s", err)
-	}
-	fs3.Objects[key] = bs3test.StoredObject{Data: otherNote, ETag: "\"other log\""}
-	m.servedCheckpointETag = ""
-	err = m.serveCheckpoint(t.Context(), tree, signedNote)
-	if !errors.Is(err, ErrCheckpointChanged) {
-		t.Errorf("serving over a checkpoint of another log = %s, want ErrCheckpointChanged", err)
-	}
-	if !bytes.Equal(fs3.Objects[key].Data, otherNote) {
-		t.Error("checkpoint of another log was replaced")
-	}
-
-	fs3.Objects[key] = bs3test.StoredObject{Data: []byte("foreign note\n"), ETag: "\"foreign\""}
-	for range 2 {
-		err = m.serveCheckpoint(t.Context(), tree, signedNote)
-		if !errors.Is(err, ErrCheckpointChanged) {
-			t.Errorf("serving over another writer's checkpoint = %s, want ErrCheckpointChanged", err)
-		}
-	}
-	if string(fs3.Objects[key].Data) != "foreign note\n" {
-		t.Errorf("stored checkpoint = %q, want the other writer's %q", fs3.Objects[key].Data, "foreign note\n")
+	if err == nil {
+		t.Errorf("Preflight with no checkpoint in tile storage: got nil, want error")
 	}
 }
 
@@ -725,7 +696,8 @@ func verifyStores(t *testing.T, m *mtca, fs3 *bs3test.FakeS3) *treedb.Checkpoint
 			memHash, base64.StdEncoding.EncodeToString(latest.RootHash))
 	}
 
-	loaded, err := tiles.LoadFrontier(t.Context(), fs3, latest.TreeSize, m.logID.TilePrefix())
+	loaded, err := tiles.LoadFrontier(t.Context(), fs3,
+		tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}, m.logID.TilePrefix())
 	if err != nil {
 		t.Fatalf("loading frontier from tile storage: %s", err)
 	}
@@ -861,12 +833,21 @@ func validateSerialMetadata(t *testing.T, m *mtca, fs3 *bs3test.FakeS3, treeSize
 	}
 }
 
-// collectResults reads n results. The entryIndexes must exactly cover [firstIndex, firstIndex+n).
+// collectResults reads n results. The entryIndexes must exactly cover [1, 1+n),
+// as they do for the first batch sequenced into a new log.
 //
 // Returns a map from entry index to the result of the request that received that index.
 func collectResults(t *testing.T, results <-chan issueResult, n int) map[int64]issueResult {
 	t.Helper()
-	var firstIndex int64 = 1
+	return collectResultsFrom(t, results, n, 1)
+}
+
+// collectResultsFrom reads n results. The entryIndexes must exactly cover
+// [firstIndex, firstIndex+n).
+//
+// Returns a map from entry index to the result of the request that received that index.
+func collectResultsFrom(t *testing.T, results <-chan issueResult, n int, firstIndex int64) map[int64]issueResult {
+	t.Helper()
 	got := map[int64]issueResult{}
 	for i := 0; i < n; i++ {
 		res := <-results
@@ -1069,8 +1050,8 @@ func TestSequenceAddSerialsFailure(t *testing.T) {
 
 	fake.addSerialsErr = errors.New("db failure")
 	err = mtca.sequence(t.Context())
-	if !errors.Is(err, fake.addSerialsErr) {
-		t.Fatalf("sequencing with failing AddSerials: got %v, want %q", err, fake.addSerialsErr)
+	if err == nil || !strings.Contains(err.Error(), fake.addSerialsErr.Error()) {
+		t.Fatalf("sequencing with failing AddSerials: got %v, want error containing %q", err, fake.addSerialsErr)
 	}
 
 	// Check that we got errors from `Issue()`.
@@ -1236,7 +1217,7 @@ func TestSequenceWithMetrics(t *testing.T) {
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDuration, prometheus.Labels{}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "stage_candidate", "result": "success"}, 0)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "publish_frontier", "result": "success"}, 0)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "serve_checkpoint", "result": "success"}, 1)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "write_checkpoint", "result": "success"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.treeSize, prometheus.Labels{}, 0)
 
 	// reset the clock before cosign to pass verifyCheckpoint
@@ -1269,7 +1250,7 @@ func TestSequenceWithMetrics(t *testing.T) {
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.signatureDuration, prometheus.Labels{}, 3)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "stage_candidate", "result": "success"}, 1)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "publish_frontier", "result": "success"}, 1)
-	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "serve_checkpoint", "result": "success"}, 2)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "write_checkpoint", "result": "success"}, 2)
 	test.AssertMetricWithLabelsEquals(t, mtca.metrics.treeSize, prometheus.Labels{}, 10)
 
 	// The in-memory frontier, DB checkpoint, and stored tiles must agree, and
@@ -1280,4 +1261,534 @@ func TestSequenceWithMetrics(t *testing.T) {
 	// Each client's returned index must point at its own entry in the published
 	// entries tile.
 	validateStoredEntries(t, fs3, mtca.logID.TilePrefix(), latest.TreeSize, got)
+}
+
+// errInjected is returned by faults that tests inject into the fake stores.
+var errInjected = errors.New("injected fault")
+
+// faultS3 wraps a bs3test.FakeS3. While failPut is non-nil, a PutObject to a
+// key for which failPut returns true fails with errInjected. If land is set,
+// the object is stored before the error is returned, like a write whose
+// response was lost.
+type faultS3 struct {
+	*bs3test.FakeS3
+	failPut func(key string) bool
+	land    bool
+}
+
+func (f *faultS3) PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	if f.failPut == nil || !f.failPut(*params.Key) {
+		return f.FakeS3.PutObject(ctx, params, optFns...)
+	}
+	if f.land {
+		_, err := f.FakeS3.PutObject(ctx, params, optFns...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, errInjected
+}
+
+// expectIssueErrors reads n results and checks that each is an error.
+func expectIssueErrors(t *testing.T, results <-chan issueResult, n int) {
+	t.Helper()
+	for range n {
+		res := <-results
+		if res.err == nil {
+			t.Errorf("Issue: got serial %016x, want error", res.MtcSerialNumber)
+		}
+	}
+}
+
+// checkSubtreesCoverResults checks that each result names a stored subtree
+// that contains the result's entry index.
+func checkSubtreesCoverResults(t *testing.T, m *mtca, got map[int64]issueResult) {
+	t.Helper()
+	fake := m.treedb.(*fakeDB)
+	for entryIndex, res := range got {
+		st, err := fake.getSubtree(m.logID.String(), res.MtcSubtreeID)
+		if err != nil {
+			t.Errorf("getting subtree for entry index %d: %s", entryIndex, err)
+			continue
+		}
+		if !(st.SubtreeStart <= entryIndex && entryIndex < st.SubtreeEnd) {
+			t.Errorf("entry index %d was given subtree [%d, %d), which doesn't contain it",
+				entryIndex, st.SubtreeStart, st.SubtreeEnd)
+		}
+		if !m.verifier.VerifySubtreeSignature(m.logID.Origin(), st.SubtreeStart, st.SubtreeEnd, tlog.Hash(st.SubtreeHash), st.MTCASignature) {
+			t.Errorf("signature on subtree [%d, %d) does not verify", st.SubtreeStart, st.SubtreeEnd)
+		}
+	}
+}
+
+// TestPromoteRecovery injects a fault at each step after the database commit,
+// and checks that the committed batch is promoted afterwards: either by the
+// next tick of the same process, or by a new process over the same stores.
+// Then it checks that the next batch sequences normally.
+func TestPromoteRecovery(t *testing.T) {
+	isLiveTile := func(m *mtca) func(string) bool {
+		return func(key string) bool {
+			return strings.HasPrefix(key, m.logID.TilePrefix()+"/tile/")
+		}
+	}
+	isCheckpoint := func(m *mtca) func(string) bool {
+		return func(key string) bool {
+			return key == m.logID.CheckpointPath()
+		}
+	}
+
+	faults := []struct {
+		name   string
+		inject func(m *mtca, db *fakeDB, fs *faultS3)
+	}{
+		{"commit lands but returns an error", func(m *mtca, db *fakeDB, fs *faultS3) {
+			db.commitErr = errInjected
+		}},
+		{"publishing tiles fails", func(m *mtca, db *fakeDB, fs *faultS3) {
+			fs.failPut = isLiveTile(m)
+		}},
+		{"publishing tiles fails partway", func(m *mtca, db *fakeDB, fs *faultS3) {
+			liveTile := isLiveTile(m)
+			written := 0
+			fs.failPut = func(key string) bool {
+				if !liveTile(key) {
+					return false
+				}
+				written++
+				return written > 1
+			}
+		}},
+		{"storing the signature fails", func(m *mtca, db *fakeDB, fs *faultS3) {
+			db.addMTCASignatureErr = errInjected
+		}},
+		{"storing the signature lands but returns an error", func(m *mtca, db *fakeDB, fs *faultS3) {
+			db.addMTCASignatureErr = errInjected
+			db.addMTCASignatureLands = true
+		}},
+		{"writing the checkpoint fails", func(m *mtca, db *fakeDB, fs *faultS3) {
+			fs.failPut = isCheckpoint(m)
+		}},
+		{"writing the checkpoint lands but returns an error", func(m *mtca, db *fakeDB, fs *faultS3) {
+			fs.failPut = isCheckpoint(m)
+			fs.land = true
+		}},
+		{"inserting a subtree fails", func(m *mtca, db *fakeDB, fs *faultS3) {
+			db.insertSubtreeErr = errInjected
+		}},
+	}
+
+	for _, fault := range faults {
+		for _, recovery := range []string{"next tick", "restart"} {
+			t.Run(fault.name+", "+recovery, func(t *testing.T) {
+				m, fs3, err := setup()
+				if err != nil {
+					t.Fatalf("setup: %s", err)
+				}
+				db := m.treedb.(*fakeDB)
+				fs := &faultS3{FakeS3: fs3}
+				m.s3c = fs
+				mirrorCosign(t, m)
+
+				// Sequence a batch of two with the fault in place. The batch
+				// is committed, but the tick fails.
+				m.pool.maxSize = 2
+				results := issueMany(t, m, 2)
+				fault.inject(m, db, fs)
+				err = m.sequence(t.Context())
+				if !errors.Is(err, errInjected) && (err == nil || !strings.Contains(err.Error(), errInjected.Error())) {
+					t.Fatalf("sequence with fault: got %v, want the injected fault", err)
+				}
+				expectIssueErrors(t, results, 2)
+
+				committed, err := db.LatestCheckpoint(t.Context(), m.logID.String())
+				if err != nil {
+					t.Fatalf("LatestCheckpoint: %s", err)
+				}
+				if committed.TreeSize != 3 {
+					t.Fatalf("latest checkpoint after faulted tick: got tree size %d, want 3", committed.TreeSize)
+				}
+				if len(db.serials) != 2 {
+					t.Errorf("serialMetadata after faulted tick: got %d rows, want 2", len(db.serials))
+				}
+				subtreesBefore := len(db.subtrees)
+
+				// Clear the fault and recover.
+				db.commitErr = nil
+				db.addMTCASignatureErr = nil
+				db.addMTCASignatureLands = false
+				db.insertSubtreeErr = nil
+				fs.failPut = nil
+				fs.land = false
+
+				switch recovery {
+				case "next tick":
+					err = m.sequence(t.Context())
+					if err != nil {
+						t.Fatalf("sequence on the next tick: %s", err)
+					}
+				case "restart":
+					m, err = newTestMTCA(db, fs)
+					if err != nil {
+						t.Fatalf("building a second mtca: %s", err)
+					}
+					err = m.Preflight(t.Context())
+					if err != nil {
+						t.Fatalf("Preflight in a second mtca: %s", err)
+					}
+				}
+
+				// The committed batch is now live: the frontier, the DB, the
+				// tiles and the served checkpoint agree at tree size 3.
+				latest := verifyStores(t, m, fs3)
+				if latest.ID != committed.ID || latest.TreeSize != 3 {
+					t.Errorf("latest checkpoint after recovery: got ID %d tree size %d, want ID %d tree size 3",
+						latest.ID, latest.TreeSize, committed.ID)
+				}
+				verifyCheckpoint(t, m, latest)
+
+				// A signature stored before the fault is kept, not replaced.
+				if len(committed.MTCASignature) > 0 && !bytes.Equal(committed.MTCASignature, latest.MTCASignature) {
+					t.Error("recovery replaced an MTCA signature that was already stored")
+				}
+				// The served checkpoint carries the signature the DB has.
+				served := fs3.Objects[m.logID.CheckpointPath()]
+				if !bytes.Contains(served.Data, latest.MTCASignature) {
+					t.Error("served checkpoint does not carry the MTCA signature stored in the DB")
+				}
+				// Recovery does not create subtrees: nobody is waiting for them.
+				if len(db.subtrees) != subtreesBefore {
+					t.Errorf("subtrees after recovery: got %d, want %d", len(db.subtrees), subtreesBefore)
+				}
+				if len(db.serials) != 2 {
+					t.Errorf("serialMetadata after recovery: got %d rows, want 2", len(db.serials))
+				}
+
+				// A second recovery pass has nothing to do.
+				err = m.sequence(t.Context())
+				if err != nil {
+					t.Fatalf("sequence with nothing to recover: %s", err)
+				}
+
+				// The next batch gets the next index.
+				mirrorCosign(t, m)
+				m.pool.maxSize = 1
+				results = issueMany(t, m, 1)
+				err = m.sequence(t.Context())
+				if err != nil {
+					t.Fatalf("sequencing the next batch: %s", err)
+				}
+				got := collectResultsFrom(t, results, 1, 3)
+				checkSubtreesCoverResults(t, m, got)
+				latest = verifyStores(t, m, fs3)
+				if latest.TreeSize != 4 {
+					t.Errorf("latest checkpoint after the next batch: got tree size %d, want 4", latest.TreeSize)
+				}
+				verifyCheckpoint(t, m, latest)
+			})
+		}
+	}
+}
+
+// TestPreflightNewProcess checks that an mtca with no in-memory state loads the
+// frontier from an existing log, reports its size, and can sequence onto it.
+func TestPreflightNewProcess(t *testing.T) {
+	first, fs3, err := setup()
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	mirrorCosign(t, first)
+	first.pool.maxSize = 3
+	results := issueMany(t, first, 3)
+	err = first.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequencing in the first mtca: %s", err)
+	}
+	collectResults(t, results, 3)
+
+	m, err := newTestMTCA(first.treedb, fs3)
+	if err != nil {
+		t.Fatalf("building a second mtca: %s", err)
+	}
+	if m.frontier != nil {
+		t.Fatal("test assumptions failed: new mtca already has a frontier")
+	}
+	err = m.Preflight(t.Context())
+	if err != nil {
+		t.Fatalf("Preflight in a second mtca: %s", err)
+	}
+	latest := verifyStores(t, m, fs3)
+	if latest.TreeSize != 4 {
+		t.Errorf("latest checkpoint after Preflight: got tree size %d, want 4", latest.TreeSize)
+	}
+	test.AssertMetricWithLabelsEquals(t, m.metrics.treeSize, prometheus.Labels{}, 4)
+
+	mirrorCosign(t, m)
+	m.pool.maxSize = 2
+	results = issueMany(t, m, 2)
+	err = m.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequencing in the second mtca: %s", err)
+	}
+	got := collectResultsFrom(t, results, 2, 4)
+	checkSubtreesCoverResults(t, m, got)
+	latest = verifyStores(t, m, fs3)
+	if latest.TreeSize != 6 {
+		t.Errorf("latest checkpoint after sequencing: got tree size %d, want 6", latest.TreeSize)
+	}
+	test.AssertMetricWithLabelsEquals(t, m.metrics.treeSize, prometheus.Labels{}, 6)
+}
+
+// TestSequenceSingleEntry checks a batch of one, which is covered by a single
+// subtree.
+func TestSequenceSingleEntry(t *testing.T) {
+	m, fs3, err := setup()
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	db := m.treedb.(*fakeDB)
+	mirrorCosign(t, m)
+
+	m.pool.maxSize = 1
+	results := issueMany(t, m, 1)
+	err = m.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequencing one entry: %s", err)
+	}
+	got := collectResults(t, results, 1)
+	checkSubtreesCoverResults(t, m, got)
+	if len(db.subtrees) != 1 {
+		t.Errorf("subtrees after a batch of one: got %d, want 1", len(db.subtrees))
+	}
+
+	latest := verifyStores(t, m, fs3)
+	verifyCheckpoint(t, m, latest)
+	validateStoredEntries(t, fs3, m.logID.TilePrefix(), latest.TreeSize, got)
+	validateSerialMetadata(t, m, fs3, latest.TreeSize, got)
+}
+
+// TestSequenceAcrossTileBoundary checks batches that start partway through an
+// entry tile, cross into the next one, and end exactly on a tile boundary.
+func TestSequenceAcrossTileBoundary(t *testing.T) {
+	m, fs3, err := setup()
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	db := m.treedb.(*fakeDB)
+
+	// The genesis entry is index 0, so the first batch brings the tree to 251,
+	// the second to 261 (crossing 256), and the third to exactly 512.
+	var firstIndex int64 = 1
+	for _, batchSize := range []int{250, 10, 251} {
+		mirrorCosign(t, m)
+		m.pool.maxSize = batchSize
+		results := issueMany(t, m, batchSize)
+		err = m.sequence(t.Context())
+		if err != nil {
+			t.Fatalf("sequencing %d entries from index %d: %s", batchSize, firstIndex, err)
+		}
+		got := collectResultsFrom(t, results, batchSize, firstIndex)
+		checkSubtreesCoverResults(t, m, got)
+		firstIndex += int64(batchSize)
+
+		latest := verifyStores(t, m, fs3)
+		if latest.TreeSize != firstIndex {
+			t.Errorf("latest checkpoint: got tree size %d, want %d", latest.TreeSize, firstIndex)
+		}
+		verifyCheckpoint(t, m, latest)
+	}
+	if len(db.serials) != 511 {
+		t.Errorf("serialMetadata: got %d rows, want 511", len(db.serials))
+	}
+
+	// A new process can load the tree at a tile boundary.
+	m2, err := newTestMTCA(db, fs3)
+	if err != nil {
+		t.Fatalf("building a second mtca: %s", err)
+	}
+	err = m2.Preflight(t.Context())
+	if err != nil {
+		t.Fatalf("Preflight at tree size 512: %s", err)
+	}
+	verifyStores(t, m2, fs3)
+}
+
+// TestPromoteRefusals checks states that promote must refuse to act on. Each
+// is an error on every tick: nothing is signed or served, and no batch is
+// taken from the pool.
+func TestPromoteRefusals(t *testing.T) {
+	// sequenceOne sequences a batch of one entry, which must succeed.
+	sequenceOne := func(t *testing.T, m *mtca) {
+		t.Helper()
+		mirrorCosign(t, m)
+		m.pool.maxSize = 1
+		results := issueMany(t, m, 1)
+		err := m.sequence(t.Context())
+		if err != nil {
+			t.Fatalf("sequencing one entry: %s", err)
+		}
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("Issue: %s", res.err)
+		}
+	}
+
+	testCases := []struct {
+		name string
+		// arrange puts m into the state under test.
+		arrange func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3)
+		// wantErr is a substring of the expected error.
+		wantErr string
+	}{
+		{
+			name: "staged tiles are missing",
+			arrange: func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3) {
+				// Commit a batch without promoting it, then lose its staged tiles.
+				mirrorCosign(t, m)
+				m.pool.maxSize = 1
+				results := issueMany(t, m, 1)
+				db.commitErr = errInjected
+				err := m.sequence(t.Context())
+				if err == nil {
+					t.Fatal("sequence with a failing commit: got nil, want error")
+				}
+				db.commitErr = nil
+				expectIssueErrors(t, results, 1)
+				for key := range fs3.Objects {
+					if strings.HasPrefix(key, "pending/") {
+						delete(fs3.Objects, key)
+					}
+				}
+			},
+			wantErr: "404",
+		},
+		{
+			name: "served checkpoint is ahead of the database",
+			arrange: func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3) {
+				first := db.latestCheckpoint
+				sequenceOne(t, m)
+				db.latestCheckpoint = first
+			},
+			wantErr: "ahead of tree size from DB checkpoint",
+		},
+		{
+			name: "frontier is ahead of the served checkpoint",
+			arrange: func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3) {
+				ahead := m.frontier.Clone()
+				_, err := ahead.AppendEntry(&entry.MTCLogEntry{}, &pubkey.MTCPublicKey{})
+				if err != nil {
+					t.Fatalf("AppendEntry: %s", err)
+				}
+				m.frontier = ahead
+			},
+			wantErr: "m.frontier was ahead of checkpoint signed note",
+		},
+		{
+			name: "frontier has the served size but a different root",
+			arrange: func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3) {
+				sequenceOne(t, m)
+				// A second log of the same size with a different entry.
+				other, _, err := setup()
+				if err != nil {
+					t.Fatalf("setup: %s", err)
+				}
+				sequenceOne(t, other)
+				if other.frontier.TreeSize() != m.frontier.TreeSize() || other.frontier.RootHash() == m.frontier.RootHash() {
+					t.Fatal("test assumptions failed: want two frontiers of equal size and different roots")
+				}
+				m.frontier = other.frontier
+			},
+			wantErr: "frontier root hash",
+		},
+		{
+			name: "stored MTCA signature is for a different tree",
+			arrange: func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3) {
+				sequenceOne(t, m)
+				wrongSig, _, err := m.signCheckpoint(&treedb.CheckpointModel{
+					MTCLogID: m.logID.String(),
+					TreeSize: 99,
+					RootHash: make([]byte, tlog.HashSize),
+				})
+				if err != nil {
+					t.Fatalf("signCheckpoint: %s", err)
+				}
+				for i := range db.checkpoints {
+					if db.checkpoints[i].ID == db.latestCheckpoint {
+						db.checkpoints[i].MTCASignature = wrongSig
+					}
+				}
+			},
+			wantErr: "verifying checkpoint",
+		},
+		{
+			name: "served checkpoint is from a different log",
+			arrange: func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3) {
+				// Signed with the same key, but for another origin.
+				otherID, err := issuancelog.Config{CAID: "44947.4.1", LogNumber: logNumber + 1}.Load()
+				if err != nil {
+					t.Fatalf("loading log ID: %s", err)
+				}
+				cosigner, err := cosignature.NewCosigner(otherID.CAID(), otherID.Origin(), m.issuer.Signer)
+				if err != nil {
+					t.Fatalf("NewCosigner: %s", err)
+				}
+				tree := tlog.Tree{N: m.frontier.TreeSize(), Hash: m.frontier.RootHash()}
+				line, err := cosigner.CosignCheckpoint(tree, m.clk.Now())
+				if err != nil {
+					t.Fatalf("CosignCheckpoint: %s", err)
+				}
+				note, err := (&checkpoint.Checkpoint{Origin: otherID.Origin(), Tree: tree}).SignedNote(line)
+				if err != nil {
+					t.Fatalf("SignedNote: %s", err)
+				}
+				fs3.Objects[m.logID.CheckpointPath()] = bs3test.StoredObject{Data: note, ETag: "\"other\""}
+			},
+			wantErr: "origin",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fs3, err := setup()
+			if err != nil {
+				t.Fatalf("setup: %s", err)
+			}
+			db := m.treedb.(*fakeDB)
+			tc.arrange(t, m, db, fs3)
+
+			servedBefore := fs3.Objects[m.logID.CheckpointPath()]
+			checkpointsBefore := slices.Clone(db.checkpoints)
+			m.pool.maxSize = 1
+			results := issueMany(t, m, 1)
+
+			// The refusal is the same on every tick.
+			for tick := range 2 {
+				err = m.sequence(t.Context())
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("sequence, tick %d: got %v, want error containing %q", tick, err, tc.wantErr)
+				}
+			}
+
+			if m.pool.len() != 1 {
+				t.Errorf("pool after refused ticks: got len %d, want 1", m.pool.len())
+			}
+			servedAfter := fs3.Objects[m.logID.CheckpointPath()]
+			if !bytes.Equal(servedAfter.Data, servedBefore.Data) {
+				t.Error("served checkpoint changed during refused ticks")
+			}
+			if len(db.checkpoints) != len(checkpointsBefore) {
+				t.Fatalf("checkpoints after refused ticks: got %d, want %d", len(db.checkpoints), len(checkpointsBefore))
+			}
+			for i, c := range db.checkpoints {
+				if !bytes.Equal(c.MTCASignature, checkpointsBefore[i].MTCASignature) {
+					t.Errorf("checkpoint %d: MTCA signature changed during refused ticks", c.ID)
+				}
+			}
+
+			// Release the waiting Issue call so it doesn't outlive the test.
+			for _, e := range m.pool.take() {
+				e.ch <- issuanceNotification{errored: true}
+			}
+			<-results
+		})
+	}
 }
