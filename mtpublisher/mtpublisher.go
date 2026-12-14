@@ -370,12 +370,7 @@ func (p *mtpublisher) Start(ctx context.Context) {
 	// At startup, the workers launched above may not be waiting to receive
 	// yet, and a batch sent to a subtreeWorker that is not waiting is
 	// dropped. Wait briefly before the first pass so that they are.
-	startupTimer := time.NewTimer(100 * time.Millisecond)
-	defer startupTimer.Stop()
-	select {
-	case <-startupTimer.C:
-	case <-ctx.Done():
-	}
+	time.Sleep(100 * time.Millisecond)
 
 	wg.Go(func() { p.run(ctx, "Publishing checkpoint", p.publishCheckpoint) })
 	wg.Go(func() { p.run(ctx, "Cosigning subtrees", p.cosignSubtrees) })
