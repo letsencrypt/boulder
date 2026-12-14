@@ -4827,3 +4827,30 @@ func TestGetStandalone(t *testing.T) {
 	test.AssertNotError(t, err, "expected success")
 	test.AssertDeepEquals(t, resp.CertDER, []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2})
 }
+
+func TestNewValidationProfilesMTCAuthzLifetime(t *testing.T) {
+	t.Parallel()
+
+	makeConfig := func(mtc bool, validAuthzLifetime time.Duration) map[string]*ValidationProfileConfig {
+		return map[string]*ValidationProfileConfig{
+			"test": {
+				MTC:                  mtc,
+				PendingAuthzLifetime: config.Duration{Duration: 7 * time.Hour},
+				ValidAuthzLifetime:   config.Duration{Duration: validAuthzLifetime},
+				OrderLifetime:        config.Duration{Duration: 7 * time.Hour},
+				MaxNames:             10,
+				IdentifierTypes:      []identifier.IdentifierType{identifier.TypeDNS},
+			},
+		}
+	}
+
+	_, err := NewValidationProfiles("test", makeConfig(true, 7*time.Hour))
+	test.AssertNotError(t, err, "MTC profile with 7h authz lifetime")
+
+	_, err = NewValidationProfiles("test", makeConfig(true, 7*time.Hour+time.Second))
+	test.AssertError(t, err, "MTC profile with authz lifetime over 7h")
+	test.AssertContains(t, err.Error(), "ValidAuthzLifetime for MTC profile")
+
+	_, err = NewValidationProfiles("test", makeConfig(false, 7*time.Hour+time.Second))
+	test.AssertNotError(t, err, "non-MTC profile with authz lifetime over 7h")
+}

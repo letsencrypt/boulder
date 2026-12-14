@@ -358,6 +358,15 @@ func NewValidationProfiles(defaultName string, configs map[string]*ValidationPro
 			return nil, fmt.Errorf("ValidAuthzLifetime value must be greater than 0 and less than 89d, but got %q", config.ValidAuthzLifetime.Duration)
 		}
 
+		// This check is necessary because the CAARechecksFailOrder feature flag
+		// happens to move rechecks into a code path that doesn't get called for
+		// MTCs. We plan to have short-lived authzs for MTCs anyhow, so this
+		// check just ensures we make no mistakes.
+		if config.MTC && config.ValidAuthzLifetime.Duration > -caaRecheckDuration {
+			return nil, fmt.Errorf("ValidAuthzLifetime for MTC profile %q must be at most %s, but got %q",
+				name, -caaRecheckDuration, config.ValidAuthzLifetime.Duration)
+		}
+
 		if config.MaxNames <= 0 || config.MaxNames > 100 {
 			return nil, fmt.Errorf("MaxNames must be greater than 0 and at most 100")
 		}
