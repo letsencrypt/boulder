@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM buildpack-deps:noble-scm AS godeps
+FROM buildpack-deps:resolute-scm AS godeps
 ARG GO_VERSION
 # Provided automatically by docker build.
 ARG TARGETPLATFORM
@@ -24,13 +24,18 @@ ENV TARGETPLATFORM=${TARGETPLATFORM:-$BUILDPLATFORM}
 COPY build-rust-deps.sh /tmp/build-rust-deps.sh
 RUN /tmp/build-rust-deps.sh
 
+# Build softhsm from source because released versions don't support ML-DSA yet.
+FROM buildpack-deps:resolute-scm AS cdeps
+COPY build-softhsm.sh /tmp/build-softhsm.sh
+RUN /tmp/build-softhsm.sh
+
 # When the version of Ubuntu (focal, jammy, etc) changes, ensure that the
 # version of libc6 is compatible with the rustdeps container above. See
 # https://github.com/letsencrypt/boulder/pull/7248#issuecomment-1896612920 for
 # more information.
 #
 # Run this command in each container: dpkg -l libc6
-FROM buildpack-deps:noble-scm
+FROM buildpack-deps:resolute-scm
 # Provided automatically by docker build.
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
@@ -47,5 +52,6 @@ RUN sed -i '/$RepeatedMsgReduction on/s/^/#/' /etc/rsyslog.conf
 COPY --from=godeps /usr/local/bin/* /usr/local/bin/
 COPY --from=godeps /usr/local/go/ /usr/local/go/
 COPY --from=rustdeps /usr/local/cargo/bin/typos /usr/local/bin/typos
+COPY --from=cdeps /softhsm/ /
 
 ENV PATH=/usr/local/go/bin:/usr/local/protoc/bin:$PATH

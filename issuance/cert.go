@@ -197,11 +197,14 @@ var domainValidatedOID = func() x509.OID {
 func (i *Issuer) generateTemplate() *x509.Certificate {
 	template := &x509.Certificate{
 		SignatureAlgorithm:    i.sigAlg,
-		IssuingCertificateURL: []string{i.issuerURL},
 		BasicConstraintsValid: true,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		// Baseline Requirements, Section 7.1.6.1: domain-validated
 		Policies: []x509.OID{domainValidatedOID},
+	}
+
+	if i.issuerURL != "" {
+		template.IssuingCertificateURL = []string{i.issuerURL}
 	}
 
 	return template

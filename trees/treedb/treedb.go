@@ -136,11 +136,21 @@ func (i *Impl) LatestCheckpoint(ctx context.Context, mtcLogID string) (*Checkpoi
 	return &latest, nil
 }
 
-// InsertCheckpoint inserts the given CheckpointModel into the database.
-//
-// It modifies its parameter's ID field to set the newly allocated autoincrement ID.
-func (i *Impl) InsertCheckpoint(ctx context.Context, c *CheckpointModel) error {
-	return i.db.Insert(ctx, c)
+// AddMTCASignature updates an already-existing checkpoint to fill the MTCASignature field.
+func (i *Impl) AddMTCASignature(ctx context.Context, id int64, caSig []byte, mtcLogID string) error {
+	result, err := i.db.ExecContext(ctx, "UPDATE checkpoints SET mtcaSignature = ? WHERE mtcLogID = ? AND id = ?",
+		caSig, mtcLogID, id)
+	if err != nil {
+		return fmt.Errorf("updating checkpoint with MTCA signature: %s", err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("updating checkpoint with MTCA signature, getting rows affected: %s", err)
+	}
+	if rowsAffected != 1 {
+		return fmt.Errorf("updating checkpoint with MTCA signature: %d rows updated, want 1", rowsAffected)
+	}
+	return nil
 }
 
 // AddMirrorSignature stores mirrorCosig as the mirror signature of the
@@ -261,8 +271,8 @@ type TxFunc func(tx Tx) (any, error)
 type Tx interface {
 	AlreadyInitialized(ctx context.Context, mtcLogID string) (bool, error)
 	InsertFirstCheckpoint(ctx context.Context, firstCheckpoint *CheckpointModel) error
-	AddMTCASignature(ctx context.Context, id int64, caSig []byte, mtcLogID string) error
 	SelectLatestForUpdate(ctx context.Context, mtcLogID string) (int64, error)
+	InsertCheckpoint(ctx context.Context, c *CheckpointModel) error
 	SetLatestCheckpointID(ctx context.Context, mtcLogID string, oldID, newID int64) error
 	AddSerials(ctx context.Context, inputs []*SerialMetadataModel) error
 }
@@ -318,21 +328,11 @@ func (tx txImpl) InsertFirstCheckpoint(ctx context.Context, firstCheckpoint *Che
 	return err
 }
 
-// AddMTCASignature updates an already-existing checkpoint to fill the MTCASignature field.
-func (tx txImpl) AddMTCASignature(ctx context.Context, id int64, caSig []byte, mtcLogID string) error {
-	result, err := tx.tx.ExecContext(ctx, "UPDATE checkpoints SET mtcaSignature = ? WHERE mtcLogID = ? AND id = ?",
-		caSig, mtcLogID, id)
-	if err != nil {
-		return fmt.Errorf("updating checkpoint with MTCA signature: %s", err)
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("updating checkpoint with MTCA signature, getting rows affected: %s", err)
-	}
-	if rowsAffected != 1 {
-		return fmt.Errorf("updating checkpoint with MTCA signature: %d rows updated, want 1", rowsAffected)
-	}
-	return nil
+// InsertCheckpoint inserts the given CheckpointModel into the database.
+//
+// It modifies its parameter's ID field to set the newly allocated autoincrement ID.
+func (tx txImpl) InsertCheckpoint(ctx context.Context, c *CheckpointModel) error {
+	return tx.tx.Insert(ctx, c)
 }
 
 // SelectLatestForUpdate does a `SELECT ... FOR UPDATE` of the `latestCheckpoint` row for

@@ -7,15 +7,15 @@ with boulder-mtca within a running boulder container.
 To list all tiles (while bminio is running):
 
     alias mc="cd ~/boulder && docker compose exec bminio mc"
-    mc ls -r local/boulder-mtc-tiles/
+    mc ls -r local/btiles1/
 
 To see a specific tile:
 
-    mc cat local/boulder-mtc-tiles/tile/entries/011.p/9 > 9.gz
+    mc cat local/btiles1/tile/entries/011.p/9 > 9.gz
 
 To clear tile storage (note: also run clear.sh to clear the DB):
 
-    mc rm -r --force local/boulder-mtc-tiles/
+    mc rm -r --force local/btiles1/
 
 Alternatively, to reset all storage (DB and tiles), you can always run,
 from outside the containers:

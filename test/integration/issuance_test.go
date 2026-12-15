@@ -279,7 +279,7 @@ func TestMTCCheckpointMirrored(t *testing.T) {
 	// The mtcb builds a standalone certificate only once the served checkpoint
 	// includes the certificate's subtree, so the served checkpoint is read once,
 	// without polling.
-	servedURL := "http://boulder-seaweedfs:8333/boulder-mtc-tiles/" + logID.CheckpointPath()
+	servedURL := "http://boulder-seaweedfs:8333/btiles1/" + logID.CheckpointPath()
 	served, servedNote, err := checkpoint.Open(fetchCheckpoint(t, servedURL), caVerifier)
 	if err != nil {
 		t.Fatalf("opening the served checkpoint at %s: %s", servedURL, err)

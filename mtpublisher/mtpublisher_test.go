@@ -29,7 +29,6 @@ import (
 	"github.com/letsencrypt/boulder/core/reloid"
 	"github.com/letsencrypt/boulder/mtpublisher/mtpublishertest"
 	"github.com/letsencrypt/boulder/must"
-	"github.com/letsencrypt/boulder/privatekey"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/cosigned"
@@ -194,7 +193,7 @@ func cosignWith(t *testing.T, p *mtpublisher, mirror *publisherMirror) error {
 	return p.signSubtrees(t.Context(), mirror, <-received)
 }
 
-// testCAKey returns a deterministic ML-DSA-44 key standing in for the mtca's
+// testCAKey returns a fixed-seed ML-DSA-44 key standing in for the mtca's
 // checkpoint signing key.
 func testCAKey(t *testing.T) *mldsa.PrivateKey {
 	t.Helper()
@@ -223,7 +222,7 @@ func testCAVerifier(t *testing.T) *cosignature.Verifier {
 // with a zero root hash, as testCheckpoint() returns for its subtree portion.
 func caSubtreeSignature(t *testing.T, treeSize int64) []byte {
 	t.Helper()
-	ca, err := cosignature.NewCosigner(testLogID.CAID(), testLogID.Origin(), privatekey.NewDeterministicSigner(testCAKey(t)))
+	ca, err := cosignature.NewCosigner(testLogID.CAID(), testLogID.Origin(), testCAKey(t))
 	if err != nil {
 		t.Fatalf("NewCosigner: %s", err)
 	}
@@ -240,7 +239,7 @@ func caSubtreeSignature(t *testing.T, treeSize int64) []byte {
 // CheckpointModel.MTCASignature.
 func caSignatureLine(t *testing.T, treeSize int64, timestamp time.Time) []byte {
 	t.Helper()
-	ca, err := cosignature.NewCosigner(testLogID.CAID(), testLogID.Origin(), privatekey.NewDeterministicSigner(testCAKey(t)))
+	ca, err := cosignature.NewCosigner(testLogID.CAID(), testLogID.Origin(), testCAKey(t))
 	if err != nil {
 		t.Fatalf("NewCosigner: %s", err)
 	}
@@ -281,7 +280,7 @@ func testCheckpointAt(t *testing.T, id, treeSize int64, timestamp time.Time) *tr
 	}
 }
 
-// testKey returns a deterministic ML-DSA-44 key so the test can verify the
+// testKey returns a fixed-seed ML-DSA-44 key so the test can verify the
 // cosignatures the publisher stores.
 func testKey(t *testing.T) *mldsa.PrivateKey {
 	t.Helper()
@@ -304,7 +303,7 @@ func testMirror(t *testing.T, key *mldsa.PrivateKey) *mtpublishertest.TestMirror
 
 func testMirrorWithID(t *testing.T, id string, key *mldsa.PrivateKey) *mtpublishertest.TestMirror {
 	t.Helper()
-	mirror, err := mtpublishertest.NewTestMirror(id, testLogID.Origin(), privatekey.NewDeterministicSigner(key))
+	mirror, err := mtpublishertest.NewTestMirror(id, testLogID.Origin(), key)
 	if err != nil {
 		t.Fatalf("NewTestMirror: %s", err)
 	}
@@ -315,7 +314,7 @@ func testMirrorWithID(t *testing.T, id string, key *mldsa.PrivateKey) *mtpublish
 // every checkpoint and subtree of the test log.
 func refusingMirror(t *testing.T, key *mldsa.PrivateKey) *mtpublishertest.TestMirror {
 	t.Helper()
-	mirror, err := mtpublishertest.NewTestMirror(mirrorID, "oid/1.3.6.1.4.1.44947.4.2.0.99", privatekey.NewDeterministicSigner(key))
+	mirror, err := mtpublishertest.NewTestMirror(mirrorID, "oid/1.3.6.1.4.1.44947.4.2.0.99", key)
 	if err != nil {
 		t.Fatalf("NewTestMirror: %s", err)
 	}
@@ -1108,7 +1107,7 @@ func newSourceLog(t *testing.T) *sourceLog {
 	if err != nil {
 		t.Fatalf("NewPrivateKey: %s", err)
 	}
-	ca, err := cosignature.NewCosigner(testLogID.CAID(), testLogID.Origin(), privatekey.NewDeterministicSigner(caKey))
+	ca, err := cosignature.NewCosigner(testLogID.CAID(), testLogID.Origin(), caKey)
 	if err != nil {
 		t.Fatalf("NewCosigner: %s", err)
 	}
@@ -1129,7 +1128,7 @@ func newSourceLog(t *testing.T) *sourceLog {
 	if err != nil {
 		t.Fatalf("NewPrivateKey: %s", err)
 	}
-	mirror, err := mtpublishertest.NewTestMirror(mirrorID, cp.Origin, privatekey.NewDeterministicSigner(mirrorKey))
+	mirror, err := mtpublishertest.NewTestMirror(mirrorID, cp.Origin, mirrorKey)
 	if err != nil {
 		t.Fatalf("NewTestMirror: %s", err)
 	}

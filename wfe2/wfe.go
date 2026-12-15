@@ -1868,7 +1868,7 @@ func (wfe *WebFrontEndImpl) MerkleTreeCertificate(ctx context.Context, logEvent 
 		return
 	}
 
-	logEvent.Extra["RequestedMtcSerial"] = reqMtcSerial
+	logEvent.Extra["RequestedMtcSerial"] = fmt.Sprintf("%016x", reqMtcSerial)
 
 	// Verify that the request path account ID matches the POST-as-GET-validated account ID
 	if reqAcctID != acct.ID {

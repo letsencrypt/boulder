@@ -105,10 +105,16 @@ mysql_users =
 		username = "mtpublisher";
 	},
 	{
-		username = "mtca";
+		username = "mtca1";
 	},
 	{
-		username = "mtcb";
+		username = "mtca2";
+	},
+	{
+		username = "mtcb1";
+	},
+	{
+		username = "mtcb2";
 	}
 );
 mysql_query_rules =
