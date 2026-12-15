@@ -12,11 +12,14 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math/big"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -37,7 +40,6 @@ import (
 	"github.com/letsencrypt/boulder/issuance"
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
 	"github.com/letsencrypt/boulder/mtpublisher/mtpublishertest"
-	"github.com/letsencrypt/boulder/privatekey"
 	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
@@ -49,15 +51,19 @@ import (
 	"github.com/letsencrypt/boulder/trees/treedb"
 )
 
+const testCAID = "44947.4.1"
+
 const logNumber = 3
 
 const testTimeUnix = 888888888
 
 // setup returns a working mtca with an initialized log, and its fake tile
 // storage, or an error.
-func setup() (*mtca, *bs3test.FakeS3, error) {
+func setup(t *testing.T) (*mtca, *bs3test.FakeS3, error) {
+	t.Helper()
+
 	fs3 := bs3test.New()
-	mtca, err := newTestMTCA(nil, fs3)
+	mtca, err := newTestMTCA(t, nil, nil, fs3)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -70,27 +76,59 @@ func setup() (*mtca, *bs3test.FakeS3, error) {
 	return mtca, fs3, nil
 }
 
-// newTestMTCA returns an mtca over the given database and tile storage, without
-// initializing the log or loading any state from them. Building a second mtca
-// over the stores of an earlier one simulates a process restart. If db is nil,
-// a new empty fakeDB is used.
-func newTestMTCA(db checkpointDB, s3c simpleS3) (*mtca, error) {
-	clk := clock.NewFake()
+// newTestIssuer returns an issuer with a new throwaway key and certificate.
+func newTestIssuer(t *testing.T, clk clock.Clock) (*issuance.Issuer, error) {
+	t.Helper()
 
-	clk.Set(time.Unix(testTimeUnix, 0))
+	ca, err := test.ThrowAwayMTCA(testCAID)
+	if err != nil {
+		return nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(ca.Key)
+	if err != nil {
+		return nil, err
+	}
+	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "mtca.privkey.pem")
+	err = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600)
+	if err != nil {
+		return nil, err
+	}
+	certFile := filepath.Join(dir, "mtca.cert.pem")
+	err = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Cert.Raw}), 0600)
+	if err != nil {
+		return nil, err
+	}
 
-	issuer, err := issuance.LoadIssuer(issuance.IssuerConfig{
+	return issuance.LoadIssuer(issuance.IssuerConfig{
 		Profiles:   []string{"some profile"},
 		IssuerURL:  "http://ignored.letsencrypt.org",
 		CRLURLBase: "http://ignored.letsencrypt.org/",
 		CRLShards:  1,
 		Location: issuance.IssuerLoc{
-			File:     "../test/certs/webpki/mtca-1.privkey.pem",
-			CertFile: "../test/certs/webpki/mtca-1.cert.pem",
+			File:     keyFile,
+			CertFile: certFile,
 		},
 	}, clk)
-	if err != nil {
-		return nil, err
+}
+
+// newTestMTCA returns an mtca over the given issuer, database and tile storage,
+// without initializing the log or loading any state from them. Building a
+// second mtca with the issuer and stores of an earlier one simulates a process
+// restart. If issuer is nil, a new throwaway issuer is used. If db is nil, a
+// new empty fakeDB is used.
+func newTestMTCA(t *testing.T, issuer *issuance.Issuer, db checkpointDB, s3c simpleS3) (*mtca, error) {
+	t.Helper()
+
+	clk := clock.NewFake()
+	clk.Set(time.Unix(testTimeUnix, 0))
+
+	if issuer == nil {
+		var err error
+		issuer, err = newTestIssuer(t, clk)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	logger := blog.NewMock()
@@ -115,7 +153,7 @@ func newTestMTCA(db checkpointDB, s3c simpleS3) (*mtca, error) {
 		return nil, err
 	}
 
-	logID, err := issuancelog.Config{CAID: "44947.4.1", LogNumber: logNumber}.Load()
+	logID, err := issuancelog.Config{CAID: testCAID, LogNumber: logNumber}.Load()
 	if err != nil {
 		return nil, err
 	}
@@ -503,7 +541,7 @@ func issueMany(t *testing.T, m *mtca, n int) <-chan issueResult {
 // otherwise returns ErrCheckpointChanged without writing. ETags come from
 // readCheckpoint, as they do in promote().
 func TestWriteCheckpoint(t *testing.T) {
-	m, fs3, err := setup()
+	m, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -589,7 +627,7 @@ func TestWriteCheckpoint(t *testing.T) {
 // TestInitLogRefusesServedCheckpoint checks that InitLog fails when a
 // checkpoint is already served, leaving it in place.
 func TestInitLogRefusesServedCheckpoint(t *testing.T) {
-	m, _, err := setup()
+	m, _, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -612,7 +650,7 @@ func TestInitLogRefusesServedCheckpoint(t *testing.T) {
 // TestPreflight checks that Preflight succeeds over a served checkpoint, and
 // returns an error when no checkpoint is available in tile storage.
 func TestPreflight(t *testing.T) {
-	m, fs3, err := setup()
+	m, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -652,7 +690,7 @@ func mirrorCosign(t *testing.T, m *mtca) {
 	if err != nil {
 		t.Fatalf("NewPrivateKey: %s", err)
 	}
-	mirror, err := mtpublishertest.NewTestMirror("32473.9", m.logID.Origin(), privatekey.NewDeterministicSigner(key))
+	mirror, err := mtpublishertest.NewTestMirror("32473.9", m.logID.Origin(), key)
 	if err != nil {
 		t.Fatalf("mtpublishertest.NewTestMirror: %s", err)
 	}
@@ -880,7 +918,7 @@ func collectResultsFrom(t *testing.T, results <-chan issueResult, n int, firstIn
 }
 
 func TestSequence(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -978,7 +1016,7 @@ func TestSequence(t *testing.T) {
 // in-memory frontier consistent with the database, and that sequencing
 // recovers cleanly once storage is healthy again.
 func TestSequenceStorageFailure(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -1038,7 +1076,7 @@ func TestSequenceStorageFailure(t *testing.T) {
 // checkpoint does not advance, and no metadata is left behind. Sequencing must
 // then recover, reusing the same indexes.
 func TestSequenceAddSerialsFailure(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -1095,7 +1133,7 @@ func TestSequenceAddSerialsFailure(t *testing.T) {
 }
 
 func TestInitLog(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -1154,7 +1192,7 @@ func verifyCheckpoint(t *testing.T, mtca *mtca, dbCheckpoint *treedb.CheckpointM
 }
 
 func TestSequenceWithMetrics(t *testing.T) {
-	mtca, fs3, err := setup()
+	mtca, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setting up mtca: %s", err)
 	}
@@ -1380,7 +1418,7 @@ func TestPromoteRecovery(t *testing.T) {
 	for _, fault := range faults {
 		for _, recovery := range []string{"next tick", "restart"} {
 			t.Run(fault.name+", "+recovery, func(t *testing.T) {
-				m, fs3, err := setup()
+				m, fs3, err := setup(t)
 				if err != nil {
 					t.Fatalf("setup: %s", err)
 				}
@@ -1427,7 +1465,7 @@ func TestPromoteRecovery(t *testing.T) {
 						t.Fatalf("sequence on the next tick: %s", err)
 					}
 				case "restart":
-					m, err = newTestMTCA(db, fs)
+					m, err = newTestMTCA(t, m.issuer, db, fs)
 					if err != nil {
 						t.Fatalf("building a second mtca: %s", err)
 					}
@@ -1492,7 +1530,7 @@ func TestPromoteRecovery(t *testing.T) {
 // TestPreflightNewProcess checks that an mtca with no in-memory state loads the
 // frontier from an existing log, reports its size, and can sequence onto it.
 func TestPreflightNewProcess(t *testing.T) {
-	first, fs3, err := setup()
+	first, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -1505,7 +1543,7 @@ func TestPreflightNewProcess(t *testing.T) {
 	}
 	collectResults(t, results, 3)
 
-	m, err := newTestMTCA(first.treedb, fs3)
+	m, err := newTestMTCA(t, first.issuer, first.treedb, fs3)
 	if err != nil {
 		t.Fatalf("building a second mtca: %s", err)
 	}
@@ -1541,7 +1579,7 @@ func TestPreflightNewProcess(t *testing.T) {
 // TestSequenceSingleEntry checks a batch of one, which is covered by a single
 // subtree.
 func TestSequenceSingleEntry(t *testing.T) {
-	m, fs3, err := setup()
+	m, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -1569,7 +1607,7 @@ func TestSequenceSingleEntry(t *testing.T) {
 // TestSequenceAcrossTileBoundary checks batches that start partway through an
 // entry tile, cross into the next one, and end exactly on a tile boundary.
 func TestSequenceAcrossTileBoundary(t *testing.T) {
-	m, fs3, err := setup()
+	m, fs3, err := setup(t)
 	if err != nil {
 		t.Fatalf("setup: %s", err)
 	}
@@ -1601,7 +1639,7 @@ func TestSequenceAcrossTileBoundary(t *testing.T) {
 	}
 
 	// A new process can load the tree at a tile boundary.
-	m2, err := newTestMTCA(db, fs3)
+	m2, err := newTestMTCA(t, m.issuer, db, fs3)
 	if err != nil {
 		t.Fatalf("building a second mtca: %s", err)
 	}
@@ -1687,7 +1725,7 @@ func TestPromoteRefusals(t *testing.T) {
 			arrange: func(t *testing.T, m *mtca, db *fakeDB, fs3 *bs3test.FakeS3) {
 				sequenceOne(t, m)
 				// A second log of the same size with a different entry.
-				other, _, err := setup()
+				other, _, err := setup(t)
 				if err != nil {
 					t.Fatalf("setup: %s", err)
 				}
@@ -1748,7 +1786,7 @@ func TestPromoteRefusals(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			m, fs3, err := setup()
+			m, fs3, err := setup(t)
 			if err != nil {
 				t.Fatalf("setup: %s", err)
 			}

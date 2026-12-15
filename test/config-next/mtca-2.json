@@ -80,8 +80,9 @@
 					"issuerURL": "http://ignored.letsencrypt.org",
 					"crlURLBase": "http://ignored.letsencrypt.org/",
 					"location": {
-						"file": "test/certs/webpki/mtca-2.privkey.pem",
-						"certFile": "test/certs/webpki/mtca-2.cert.pem"
+						"configFile": "test/certs/webpki/mtca-2.pkcs11.json",
+						"certFile": "test/certs/webpki/mtca-2.cert.pem",
+						"numSessions": 2
 					}
 				},
 				{
@@ -90,8 +91,9 @@
 					"issuerURL": "http://ignored.letsencrypt.org",
 					"crlURLBase": "http://ignored.letsencrypt.org/",
 					"location": {
-						"file": "test/certs/webpki/mtca-1.privkey.pem",
-						"certFile": "test/certs/webpki/mtca-1.cert.pem"
+						"configFile": "test/certs/webpki/mtca-1.pkcs11.json",
+						"certFile": "test/certs/webpki/mtca-1.cert.pem",
+						"numSessions": 2
 					}
 				}
 			]
