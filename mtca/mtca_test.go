@@ -63,7 +63,7 @@ func setup(t *testing.T) (*mtca, *bs3test.FakeS3, error) {
 	t.Helper()
 
 	fs3 := bs3test.New()
-	mtca, err := newTestMTCA(t, nil, fs3)
+	mtca, err := newTestMTCA(t, nil, nil, fs3)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -76,15 +76,9 @@ func setup(t *testing.T) (*mtca, *bs3test.FakeS3, error) {
 	return mtca, fs3, nil
 }
 
-// newTestMTCA returns an mtca over the given database and tile storage, without
-// initializing the log or loading any state from them. Building a second mtca
-// over the stores of an earlier one simulates a process restart. If db is nil,
-// a new empty fakeDB is used.
-func newTestMTCA(t *testing.T, db checkpointDB, s3c simpleS3) (*mtca, error) {
+// newTestIssuer returns an issuer with a new throwaway key and certificate.
+func newTestIssuer(t *testing.T, clk clock.Clock) (*issuance.Issuer, error) {
 	t.Helper()
-
-	clk := clock.NewFake()
-	clk.Set(time.Unix(testTimeUnix, 0))
 
 	ca, err := test.ThrowAwayMTCA(testCAID)
 	if err != nil {
@@ -106,7 +100,7 @@ func newTestMTCA(t *testing.T, db checkpointDB, s3c simpleS3) (*mtca, error) {
 		return nil, err
 	}
 
-	issuer, err := issuance.LoadIssuer(issuance.IssuerConfig{
+	return issuance.LoadIssuer(issuance.IssuerConfig{
 		Profiles:   []string{"some profile"},
 		IssuerURL:  "http://ignored.letsencrypt.org",
 		CRLURLBase: "http://ignored.letsencrypt.org/",
@@ -116,8 +110,25 @@ func newTestMTCA(t *testing.T, db checkpointDB, s3c simpleS3) (*mtca, error) {
 			CertFile: certFile,
 		},
 	}, clk)
-	if err != nil {
-		return nil, err
+}
+
+// newTestMTCA returns an mtca over the given issuer, database and tile storage,
+// without initializing the log or loading any state from them. Building a
+// second mtca with the issuer and stores of an earlier one simulates a process
+// restart. If issuer is nil, a new throwaway issuer is used. If db is nil, a
+// new empty fakeDB is used.
+func newTestMTCA(t *testing.T, issuer *issuance.Issuer, db checkpointDB, s3c simpleS3) (*mtca, error) {
+	t.Helper()
+
+	clk := clock.NewFake()
+	clk.Set(time.Unix(testTimeUnix, 0))
+
+	if issuer == nil {
+		var err error
+		issuer, err = newTestIssuer(t, clk)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	logger := blog.NewMock()
@@ -1454,7 +1465,7 @@ func TestPromoteRecovery(t *testing.T) {
 						t.Fatalf("sequence on the next tick: %s", err)
 					}
 				case "restart":
-					m, err = newTestMTCA(t, db, fs)
+					m, err = newTestMTCA(t, m.issuer, db, fs)
 					if err != nil {
 						t.Fatalf("building a second mtca: %s", err)
 					}
@@ -1532,7 +1543,7 @@ func TestPreflightNewProcess(t *testing.T) {
 	}
 	collectResults(t, results, 3)
 
-	m, err := newTestMTCA(t, first.treedb, fs3)
+	m, err := newTestMTCA(t, first.issuer, first.treedb, fs3)
 	if err != nil {
 		t.Fatalf("building a second mtca: %s", err)
 	}
@@ -1628,7 +1639,7 @@ func TestSequenceAcrossTileBoundary(t *testing.T) {
 	}
 
 	// A new process can load the tree at a tile boundary.
-	m2, err := newTestMTCA(t, db, fs3)
+	m2, err := newTestMTCA(t, m.issuer, db, fs3)
 	if err != nil {
 		t.Fatalf("building a second mtca: %s", err)
 	}
