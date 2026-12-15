@@ -56,6 +56,7 @@ func TestConfigValidation(t *testing.T) {
 				"remoteva-b.json",
 				"remoteva-c.json",
 				"remoteva-d.json",
+				"remoteva-e.json",
 			}
 		case "boulder-wfe2":
 			fileNames = []string{"wfe2.json"}

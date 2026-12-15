@@ -20,7 +20,7 @@ import (
 	"github.com/letsencrypt/boulder/test/vars"
 )
 
-var expectedUserAgents = []string{"boulder", "remoteva-a", "remoteva-b", "remoteva-c", "remoteva-d"}
+var expectedUserAgents = []string{"boulder", "remoteva-a", "remoteva-b", "remoteva-c", "remoteva-d", "remoteva-e"}
 
 func collectUserAgentsFromDNSRequests(requests []challtestsrvclient.DNSRequest) []string {
 	userAgents := make([]string, len(requests))

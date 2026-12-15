@@ -93,16 +93,15 @@ func main() {
 	err = genKey("test/certs/root-ceremony-ecdsa.yaml", ecdsaRootKeySlot)
 	cmd.FailOnError(err, "failed to generate ECDSA root key + root cert")
 
-	// Generate the MTCA signing keys and certificates
-	// No need to create a slot, because these ceremonies don't use an HSM (yet!).
-	err = runCeremony("test/certs/mtca-1-key-ceremony.yaml")
-	cmd.FailOnError(err, "failed to generate MLDSA MTCA key")
-	err = runCeremony("test/certs/mtca-1-cert-ceremony.yaml")
-	cmd.FailOnError(err, "failed to create MLDSA MTCA cert")
-	err = runCeremony("test/certs/mtca-2-key-ceremony.yaml")
-	cmd.FailOnError(err, "failed to generate MLDSA MTCA key")
-	err = runCeremony("test/certs/mtca-2-cert-ceremony.yaml")
-	cmd.FailOnError(err, "failed to create MLDSA MTCA cert")
+	// Generate the MTCA slots, keys, and certificates.
+	for i := range 2 {
+		mtcaKeySlot, err := createSlot(fmt.Sprintf("mtca %d", i+1))
+		cmd.FailOnError(err, "failed creating softhsm2 slot for MTCA key")
+		err = genKey(fmt.Sprintf("test/certs/mtca-%d-key-ceremony.yaml", i+1), mtcaKeySlot)
+		cmd.FailOnError(err, "failed to generate MLDSA MTCA key")
+		err = runCeremony(fmt.Sprintf("test/certs/mtca-%d-cert-ceremony.yaml", i+1))
+		cmd.FailOnError(err, "failed to create MLDSA MTCA cert")
+	}
 
 	// Do everything for all of the intermediates
 	for _, alg := range []string{"rsa", "ecdsa"} {
