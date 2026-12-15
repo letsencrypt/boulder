@@ -4,7 +4,8 @@ Components:
 
  - mtca: issues TBSCertificateLogEntries by sequencing them to tile storage and
    signing checkpoints and subtrees.
- - mtcb: builds X.509 certificates from TBSCertificateLogEntries.
+ - mtcb: builds X.509 certificates from TBSCertificateLogEntries and serves
+   certificate metadata.
  - mtpublisher: pushes checkpoints and subtrees to mirrors and stores mirror
    signatures to a database shared with MTCA.
  - RA: routes issuance requests to MTCA and certificate download requests to
@@ -19,16 +20,18 @@ name is stored in the order object.
 The process, from `POST /acme/finalize/...`:
 
  - RA determines that the order is for an MTC profile.
- - RA directs it to the MTCA for that profile in its same datacenter.
- - MTCA writes an entry to its log and returns the serial number to RA.
+ - RA directs it to the single MTCA for that profile in its same datacenter.
+ - MTCA writes an entry to its log and returns the serial number and subtree id
+   to RA.
  - RA returns "processing" to the ACME client.
  - MTPublisher pushes the latest checkpoint and subtrees to mirrors, obtaining
    mirror signatures.
  - In parallel, ACME client polls the order URL until it has status "valid".
- - ACME client fetches the certificate URL.
- - RA gets the standalone certificate from MTCB and returns it.
- - (much later) ACME client fetches the landmark-relative certificate URL.
- - RA gets the landmark-relative certificate from MTCB and returns it.
+ - ACME client requests the certificate URL.
+   - RA gets the standalone certificate from MTCB and returns it.
+ - (much later) MTCA allocates a landmark and updates the landmarks file.
+ - ACME client requests the landmark-relative certificate URL.
+   - RA gets the landmark-relative certificate from MTCB and returns it.
 
 ## MTCA behavior
 
@@ -45,10 +48,12 @@ notifies the waiters.
 
 At the beginning of sequencing, the MTCA takes all issuance requests out of the
 pool, and does not attempt to put them back after an error. If sequencing fails,
-waiting RPCs receive an error. There's no retry-on-error logic on the caller
-side.
+waiting RPCs receive an error.
 
-When the pool is full, MTCA returns errors on new Issue() RPCs.
+If the pool is full, MTCA returns errors on new Issue() RPCs.
+
+The RA marks orders as failed after any error from MTCA's Issue() and they are
+not retryable.
 
 The MTCA refuses to get more than one checkpoint ahead of its mirrors. At the
 beginning of a sequencing tick, it wants any nonempty mirror signature in the
@@ -140,7 +145,8 @@ It serves these RPCs:
 
 MTPublisher pushes checkpoints and subtrees to mirrors. It periodically reads
 the latest checkpoint from the DB, and will skip pushing a checkpoint that isn't
-yet signed by the MTCA.
+yet signed by the MTCA. Each MTPublisher process reads one MTCA's data and
+pushes it to many mirrors.
 
 Pushing a checkpoint takes these steps:
 
@@ -165,9 +171,14 @@ one that has gotten far behind.
 For both checkpoints and subtrees, the first mirror signature to arrive gets
 stored in the database. Other signatures are dropped.
 
+MTPublisher knows which mirrors to push to, and how to verify their signatures,
+because it is configured with a copy of [cosigners.json] and [cosigners.pem].
+
 [add-checkpoint]: https://c2sp.org/tlog-mirror@v0.1.0#add-checkpoint
 [sign-subtree]: https://c2sp.org/tlog-mirror@v0.1.0#sign-subtree
 [add-entries]: https://c2sp.org/tlog-mirror@v0.1.0#add-entries
+[cosigners.json]: https://www.gstatic.com/mtcs/cosigners/v1/cosigners.json
+[cosigners.pem]: https://www.gstatic.com/mtcs/cosigners/v1/cosigners.pem
 
 ## RA behavior
 
@@ -188,7 +199,7 @@ WFE-\>RA timeout (or the RA->MTCA timeout). This allows a very small amount
 of buffering requests rather than returning errors to the user. Past that
 timeout, `FinalizeOrder()` will return error and fail the order.
 
-For MTC certificates, the RA always does partially async finalization,
+For MTC certificates, the RA always does finalization partially asynchronously,
 regardless of the AsyncFinalize feature flag. At the time `FinalizeOrder()`
 returns, the TBSCertificateLogEntry is definitely in the log, and there is a
 corresponding subtree entry in the DB. But there is no mirror signature on the
