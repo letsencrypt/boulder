@@ -122,7 +122,9 @@ services:
     image: redis:8.0.2
     volumes:
       - ./test/:/test/:cached
-    command: redis-server /test/redis-ratelimits.config
+    entrypoint: redis-server
+    command: /test/redis-ratelimits.config
+    user: redis
     networks:
       bouldernet:
         ipv4_address: 10.77.77.4
@@ -131,7 +133,9 @@ services:
     image: redis:8.0.2
     volumes:
       - ./test/:/test/:cached
-    command: redis-server /test/redis-ratelimits.config
+    entrypoint: redis-server
+    command: /test/redis-ratelimits.config
+    user: redis
     networks:
       bouldernet:
         ipv4_address: 10.77.77.5
