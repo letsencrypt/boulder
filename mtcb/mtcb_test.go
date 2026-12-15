@@ -28,7 +28,7 @@ import (
 	"github.com/letsencrypt/boulder/issuance"
 	mtcbpb "github.com/letsencrypt/boulder/mtcb/proto"
 	"github.com/letsencrypt/boulder/must"
-	"github.com/letsencrypt/boulder/privatekey"
+	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/cosigned"
@@ -46,6 +46,8 @@ var (
 	mirrorID  = "32473.9"
 	mirrorOID = must.Do(reloid.FromString(mirrorID))
 	testLogID = must.Do(issuancelog.Config{CAID: "44947.4.1", LogNumber: 5}.Load())
+	// testCA is the CA which runs testLogID.
+	testCA = must.Do(test.ThrowAwayMTCA("44947.4.1"))
 )
 
 // TestBuildCertificate checks that buildCertificate's output parses as a
@@ -142,14 +144,10 @@ type testLog struct {
 // checkpoints at tree sizes 4, 6, and 258.
 func newTestLog(t *testing.T) *testLog {
 	t.Helper()
-	issuer, err := core.LoadCert("../test/certs/webpki/mtca-1.cert.pem")
-	if err != nil {
-		t.Fatalf("LoadCert: %s", err)
-	}
 	s := newSigner(t)
-	log := &testLog{fs3: bs3test.New(), issuer: issuer, signer: s}
+	log := &testLog{fs3: bs3test.New(), issuer: testCA.Cert, signer: s}
 	frontier := &tiles.Frontier{}
-	_, err = frontier.AppendEntry(&entry.MTCLogEntry{}, &pubkey.MTCPublicKey{})
+	_, err := frontier.AppendEntry(&entry.MTCLogEntry{}, &pubkey.MTCPublicKey{})
 	if err != nil {
 		t.Fatalf("AppendEntry: %s", err)
 	}
@@ -280,9 +278,9 @@ func (l *testLog) addSubtree(t *testing.T, start, end int64) *treedb.SubtreeMode
 // testMTCB returns an mtcb over subtrees and the checkpoint and tiles in fs3.
 func testMTCB(t *testing.T, fs3 *bs3test.FakeS3, subtrees []*treedb.SubtreeModel) *mtcb {
 	t.Helper()
-	issuer, err := issuance.LoadCertificate("../test/certs/webpki/mtca-1.cert.pem")
+	issuer, err := issuance.NewCertificate(testCA.Cert)
 	if err != nil {
-		t.Fatalf("LoadCertificate: %s", err)
+		t.Fatalf("NewCertificate: %s", err)
 	}
 	fakeDB := &fakeCheckpointDB{
 		subtrees: subtrees,
@@ -302,18 +300,13 @@ type signer struct {
 
 // newCosigner returns a *cosignature.Cosigner that signs with the given privKey over the log
 // with the given origin, and uses `cosignerID` as its name.
-func newCosigner(t *testing.T, privKeyPath string, cosignerID *reloid.RelativeOID, origin string) (*cosignature.Cosigner, crypto.Signer) {
-	privKey, _, err := privatekey.Load(privKeyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+func newCosigner(t *testing.T, privKey crypto.Signer, cosignerID *reloid.RelativeOID, origin string) *cosignature.Cosigner {
 	co, err := cosignature.NewCosigner(cosignerID, origin, privKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	return co, privKey
+	return co
 }
 
 // newSigner returns a *signer that signs checkpoints of testLogID as the CA.
@@ -323,11 +316,10 @@ func newSigner(t *testing.T) *signer {
 
 // newSignerForLog returns a *signer that signs checkpoints of the given logID with the CA's key.
 func newSignerForLog(t *testing.T, logID *issuancelog.ID) *signer {
-	ca, caPrivKey := newCosigner(t, "../test/certs/webpki/mtca-1.privkey.pem", logID.CAID(), logID.Origin())
 	return &signer{
 		logID:     logID,
-		cosigner:  ca,
-		caPrivKey: caPrivKey,
+		cosigner:  newCosigner(t, testCA.Key, logID.CAID(), logID.Origin()),
+		caPrivKey: testCA.Key,
 	}
 }
 

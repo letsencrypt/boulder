@@ -224,19 +224,8 @@ func (m *mtcb) GetStandalone(ctx context.Context, req *mtcbpb.StandaloneRequest)
 	ebr := entry.NewBundleReader(entryBundle)
 	pbr := pubkey.NewBundleReader(pubkeyBundle)
 
-	for i := entryIndex - (entryIndex % 256); i < entryIndex; i++ {
-		// TODO: using ReadEntry for these is very inefficient, because it parses
-		// each entry instead of just skipping past the bytes.
-		_, _, err := ebr.ReadEntry()
-		if err != nil {
-			return nil, fmt.Errorf("while scanning entry tile: %w", err)
-		}
-
-		_, _, err = pbr.ReadPubkey()
-		if err != nil {
-			return nil, fmt.Errorf("while scanning pubkey tile: %w", err)
-		}
-	}
+	ebr.Skip(int(entryIndex % 256))
+	pbr.Skip(int(entryIndex % 256))
 
 	mtcle, _, err := ebr.ReadEntry()
 	if err != nil {

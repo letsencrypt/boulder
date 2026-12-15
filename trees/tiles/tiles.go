@@ -25,12 +25,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"path"
 	"slices"
 	"strings"
 
-	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/mod/sumdb/tlog"
@@ -47,9 +45,6 @@ const pubkeyTilesLayer int = -2
 
 // The lowest Tile Layer, for dirtyLevel tracking
 const lowestTilesLayer int = pubkeyTilesLayer
-
-// ErrTileExists is returned when trying to write a tile that already exists in storage.
-var ErrTileExists = errors.New("tile exists")
 
 // simpleS3Reader matches the subset of the bs3.Client interface which reads
 // use, to allow simpler mocking in tests.
@@ -225,10 +220,148 @@ func (pk *pubkeyTile) append(val []byte) {
 	pk.data = append(pk.data, val...)
 }
 
+// WithPendingEntries returns a new Frontier with the tiles from a pending area
+// appended. It should be called on a Frontier that reflects the current live
+// tree state. Does not modify its receiver.
+//
+// The newTree parameter is used in calculating the path for the
+// pending area, and the loaded frontier is verified against its hash.
+func (f *Frontier) WithPendingEntries(
+	ctx context.Context,
+	s3c simpleS3Reader,
+	prefix string,
+	newTree tlog.Tree,
+) (*Frontier, error) {
+	oldTreeSize := f.treeSize
+	newTreeSize := newTree.N
+	if oldTreeSize > newTreeSize {
+		return nil, fmt.Errorf("can't load pending entries for tree size %d when current tree size is %d", newTreeSize, oldTreeSize)
+	}
+	if oldTreeSize == newTreeSize {
+		return nil, fmt.Errorf("shouldn't happen: oldTreeSize == newTreeSize when loading pending entries")
+	}
+
+	newFrontier := f.Clone()
+
+	pendingPrefix := fmt.Sprintf("pending/%s/%d-%x", prefix, newTreeSize, newTree.Hash[:])
+
+	fetches := pendingTileFetches(oldTreeSize, newTreeSize)
+	var entryTiles [][]byte
+	var pubkeyTiles [][]byte
+
+	// TODO: turn this loop into a parallel fetch.
+	for _, ptf := range fetches {
+		t, err := getTile(ctx, s3c, tlog.Tile{
+			L: -1,
+			N: ptf.n,
+			W: ptf.width,
+		}, pendingPrefix)
+		if err != nil {
+			return nil, err
+		}
+
+		entryTiles = append(entryTiles, t)
+
+		t, err = getTile(ctx, s3c, tlog.Tile{
+			L: -2,
+			N: ptf.n,
+			W: ptf.width,
+		}, pendingPrefix)
+		if err != nil {
+			return nil, err
+		}
+
+		pubkeyTiles = append(pubkeyTiles, t)
+	}
+
+	for i, ptf := range fetches {
+		br := entry.NewBundleReader(entryTiles[i])
+		pkbr := pubkey.NewBundleReader(pubkeyTiles[i])
+
+		br.Skip(ptf.skip)
+		pkbr.Skip(ptf.skip)
+
+		for range ptf.width - ptf.skip {
+			mtcle, _, err := br.ReadEntry()
+			if err != nil {
+				return nil, err
+			}
+			mtcpk, _, err := pkbr.ReadPubkey()
+			if err != nil {
+				return nil, err
+			}
+
+			// TODO: verify pubkey against TBSCertificateLogEntry's SPKI hash.
+			_, err = newFrontier.AppendEntry(mtcle, mtcpk)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if !br.Empty() {
+			return nil, fmt.Errorf("leftover bytes at end of entries bundle")
+		}
+		if !pkbr.Empty() {
+			return nil, fmt.Errorf("leftover bytes at end of pubkey bundle")
+		}
+	}
+
+	if newFrontier.TreeSize() != newTreeSize {
+		return nil, fmt.Errorf("shouldn't happen: read incorrect number of tiles")
+	}
+	calculatedRootHash := newFrontier.RootHash()
+	if calculatedRootHash != newTree.Hash {
+		return nil, fmt.Errorf("loading pending tiles for tree size %d: got root hash %s, want %s",
+			newTree.N, calculatedRootHash, newTree.Hash)
+	}
+	return newFrontier, nil
+}
+
+// pendingTileFetch stores information about a planned fetch for a pending entry
+// tile and a pending pubkey tile. For the first tile in a given list, we'll
+// `skip` some number of entries. For the last tile in a given list we need to
+// know `width` for the common case of fetching a partial tile, and also so we
+// know to read exactly `width` entries from the start of the tile.  The first
+// and last tiles may commonly be the same. Tiles other than first or last will
+// have width == 256 and skip == 0.
+type pendingTileFetch struct {
+	n     int64
+	skip  int
+	width int
+}
+
+// pendingTileFetches generates the list of information needed to fetch pending
+// pubkey and entry tiles for a given tree update.
+func pendingTileFetches(oldTreeSize, newTreeSize int64) []pendingTileFetch {
+	if oldTreeSize == newTreeSize {
+		return nil
+	}
+	var out []pendingTileFetch
+	for n := oldTreeSize / 256; n*256 < newTreeSize; n++ {
+		skip := 0
+		width := 256
+		if n == oldTreeSize/256 {
+			skip = int(oldTreeSize % 256)
+		}
+		remaining := newTreeSize - n*256
+		if remaining < 256 {
+			width = int(remaining)
+		}
+		out = append(out, pendingTileFetch{
+			n:     n,
+			width: width,
+			skip:  skip,
+		})
+	}
+	return out
+}
+
 // LoadFrontier loads the current frontier from storage, given the current tree size.
 //
-// Succeeds only if all the frontier tiles for that tree size exist in storage.
-func LoadFrontier(ctx context.Context, s3c simpleS3Reader, treeSize int64, prefix string) (*Frontier, error) {
+// Succeeds only if all the frontier tiles for that tree size exist in storage
+// and produce a root hash that matches the provided tree.
+func LoadFrontier(ctx context.Context, s3c simpleS3Reader, tree tlog.Tree, prefix string) (*Frontier, error) {
+	treeSize := tree.N
 	if !(0 < treeSize && treeSize <= trees.MaxSize) {
 		return nil, fmt.Errorf("invalid tree size: %d", treeSize)
 	}
@@ -331,13 +464,21 @@ func LoadFrontier(ctx context.Context, s3c simpleS3Reader, treeSize int64, prefi
 		})
 	}
 
-	return &Frontier{
+	f := &Frontier{
 		hashesTiles: hashesTiles,
 		entryTile:   entryTile,
 		pubkeyTile:  pubkeyTile,
 		treeSize:    treeSize,
 		dirtyLevel:  lowestTilesLayer,
-	}, nil
+	}
+
+	calculatedRootHash := f.RootHash()
+	if calculatedRootHash != tree.Hash {
+		return nil, fmt.Errorf("loading frontier tiles: got root hash %s, want %s",
+			calculatedRootHash, tree.Hash)
+	}
+
+	return f, nil
 }
 
 // TreeSize returns the current tree size.
@@ -543,8 +684,6 @@ func (f *Frontier) Stage(ctx context.Context, s3c simpleS3, prefix string) error
 // Publish writes all dirty tiles to storage and clears their dirty status.
 //
 // Errors if the tree is empty.
-//
-// TODO(#8902): This should use CopyObject, and allow overwriting.
 func (f *Frontier) Publish(ctx context.Context, s3c simpleS3, prefix string) error {
 	err := f.store(ctx, s3c, prefix)
 	if err != nil {
@@ -651,7 +790,6 @@ func writeTile(
 
 	contentType := "application/octet-stream"
 	cacheControl := "public, max-age=604800, immutable"
-	star := "*"
 
 	bucket := s3c.Bucket()
 	_, err := s3c.PutObject(ctx, &s3.PutObjectInput{
@@ -661,19 +799,8 @@ func writeTile(
 		ContentType:     &contentType,
 		CacheControl:    &cacheControl,
 		Body:            bytes.NewReader(body),
-		// Error if the file exists
-		IfNoneMatch: &star,
 	})
 	if err != nil {
-		respErr, ok := errors.AsType[*awshttp.ResponseError](err)
-		// PreconditionFailed, in this case, means our IfNoneMatch: "*"
-		// failed, which in turn means the file already existed. By the
-		// way the spec is designed, we should never write a tile twice.
-		// Partial tiles are written at different paths based on width.
-		// https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/http-412-precondition-failed.html
-		if ok && respErr.HTTPStatusCode() == http.StatusPreconditionFailed {
-			return fmt.Errorf("writing s3://%s/%s: %w", s3c.Bucket(), key, ErrTileExists)
-		}
 		return fmt.Errorf("writing s3://%s/%s: %w", s3c.Bucket(), key, err)
 	}
 	return nil

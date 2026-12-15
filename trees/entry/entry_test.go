@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/big"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -475,5 +476,54 @@ func TestBundleReaderMalformed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBundleReaderSkip(t *testing.T) {
+	// Three entries with distinguishable fake TBSCertificateLogEntry bodies.
+	var input []byte
+	for _, body := range []string{"00050000000111", "00050000000122", "00050000000133"} {
+		b, err := hex.DecodeString(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input = append(input, b...)
+	}
+
+	br := NewBundleReader(input)
+	// Zero and negative skips do nothing.
+	br.Skip(0)
+	br.Skip(-1)
+	br.Skip(2)
+	if br.Empty() {
+		t.Fatal("after skipping 2 of 3 entries: Empty() = true, want false")
+	}
+	_, entryBytes, err := br.ReadEntry()
+	if err != nil {
+		t.Fatalf("reading the third entry after skipping 2: %s", err)
+	}
+	want, err := hex.DecodeString("0000000133")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(entryBytes, want) {
+		t.Errorf("entry after skipping 2: got %x, want %x", entryBytes, want)
+	}
+	if !br.Empty() {
+		t.Error("after reading the last entry: Empty() = false, want true")
+	}
+
+	// Skipping past the end, or over a malformed entry, is reported by the
+	// next read, and is not mistaken for a clean end of the bundle.
+	for name, in := range map[string][]byte{
+		"past the end":    input,
+		"malformed entry": append(slices.Clone(input[:7]), 0xFF),
+	} {
+		br = NewBundleReader(in)
+		br.Skip(4)
+		_, _, err = br.ReadEntry()
+		if err == nil || errors.Is(err, io.EOF) {
+			t.Errorf("ReadEntry after skipping %s: got %v, want a non-EOF error", name, err)
+		}
 	}
 }

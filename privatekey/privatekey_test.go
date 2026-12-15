@@ -3,8 +3,13 @@ package privatekey
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/letsencrypt/boulder/test"
@@ -44,6 +49,30 @@ func TestVerifyECDSAKeyPair(t *testing.T) {
 	test.AssertError(t, err, "Failed to detect invalid key pair")
 }
 
+func TestVerifyMLDSAKeyPair(t *testing.T) {
+	privKey1, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating test key 1: %s", err)
+	}
+	_, _, err = verify(privKey1)
+	if err != nil {
+		t.Errorf("verifying a valid key: %s", err)
+	}
+
+	privKey2, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating test key 2: %s", err)
+	}
+	verifyHash, err := makeVerifyHash()
+	if err != nil {
+		t.Fatalf("making verify hash: %s", err)
+	}
+	_, _, err = verifyMLDSA(privKey1, privKey2.PublicKey(), verifyHash)
+	if err == nil {
+		t.Error("verifying a mismatched key pair succeeded, want error")
+	}
+}
+
 func TestLoad(t *testing.T) {
 	signer, public, err := Load("../test/hierarchy/ee-e1.key.pem")
 	test.AssertNotError(t, err, "Failed to load a valid ECDSA key file")
@@ -52,6 +81,18 @@ func TestLoad(t *testing.T) {
 
 	signer, public, err = Load("../test/hierarchy/ee-r3.key.pem")
 	test.AssertNotError(t, err, "Failed to load a valid RSA key file")
+	test.AssertNotNil(t, signer, "Signer should not be Nil")
+	test.AssertNotNil(t, public, "Public should not be Nil")
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	test.AssertNotError(t, err, "Generating test key")
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	test.AssertNotError(t, err, "Marshaling test key")
+	keyPath := filepath.Join(t.TempDir(), "mldsa.key.pem")
+	err = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600)
+	test.AssertNotError(t, err, "Writing test key")
+	signer, public, err = Load(keyPath)
+	test.AssertNotError(t, err, "Failed to load a valid ML-DSA key file")
 	test.AssertNotNil(t, signer, "Signer should not be Nil")
 	test.AssertNotNil(t, public, "Public should not be Nil")
 

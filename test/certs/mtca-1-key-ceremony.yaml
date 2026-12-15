@@ -1,7 +1,12 @@
-ceremony-type: staging-mldsa-keyfile-no-hsm
+ceremony-type: key
+pkcs11:
+    module: /usr/lib/softhsm/libsofthsm2.so
+    pin: 1234
+    store-key-in-slot: {{ .SlotID }}
+    store-key-with-label: mtca 1
 key:
     type: mldsa
-    mldsa-parameter-set: ML-DSA-44 
+    mldsa-parameter-set: ML-DSA-44
 outputs:
     public-key-path: test/certs/webpki/mtca-1.pubkey.pem
-    private-key-path: test/certs/webpki/mtca-1.privkey.pem
+    pkcs11-config-path: test/certs/webpki/mtca-1.pkcs11.json

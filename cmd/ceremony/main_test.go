@@ -1073,7 +1073,6 @@ func TestKeyConfigValidate(t *testing.T) {
 					PublicKeyPath: "path",
 				},
 			},
-			expectedError: "key.type 'mldsa' is not yet supported for standalone key ceremonies",
 		},
 	}
 	for _, tc := range cases {
