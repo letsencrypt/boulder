@@ -128,7 +128,7 @@ type checkpointDB interface {
 func (p *mtpublisher) publishCheckpoint(ctx context.Context) error {
 	latest, err := p.treedb.LatestCheckpoint(ctx, p.logID.String())
 	if errors.Is(err, treedb.ErrIssuanceLogNotInitialized) {
-		p.log.Info(ctx, "Waiting for new checkpoint", blog.MTCLogID(p.logID.String()))
+		p.log.Info(ctx, "Waiting for MTC issuance log DB to be initialized", blog.MTCLogID(p.logID.String()))
 		return nil
 	}
 	if err != nil {

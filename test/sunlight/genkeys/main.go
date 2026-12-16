@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hkdf"
@@ -26,9 +27,11 @@ import (
 	"math/big"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/letsencrypt/boulder/trees/issuancelog"
+	"github.com/letsencrypt/boulder/trees/mtx509"
 )
 
 // mirror describes a sunlight mirror of the dev stack.
@@ -66,11 +69,6 @@ func (m mirror) name() string {
 	return "oid/1.3.6.1.4.1." + m.id
 }
 
-// caID and logNumber identify the test MTCA and its issuance log, matching the
-// logID in the mtca and mtpublisher configs.
-const caID = "44947.4.1"
-const logNumber = 3
-
 // cosignatureVKey encodes an ML-DSA-44 cosignature verifier key in the note
 // vkey form sunlight's log lists require.
 func cosignatureVKey(name string, publicKey *mldsa.PublicKey) string {
@@ -83,33 +81,39 @@ func cosignatureVKey(name string, publicKey *mldsa.PublicKey) string {
 	return fmt.Sprintf("%s+%08x+%s", name, hash, base64.StdEncoding.EncodeToString(algKey))
 }
 
-// logListFile writes the mirror log list to p, which authorizes the MTCA's log
-// to use the sunlight mirror endpoints, carrying the CA cosigner's verifier key
-// read from mtcaPublicKeyFile.
-func logListFile(p, mtcaPublicKeyFile string) error {
-	pemBytes, err := os.ReadFile(mtcaPublicKeyFile)
+// logEntry formats an MTCA certificate into a log list entry from
+// https://github.com/transparency-dev/witness-network/blob/main/log-list-format.md
+func logEntry(mtcaFile string) (string, error) {
+	pemBytes, err := os.ReadFile(mtcaFile)
 	if err != nil {
-		return err
+		return "", err
 	}
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
-		return fmt.Errorf("no PEM block in %s", mtcaPublicKeyFile)
+		return "", fmt.Errorf("no PEM block in %s", mtcaFile)
 	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return err
+		return "", err
 	}
-	mtcaKey, ok := pub.(*mldsa.PublicKey)
+	mtcaKey, ok := cert.PublicKey.(*mldsa.PublicKey)
 	if !ok {
-		return fmt.Errorf("MTCA public key is %T, must be ML-DSA-44", pub)
+		return "", fmt.Errorf("MTCA public key is %T, must be ML-DSA-44", mtcaKey)
 	}
-	logID, err := issuancelog.Config{CAID: caID, LogNumber: logNumber}.Load()
+	caID, err := mtx509.MTCAID(cert.Issuer)
 	if err != nil {
-		return err
+		return "", err
 	}
-	logList := "logs/v0\nvkey " + cosignatureVKey("oid/1.3.6.1.4.1."+caID, mtcaKey) +
-		"\norigin " + logID.Origin() + "\n"
-	return os.WriteFile(p, []byte(logList), 0644)
+
+	// logNumber is assumed to be the same value, 3, across both our issuance logs.
+	const logNumber = 3
+
+	logID, err := issuancelog.Config{CAID: caID.String(), LogNumber: logNumber}.Load()
+	if err != nil {
+		return "", err
+	}
+	return "vkey " + cosignatureVKey("oid/1.3.6.1.4.1."+caID.String(), mtcaKey) +
+		"\norigin " + logID.Origin() + "\n", nil
 }
 
 // cosignerFiles writes cosigners.json and cosigners.pem under dir, listing
@@ -220,13 +224,13 @@ func seedFile(p string) ([]byte, error) {
 
 func main2() error {
 	outputDir := flag.String("output-dir", "", "Directory to write outputs to")
-	mtcaPublicKeyFile := flag.String("mtca-public-key", "", "File with the MTCA's PEM public key, for the mirror log list")
+	mtcaFiles := flag.String("mtca-files", "", "List of PEM files with one MTCA each, for the mirror log list")
 	flag.Parse()
 
 	if *outputDir == "" {
 		return errors.New("-output-dir flag required")
 	}
-	if *mtcaPublicKeyFile == "" {
+	if *mtcaFiles == "" {
 		return errors.New("-mtca-public-key flag required")
 	}
 
@@ -245,7 +249,19 @@ func main2() error {
 		return err
 	}
 
-	return logListFile(path.Join(*outputDir, "mtc-logs.txt"), *mtcaPublicKeyFile)
+	pubkeyFiles := strings.Split(*mtcaFiles, ",")
+	var logList bytes.Buffer
+	fmt.Fprintln(&logList, "logs/v0")
+	for _, pubkeyFile := range pubkeyFiles {
+		line, err := logEntry(pubkeyFile)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&logList, "%s\n", line)
+	}
+
+	output := path.Join(*outputDir, "mtc-logs.txt")
+	return os.WriteFile(output, logList.Bytes(), 0644)
 }
 
 func main() {
