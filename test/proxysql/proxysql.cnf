@@ -75,9 +75,6 @@ mysql_users =
 		username = "sa_ro";
 	},
 	{
-		username = "importer";
-	},
-	{
 		username = "cert_checker";
 	},
 	{
@@ -135,11 +132,6 @@ mysql_query_rules =
 		username = "badkeyrevoker";
 		timeout = 3600000;
 	},
-	{
-		rule_id = 17;
-		username = "mailer";
-		timeout = 1800000;
-	}
 );
 scheduler =
 (
