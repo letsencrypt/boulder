@@ -48,8 +48,6 @@ func sigAlgorithmForKey(key *jose.JSONWebKey) (jose.SignatureAlgorithm, error) {
 			return jose.ES256, nil
 		case "P-384":
 			return jose.ES384, nil
-		case "P-521":
-			return jose.ES512, nil
 		}
 	case *mldsa.PublicKey:
 		switch k.Parameters() {
@@ -57,7 +55,7 @@ func sigAlgorithmForKey(key *jose.JSONWebKey) (jose.SignatureAlgorithm, error) {
 			return jose.MLDSA44, nil
 		}
 	}
-	return "", berrors.BadPublicKeyError("JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, P-521, or ML-DSA-44)")
+	return "", berrors.BadPublicKeyError("JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, or ML-DSA-44)")
 }
 
 // getSupportedAlgs returns a sorted slice of joseSignatureAlgorithm's from a
@@ -74,7 +72,6 @@ func getSupportedAlgs() []jose.SignatureAlgorithm {
 		jose.RS256,
 		jose.ES256,
 		jose.ES384,
-		jose.ES512,
 		jose.MLDSA44,
 	}
 }
