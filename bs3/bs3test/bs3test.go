@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -24,6 +25,9 @@ type StoredObject struct {
 	// ETag is set by PutObject. An object placed in Objects directly without
 	// one has no ETag, so GetObject returns none and IfMatch never matches it.
 	ETag string
+	// LastModified is set by PutObject. An object placed in Objects directly
+	// without one has no LastModified, so GetObject returns none.
+	LastModified time.Time
 }
 
 // FakeS3 implements the PutObject/GetObject/Bucket subset of the S3 API with an
@@ -32,6 +36,10 @@ type FakeS3 struct {
 	mu sync.Mutex
 
 	Objects map[string]StoredObject
+
+	// Now, if set, supplies the LastModified time of objects stored by
+	// PutObject, in place of time.Now.
+	Now func() time.Time
 }
 
 func New() *FakeS3 {
@@ -72,7 +80,18 @@ func (f *FakeS3) PutObject(ctx context.Context, params *s3.PutObjectInput, optFn
 
 	sum := sha256.Sum256(body)
 	etag := "\"" + hex.EncodeToString(sum[:]) + "\""
-	f.Objects[*params.Key] = StoredObject{Data: body, ContentEncoding: params.ContentEncoding, ETag: etag}
+	now := time.Now
+	if f.Now != nil {
+		now = f.Now
+	}
+	f.Objects[*params.Key] = StoredObject{
+		Data:            body,
+		ContentEncoding: params.ContentEncoding,
+		ETag:            etag,
+		// GetObject reports LastModified from the Last-Modified header, which
+		// has one-second resolution.
+		LastModified: now().Truncate(time.Second),
+	}
 	return &s3.PutObjectOutput{ETag: &etag}, nil
 }
 
@@ -89,10 +108,15 @@ func (f *FakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFn
 	if o.ETag != "" {
 		etag = &o.ETag
 	}
+	var lastModified *time.Time
+	if !o.LastModified.IsZero() {
+		lastModified = &o.LastModified
+	}
 	return &s3.GetObjectOutput{
 		Body:            io.NopCloser(bytes.NewReader(o.Data)),
 		ContentEncoding: o.ContentEncoding,
 		ETag:            etag,
+		LastModified:    lastModified,
 	}, nil
 }
 

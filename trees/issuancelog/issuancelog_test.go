@@ -20,28 +20,32 @@ func mustLoad(t *testing.T, c Config) *ID {
 // the identifiers the dev environment uses.
 func TestIDDerivations(t *testing.T) {
 	for _, tc := range []struct {
-		id               *ID
-		expectString     string
-		expectOrigin     string
-		expectTilePrefix string
+		id                  *ID
+		expectString        string
+		expectOrigin        string
+		expectTilePrefix    string
+		expectLandmarksPath string
 	}{
 		{
-			id:               mustLoad(t, Config{CAID: "32473.2", LogNumber: 42}),
-			expectString:     "32473.2.0.42",
-			expectOrigin:     "oid/1.3.6.1.4.1.32473.2.0.42",
-			expectTilePrefix: "32473.2/42",
+			id:                  mustLoad(t, Config{CAID: "32473.2", LogNumber: 42}),
+			expectString:        "32473.2.0.42",
+			expectOrigin:        "oid/1.3.6.1.4.1.32473.2.0.42",
+			expectTilePrefix:    "32473.2/42",
+			expectLandmarksPath: "32473.2/42/landmarks",
 		},
 		{
-			id:               mustLoad(t, Config{CAID: "44947.4.1", LogNumber: 3}),
-			expectString:     "44947.4.1.0.3",
-			expectOrigin:     "oid/1.3.6.1.4.1.44947.4.1.0.3",
-			expectTilePrefix: "44947.4.1/3",
+			id:                  mustLoad(t, Config{CAID: "44947.4.1", LogNumber: 3}),
+			expectString:        "44947.4.1.0.3",
+			expectOrigin:        "oid/1.3.6.1.4.1.44947.4.1.0.3",
+			expectTilePrefix:    "44947.4.1/3",
+			expectLandmarksPath: "44947.4.1/3/landmarks",
 		},
 		{
-			id:               mustLoad(t, Config{CAID: "1", LogNumber: 1}),
-			expectString:     "1.0.1",
-			expectOrigin:     "oid/1.3.6.1.4.1.1.0.1",
-			expectTilePrefix: "1/1",
+			id:                  mustLoad(t, Config{CAID: "1", LogNumber: 1}),
+			expectString:        "1.0.1",
+			expectOrigin:        "oid/1.3.6.1.4.1.1.0.1",
+			expectTilePrefix:    "1/1",
+			expectLandmarksPath: "1/1/landmarks",
 		},
 	} {
 		t.Run(tc.expectString, func(t *testing.T) {
@@ -53,6 +57,9 @@ func TestIDDerivations(t *testing.T) {
 			}
 			if tc.id.TilePrefix() != tc.expectTilePrefix {
 				t.Errorf("TilePrefix = %q, want %q", tc.id.TilePrefix(), tc.expectTilePrefix)
+			}
+			if tc.id.LandmarksPath() != tc.expectLandmarksPath {
+				t.Errorf("LandmarksPath = %q, want %q", tc.id.LandmarksPath(), tc.expectLandmarksPath)
 			}
 		})
 	}

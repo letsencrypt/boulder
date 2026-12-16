@@ -403,3 +403,28 @@ func (i *Impl) GetSerialMetadata(ctx context.Context, mtcLogID string, mtcSerial
 	}
 	return sm, nil
 }
+
+// LatestExpiry returns the latest expiry among the log's serials from
+// firstSerial to lastSerial, inclusive. It returns the zero time if the log has
+// no serials in that range.
+func (i *Impl) LatestExpiry(ctx context.Context, mtcLogID string, firstSerial, lastSerial uint64) (time.Time, error) {
+	var latest SerialMetadataModel
+	err := i.db.SelectOne(ctx, &latest,
+		`SELECT expires
+		 FROM serialMetadata
+		 WHERE mtcLogID = ? AND
+		       mtcSerialNumber >= ? AND
+		       mtcSerialNumber <= ?
+		 ORDER BY expires DESC
+		 LIMIT 1`,
+		mtcLogID,
+		firstSerial,
+		lastSerial)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, nil
+		}
+		return time.Time{}, fmt.Errorf("getting latest expiry of serials %d to %d in log %q: %w", firstSerial, lastSerial, mtcLogID, err)
+	}
+	return latest.Expires, nil
+}

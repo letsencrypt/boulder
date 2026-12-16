@@ -5,6 +5,8 @@
 			"logNumber": 3
 		},
 		"sequencingPeriod": "100ms",
+		"landmarkPeriod": "5s",
+		"landmarkCheckPeriod": "100ms",
 		"db": {
 			"dbConnectFile": "test/secrets/mtca2_dburl"
 		},

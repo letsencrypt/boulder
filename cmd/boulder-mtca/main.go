@@ -55,6 +55,23 @@ type Config struct {
 
 		// SequencingPeriod controls how frequently the MTCA sequences a batch and signs a checkpoint.
 		SequencingPeriod config.Duration `validate:"required"`
+
+		// LandmarkPeriod controls how frequently the MTCA allocates a new
+		// landmark, as a minimum time between landmarks. A value of 0 disables
+		// landmark allocation. The CQRP, Section 2.6.2, says a CA Cosigner
+		// whose Maximum Subscriber Validity is up to 7 days "SHOULD generate
+		// landmarks approximately every hour, and MUST NOT exceed a total of
+		// 220 landmarks over any 7-day period." One exceeding 7-day validity (up
+		// to 47 days) "SHOULD generate landmarks approximately every 4 hours,
+		// and MUST NOT exceed a total of 370 landmarks over any 47-day period."
+		LandmarkPeriod config.Duration `validate:"-"`
+
+		// LandmarkCheckPeriod controls how frequently the MTCA checks whether a
+		// new landmark is due. It must not be greater than the LandmarkPeriod,
+		// and should be much less (e.g., 1 minute for an hourly LandmarkPeriod)
+		// because a landmark may be allocated about this long after it comes
+		// due. This field is required when LandmarkPeriod is set.
+		LandmarkCheckPeriod config.Duration `validate:"required_with=LandmarkPeriod"`
 	}
 
 	Syslog        blog.Config
@@ -162,6 +179,8 @@ func main() {
 		profiles,
 		logID,
 		c.MTCA.SequencingPeriod.Duration,
+		c.MTCA.LandmarkPeriod.Duration,
+		c.MTCA.LandmarkCheckPeriod.Duration,
 		treedb.New(dbMap),
 		s3c,
 		slogger,

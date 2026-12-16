@@ -67,6 +67,7 @@ func setup(t *testing.T) (*mtca, *bs3test.FakeS3, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	fs3.Now = mtca.clk.Now
 
 	err = mtca.InitLog(context.Background())
 	if err != nil {
@@ -167,6 +168,8 @@ func newTestMTCA(t *testing.T, issuer *issuance.Issuer, db checkpointDB, s3c sim
 		map[string]*issuance.Profile{"mtcExample": profile},
 		logID,
 		100*time.Millisecond,
+		testLandmarkPeriod,
+		time.Minute,
 		db,
 		s3c,
 		logger,
@@ -369,6 +372,19 @@ func (f *fakeDB) AddSerials(ctx context.Context, inputs []*treedb.SerialMetadata
 		f.serials[row.MTCSerialNumber] = *row
 	}
 	return nil
+}
+
+func (f *fakeDB) LatestExpiry(ctx context.Context, mtcLogID string, firstSerial, lastSerial uint64) (time.Time, error) {
+	if mtcLogID != f.mtcLogID {
+		return time.Time{}, fmt.Errorf("wrong log")
+	}
+	var latest time.Time
+	for serial, row := range f.serials {
+		if serial >= firstSerial && serial <= lastSerial && row.Expires.After(latest) {
+			latest = row.Expires
+		}
+	}
+	return latest, nil
 }
 
 func (f *fakeDB) SelectLatestForUpdate(ctx context.Context, mtcLogID string) (int64, error) {
@@ -665,6 +681,55 @@ func TestPreflight(t *testing.T) {
 	err = m.Preflight(t.Context())
 	if err == nil {
 		t.Errorf("Preflight with no checkpoint in tile storage: got nil, want error")
+	}
+}
+
+// TestPreflightRejectsLandmarksFile checks that Preflight fails when the MTCA
+// is configured to allocate landmarks and the landmarks file is missing,
+// invalid, or ahead of the served checkpoint, and that it ignores the file
+// otherwise.
+func TestPreflightRejectsLandmarksFile(t *testing.T) {
+	testCases := []struct {
+		name string
+		// file is the landmarks file in tile storage. If empty, there is none.
+		file              string
+		expectErrContains string
+	}{
+		{"File is missing", "", "log has no landmarks file"},
+		{"File is invalid", "not landmarks\n", "parsing s3://"},
+		{"No landmark has expired", "1\n1 9999999999\n", "no landmark has expired"},
+		{"Landmark is ahead of the served checkpoint", "1\n100 0\n0 0\n", "served checkpoint has tree size 1"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, fs3, err := setup(t)
+			if err != nil {
+				t.Fatalf("setup: %s", err)
+			}
+			path := m.logID.LandmarksPath()
+			delete(fs3.Objects, path)
+			if tc.file != "" {
+				fs3.Objects[path] = bs3test.StoredObject{
+					Data:         []byte(tc.file),
+					ETag:         "\"replaced\"",
+					LastModified: m.clk.Now().Add(-time.Hour),
+				}
+			}
+
+			err = m.Preflight(t.Context())
+			if err == nil {
+				t.Fatalf("Preflight succeeded, want error containing %q", tc.expectErrContains)
+			}
+			if !strings.Contains(err.Error(), tc.expectErrContains) {
+				t.Errorf("Preflight = %q, want error containing %q", err, tc.expectErrContains)
+			}
+
+			m.landmarkPeriod = 0
+			err = m.Preflight(t.Context())
+			if err != nil {
+				t.Errorf("Preflight with landmarks disabled: %s", err)
+			}
+		})
 	}
 }
 
@@ -1829,4 +1894,181 @@ func TestPromoteRefusals(t *testing.T) {
 			<-results
 		})
 	}
+}
+
+// testLandmarkPeriod is the landmark period setup() configures.
+const testLandmarkPeriod = 20 * time.Minute
+
+// sequenceEntries grows the log by n entries and serves the new checkpoint.
+func sequenceEntries(t *testing.T, m *mtca, n int) {
+	t.Helper()
+	results := issueMany(t, m, n)
+	mirrorCosign(t, m)
+	err := m.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequencing %d entries: %s", n, err)
+	}
+	for range n {
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("Issue: %s", res.err)
+		}
+	}
+}
+
+// expectLandmarks fails the test if the landmarks file in tile storage isn't
+// exactly `expect`.
+func expectLandmarks(t *testing.T, m *mtca, fs3 *bs3test.FakeS3, expect string) {
+	t.Helper()
+	got, ok := fs3.Objects[m.logID.LandmarksPath()]
+	if !ok {
+		t.Fatalf("no landmarks file in tile storage, want %q", expect)
+	}
+	if string(got.Data) != expect {
+		t.Errorf("landmarks file = %q, want %q", got.Data, expect)
+	}
+}
+
+// TestUpdateLandmarks checks that updateLandmarks allocates a landmark only
+// when landmarkPeriod has passed since the last one and the log has grown, and
+// that it drops expired landmarks other than the newest.
+func TestUpdateLandmarks(t *testing.T) {
+	m, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	clk := m.clk.(clock.FakeClock)
+	start := clk.Now()
+	expiry := func(allocated time.Duration) int64 {
+		_, notAfter := m.profiles["mtcExample"].GenerateValidity(start.Add(allocated))
+		return notAfter.Unix()
+	}
+
+	noLandmarks := "0\n0 0\n"
+	expectLandmarks(t, m, fs3, noLandmarks)
+
+	sequenceEntries(t, m, 5)
+	clk.Add(testLandmarkPeriod - time.Second)
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("updating landmarks before the period is up: %s", err)
+	}
+	expectLandmarks(t, m, fs3, noLandmarks)
+
+	clk.Add(time.Second)
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("allocating the first landmark: %s", err)
+	}
+	first := fmt.Sprintf("1\n6 %d\n0 0\n", expiry(20*time.Minute))
+	expectLandmarks(t, m, fs3, first)
+	test.AssertMetricWithLabelsEquals(t, m.metrics.landmarkTreeSize, prometheus.Labels{}, 6)
+	test.AssertMetricWithLabelsEquals(t, m.metrics.landmarkTimestamp, prometheus.Labels{}, float64(clk.Now().Unix()))
+
+	clk.Add(2 * testLandmarkPeriod)
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("updating landmarks of a log that hasn't grown: %s", err)
+	}
+	expectLandmarks(t, m, fs3, first)
+
+	// The period is already up, so the landmark is allocated as soon as the
+	// log grows.
+	sequenceEntries(t, m, 2)
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("allocating the second landmark: %s", err)
+	}
+	second := fmt.Sprintf("2\n8 %d\n6 %d\n0 0\n", expiry(time.Hour), expiry(20*time.Minute))
+	expectLandmarks(t, m, fs3, second)
+
+	// The first landmark has expired by now and the second has not, so
+	// landmark zero is dropped.
+	clk.Add(30 * time.Minute)
+	sequenceEntries(t, m, 1)
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("allocating the third landmark: %s", err)
+	}
+	third := fmt.Sprintf("3\n9 %d\n8 %d\n6 %d\n",
+		expiry(90*time.Minute), expiry(time.Hour), expiry(20*time.Minute))
+	expectLandmarks(t, m, fs3, third)
+	test.AssertMetricWithLabelsEquals(t, m.metrics.landmarkTreeSize, prometheus.Labels{}, 9)
+}
+
+// TestUpdateLandmarksExpiryNeverDecreases checks that a new landmark doesn't
+// expire before the previous one, as it otherwise would after a profile's
+// validity period is shortened.
+func TestUpdateLandmarksExpiryNeverDecreases(t *testing.T) {
+	m, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	clk := m.clk.(clock.FakeClock)
+
+	longExpiry := clk.Now().Add(100 * time.Hour).Unix()
+	fs3.Objects[m.logID.LandmarksPath()] = bs3test.StoredObject{
+		Data:         fmt.Appendf(nil, "1\n1 %d\n0 0\n", longExpiry),
+		ETag:         "\"long\"",
+		LastModified: clk.Now().Add(-time.Hour),
+	}
+	sequenceEntries(t, m, 3)
+
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("allocating a landmark: %s", err)
+	}
+	expectLandmarks(t, m, fs3, fmt.Sprintf("2\n4 %d\n1 %d\n0 0\n", longExpiry, longExpiry))
+}
+
+// TestUpdateLandmarksExpiryCoversIssued checks that a landmark doesn't expire
+// before the certificates it covers, even when no configured profile would
+// issue a certificate that lasts as long as they do.
+func TestUpdateLandmarksExpiryCoversIssued(t *testing.T) {
+	m, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	clk := m.clk.(clock.FakeClock)
+	_, issuedNotAfter := m.profiles["mtcExample"].GenerateValidity(clk.Now())
+	sequenceEntries(t, m, 3)
+
+	// The profile those certificates were issued under is removed.
+	clk.Add(testLandmarkPeriod)
+	m.profiles = nil
+
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("allocating a landmark: %s", err)
+	}
+	expectLandmarks(t, m, fs3, fmt.Sprintf("1\n4 %d\n0 0\n", issuedNotAfter.Unix()))
+}
+
+// TestUpdateLandmarksWriteFails checks that updateLandmarks returns an error
+// and leaves the landmarks file alone when its write fails, and that it
+// allocates the landmark once tile storage recovers.
+func TestUpdateLandmarksWriteFails(t *testing.T) {
+	m, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	clk := m.clk.(clock.FakeClock)
+	sequenceEntries(t, m, 3)
+	clk.Add(testLandmarkPeriod)
+	failing := &errorS3{FakeS3: fs3, err: errors.New("storage is down")}
+	m.s3c = failing
+
+	err = m.updateLandmarks(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "storage is down") {
+		t.Fatalf("updateLandmarks with failing storage = %s, want its error", err)
+	}
+	expectLandmarks(t, m, fs3, "0\n0 0\n")
+
+	failing.err = nil
+	err = m.updateLandmarks(t.Context())
+	if err != nil {
+		t.Fatalf("updateLandmarks after storage recovered: %s", err)
+	}
+	_, notAfter := m.profiles["mtcExample"].GenerateValidity(clk.Now())
+	expectLandmarks(t, m, fs3, fmt.Sprintf("1\n4 %d\n0 0\n", notAfter.Unix()))
 }
