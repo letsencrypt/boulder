@@ -64,6 +64,8 @@ type Config struct {
 		// 220 landmarks over any 7-day period." One exceeding 7-day validity (up
 		// to 47 days) "SHOULD generate landmarks approximately every 4 hours,
 		// and MUST NOT exceed a total of 370 landmarks over any 47-day period."
+		// LandmarkPeriod must not be shorter than those intervals, which is
+		// checked at startup.
 		LandmarkPeriod config.Duration `validate:"-"`
 
 		// LandmarkCheckPeriod controls how frequently the MTCA checks whether a
@@ -78,6 +80,33 @@ type Config struct {
 	OpenTelemetry cmd.OpenTelemetryConfig
 }
 
+// checkLandmarkPeriod returns an error if landmarkPeriod is shorter than the
+// interval the CQRP, Section 2.6.2, sets for an MTCA whose longest certificate
+// validity is maxValidity. The CQRP sets both an interval and a limit for
+// each case, and allocating no more often than the interval keeps the MTCA
+// within the limit.
+func checkLandmarkPeriod(landmarkPeriod time.Duration, maxValidity time.Duration) error {
+	var shortest time.Duration
+	switch {
+	case maxValidity <= 7*24*time.Hour:
+		// "Up to 7-day validity: SHOULD generate landmarks approximately every
+		// hour, and MUST NOT exceed a total of 220 landmarks over any 7-day
+		// period."
+		shortest = time.Hour
+	default:
+		// "Exceeding 7-day validity (up to 47 days): SHOULD generate landmarks
+		// approximately every 4 hours, and MUST NOT exceed a total of 370
+		// landmarks over any 47-day period."
+		shortest = 4 * time.Hour
+	}
+
+	if landmarkPeriod < shortest {
+		return fmt.Errorf("landmarkPeriod %s is shorter than %s, the shortest allowed for a maximum certificate validity of %s",
+			landmarkPeriod, shortest, maxValidity)
+	}
+	return nil
+}
+
 func main() {
 	grpcAddr := flag.String("addr", "", "gRPC listen address override")
 	debugAddr := flag.String("debug-addr", "", "Debug server address override")
@@ -87,6 +116,7 @@ func main() {
 	// accidentally include `-init-log` in the command intended for general server operation.
 	initLog := flag.Bool("init-log", false, "Initialize log metadata in the database and exit")
 	initLogForTest := flag.Bool("init-log-for-test", false, "For testing: initialize log metadata if not already initialized, then serve")
+	skipLandmarkPeriodCheckForTest := flag.Bool("skip-landmark-period-check-for-test", false, "For testing: don't check that landmarkPeriod meets the CQRP's limits")
 
 	flag.Parse()
 	if *configFile == "" {
@@ -127,6 +157,17 @@ func main() {
 		profile, err := issuance.NewProfile(profileConfig)
 		cmd.FailOnError(err, "Loading profile")
 		profiles[name] = profile
+	}
+
+	if c.MTCA.LandmarkPeriod.Duration > 0 && !*skipLandmarkPeriodCheckForTest {
+		// The CQRP, Section 2.6.2, says "Landmark generation MUST correspond to
+		// the maximum certificate validity issued by the CA Cosigner".
+		var maxValidity time.Duration
+		for _, profileConfig := range c.MTCA.Issuance.CertProfiles {
+			maxValidity = max(maxValidity, profileConfig.MaxValidityPeriod.Duration)
+		}
+		err = checkLandmarkPeriod(c.MTCA.LandmarkPeriod.Duration, maxValidity)
+		cmd.FailOnError(err, "Checking landmarkPeriod")
 	}
 
 	clk := clock.New()
