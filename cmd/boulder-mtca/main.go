@@ -56,55 +56,33 @@ type Config struct {
 		// SequencingPeriod controls how frequently the MTCA sequences a batch and signs a checkpoint.
 		SequencingPeriod config.Duration `validate:"required"`
 
-		// LandmarkPeriod controls how frequently the MTCA allocates a new
-		// landmark, as a minimum time between landmarks. A value of 0 disables
-		// landmark allocation. The CQRP, Section 2.6.2, says a CA Cosigner
-		// whose Maximum Subscriber Validity is up to 7 days "SHOULD generate
-		// landmarks approximately every hour, and MUST NOT exceed a total of
-		// 220 landmarks over any 7-day period." One exceeding 7-day validity (up
-		// to 47 days) "SHOULD generate landmarks approximately every 4 hours,
-		// and MUST NOT exceed a total of 370 landmarks over any 47-day period."
-		// LandmarkPeriod must not be shorter than those intervals, which is
-		// checked at startup.
-		LandmarkPeriod config.Duration `validate:"-"`
-
-		// LandmarkCheckPeriod controls how frequently the MTCA checks whether a
-		// new landmark is due. It must not be greater than the LandmarkPeriod,
-		// and should be much less (e.g., 1 minute for an hourly LandmarkPeriod)
-		// because a landmark may be allocated about this long after it comes
-		// due. This field is required when LandmarkPeriod is set.
-		LandmarkCheckPeriod config.Duration `validate:"required_with=LandmarkPeriod"`
+		// AllocateLandmarks controls whether the MTCA allocates landmarks. They
+		// are at least 1 hour apart if the longest MaxValidityPeriod among
+		// CertProfiles is up to 7 days, and 4 hours apart otherwise, per the
+		// CQRP, Section 2.6.2. The log must already have a landmarks file, which
+		// InitLog creates.
+		AllocateLandmarks bool
 	}
 
 	Syslog        blog.Config
 	OpenTelemetry cmd.OpenTelemetryConfig
 }
 
-// checkLandmarkPeriod returns an error if landmarkPeriod is shorter than the
-// interval the CQRP, Section 2.6.2, sets for an MTCA whose longest certificate
-// validity is maxValidity. The CQRP sets both an interval and a limit for
-// each case, and allocating no more often than the interval keeps the MTCA
-// within the limit.
-func checkLandmarkPeriod(landmarkPeriod time.Duration, maxValidity time.Duration) error {
-	var shortest time.Duration
-	switch {
-	case maxValidity <= 7*24*time.Hour:
+// landmarkPeriod returns the minimum time between landmarks for an MTCA whose
+// longest certificate validity is maxValidity. The CQRP, Section 2.6.2, sets
+// both an interval and a limit for each case, and allocating no more often
+// than the interval keeps the MTCA within the limit.
+func landmarkPeriod(maxValidity time.Duration) time.Duration {
+	if maxValidity <= 7*24*time.Hour {
 		// "Up to 7-day validity: SHOULD generate landmarks approximately every
 		// hour, and MUST NOT exceed a total of 220 landmarks over any 7-day
 		// period."
-		shortest = time.Hour
-	default:
-		// "Exceeding 7-day validity (up to 47 days): SHOULD generate landmarks
-		// approximately every 4 hours, and MUST NOT exceed a total of 370
-		// landmarks over any 47-day period."
-		shortest = 4 * time.Hour
+		return time.Hour
 	}
-
-	if landmarkPeriod < shortest {
-		return fmt.Errorf("landmarkPeriod %s is shorter than %s, the shortest allowed for a maximum certificate validity of %s",
-			landmarkPeriod, shortest, maxValidity)
-	}
-	return nil
+	// "Exceeding 7-day validity (up to 47 days): SHOULD generate landmarks
+	// approximately every 4 hours, and MUST NOT exceed a total of 370 landmarks
+	// over any 47-day period."
+	return 4 * time.Hour
 }
 
 func main() {
@@ -116,7 +94,7 @@ func main() {
 	// accidentally include `-init-log` in the command intended for general server operation.
 	initLog := flag.Bool("init-log", false, "Initialize log metadata in the database and exit")
 	initLogForTest := flag.Bool("init-log-for-test", false, "For testing: initialize log metadata if not already initialized, then serve")
-	skipLandmarkPeriodCheckForTest := flag.Bool("skip-landmark-period-check-for-test", false, "For testing: don't check that landmarkPeriod meets the CQRP's limits")
+	fastLandmarksForTest := flag.Bool("fast-landmarks-for-test", false, "For testing, allocate landmarks seconds apart, not as far apart as the CQRP sets")
 
 	flag.Parse()
 	if *configFile == "" {
@@ -159,15 +137,23 @@ func main() {
 		profiles[name] = profile
 	}
 
-	if c.MTCA.LandmarkPeriod.Duration > 0 && !*skipLandmarkPeriodCheckForTest {
+	var period time.Duration
+	var checkPeriod time.Duration
+	if c.MTCA.AllocateLandmarks {
 		// The CQRP, Section 2.6.2, says "Landmark generation MUST correspond to
 		// the maximum certificate validity issued by the CA Cosigner".
 		var maxValidity time.Duration
 		for _, profileConfig := range c.MTCA.Issuance.CertProfiles {
 			maxValidity = max(maxValidity, profileConfig.MaxValidityPeriod.Duration)
 		}
-		err = checkLandmarkPeriod(c.MTCA.LandmarkPeriod.Duration, maxValidity)
-		cmd.FailOnError(err, "Checking landmarkPeriod")
+		period = landmarkPeriod(maxValidity)
+		// Checking much more often than the MTCA allocates means a landmark
+		// that came due while it was down is allocated soon after it starts.
+		checkPeriod = time.Minute
+		if *fastLandmarksForTest {
+			period = 5 * time.Second
+			checkPeriod = 100 * time.Millisecond
+		}
 	}
 
 	clk := clock.New()
@@ -220,8 +206,8 @@ func main() {
 		profiles,
 		logID,
 		c.MTCA.SequencingPeriod.Duration,
-		c.MTCA.LandmarkPeriod.Duration,
-		c.MTCA.LandmarkCheckPeriod.Duration,
+		period,
+		checkPeriod,
 		treedb.New(dbMap),
 		s3c,
 		slogger,

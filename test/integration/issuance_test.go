@@ -370,8 +370,8 @@ func TestMTCLandmarkAllocated(t *testing.T) {
 		t.Fatalf("loading the issuance log ID: %s", err)
 	}
 
-	// The mtca allocates a landmark at most once per landmarkPeriod, which is
-	// 5 seconds in test/config-next/mtca-1.json.
+	// The mtca allocates a landmark at most once per landmark period, which
+	// -fast-landmarks-for-test sets to 5 seconds.
 	landmarksURL := "http://boulder-seaweedfs:8333/btiles1/" + logID.LandmarksPath()
 	deadline := time.Now().Add(30 * time.Second)
 	var latest landmark.Landmark
