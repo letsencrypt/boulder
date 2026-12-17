@@ -60,11 +60,11 @@ var (
 	errIncompleteGRPCRequest  = errors.New("incomplete gRPC request message")
 	errIncompleteGRPCResponse = errors.New("incomplete gRPC response message")
 
-	// caaRecheckDuration is the amount of time after a CAA check that we will
+	// caaRecheckAfter is the amount of time after a CAA check that we will
 	// recheck the CAA records for a domain. Per Baseline Requirements, we must
 	// recheck CAA records within 8 hours of issuance. We set this to 7 hours to
 	// stay on the safe side.
-	caaRecheckDuration = -7 * time.Hour
+	caaRecheckAfter = 7 * time.Hour
 )
 
 type KeyPolicies struct {
@@ -362,9 +362,9 @@ func NewValidationProfiles(defaultName string, configs map[string]*ValidationPro
 		// happens to move rechecks into a code path that doesn't get called for
 		// MTCs. We plan to have short-lived authzs for MTCs anyhow, so this
 		// check just ensures we make no mistakes.
-		if config.MTC && config.ValidAuthzLifetime.Duration > -caaRecheckDuration {
+		if config.MTC && config.ValidAuthzLifetime.Duration > caaRecheckAfter {
 			return nil, fmt.Errorf("ValidAuthzLifetime for MTC profile %q must be at most %s, but got %q",
-				name, -caaRecheckDuration, config.ValidAuthzLifetime.Duration)
+				name, caaRecheckAfter, config.ValidAuthzLifetime.Duration)
 		}
 
 		if config.MaxNames <= 0 || config.MaxNames > 100 {
@@ -732,10 +732,8 @@ func (ra *RegistrationAuthorityImpl) checkAuthorizationsCAA(
 	// check to see if the authorized challenge `AttemptedAt`
 	// (`Validated`) value from the database is before our caaRecheckTime.
 	// Set the recheck time to 7 hours ago.
-	caaRecheckAfter := now.Add(caaRecheckDuration)
-
 	for _, authz := range authzs {
-		if staleCAA, err := validatedBefore(authz, caaRecheckAfter); err != nil {
+		if staleCAA, err := validatedBefore(authz, now.Add(-caaRecheckAfter)); err != nil {
 			return err
 		} else if staleCAA {
 			switch authz.Identifier.Type {
