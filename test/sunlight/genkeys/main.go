@@ -249,11 +249,11 @@ func main2() error {
 		return err
 	}
 
-	pubkeyFiles := strings.Split(*mtcaFiles, ",")
+	mtcaFilenames := strings.Split(*mtcaFiles, ",")
 	var logList bytes.Buffer
 	fmt.Fprintln(&logList, "logs/v0")
-	for _, pubkeyFile := range pubkeyFiles {
-		line, err := logEntry(pubkeyFile)
+	for _, mtcaFilename := range mtcaFilenames {
+		line, err := logEntry(mtcaFilename)
 		if err != nil {
 			return err
 		}
