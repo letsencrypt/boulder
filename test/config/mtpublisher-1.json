@@ -17,6 +17,7 @@
 		},
 		"mirrorTimeout": "15s",
 		"s3": {
+			"requestTimeout": "2s",
 			"s3endpoint": "http://boulder-seaweedfs:8333",
 			"s3bucket": "btiles1",
 			"awsConfigFile": "test/config-next/mtca-s3-config.ini",
