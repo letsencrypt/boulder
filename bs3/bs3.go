@@ -9,10 +9,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	awsl "github.com/aws/smithy-go/logging"
+
+	bconfig "github.com/letsencrypt/boulder/config"
 	blog "github.com/letsencrypt/boulder/log"
 )
 
 type Config struct {
+	// RequestTimeout is the timeout for a single request, with retries getting
+	// the full timeout. Defaults to zero, i.e. no timeout.
+	RequestTimeout bconfig.Duration
 	// S3Endpoint is the URL at which the S3-API-compatible object storage
 	// service can be reached. This can be used to point to a non-Amazon storage
 	// service, or to point to a fake service for testing. It should be left
@@ -54,7 +59,7 @@ func FromConfig(c Config, logger blog.Logger) (*Client, error) {
 		context.Background(),
 		config.WithSharedConfigFiles([]string{c.AWSConfigFile}),
 		config.WithSharedCredentialsFiles([]string{c.AWSCredsFile}),
-		config.WithHTTPClient(new(http.Client)),
+		config.WithHTTPClient(&http.Client{Timeout: c.RequestTimeout.Duration}),
 		config.WithLogger(awsLogger{logger}),
 		config.WithClientLogMode(aws.LogRequestEventMessage|aws.LogResponseEventMessage),
 	)
