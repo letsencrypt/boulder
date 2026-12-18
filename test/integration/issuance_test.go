@@ -223,8 +223,10 @@ func TestIssuanceMTC(t *testing.T) {
 
 	ir, err := authAndIssue(client, key, idents, true, "mtcshortlived")
 	test.AssertNotError(t, err, "failed to issue test MTC")
+	test.AssertSliceContains(t, ir.certs[0].DNSNames, idents[0].Value)
 
-	// Ensure that the SANs are correct.
+	ir, err = authAndIssue(client, key, idents, true, "mtc")
+	test.AssertNotError(t, err, "failed to issue test MTC")
 	test.AssertSliceContains(t, ir.certs[0].DNSNames, idents[0].Value)
 
 	// The order's certificate URL serves the standalone certificate. Fetch it

@@ -1,15 +1,15 @@
 {
 	"mtPublisher": {
 		"db": {
-			"dbConnectFile": "test/secrets/mtpublisher_dburl",
+			"dbConnectFile": "test/secrets/mtpublisher2_dburl",
 			"maxOpenConns": 10
 		},
 		"pollInterval": "1s",
 		"logID": {
-			"caID": "44947.4.1",
+			"caID": "44947.4.2",
 			"logNumber": 3
 		},
-		"mtcaCertFile": "test/certs/webpki/mtca-1.cert.pem",
+		"mtcaCertFile": "test/certs/webpki/mtca-2.cert.pem",
 		"cosigners": {
 			"jsonFile": "test/certs/sunlight/cosigners.json",
 			"pemFile": "test/certs/sunlight/cosigners.pem",
@@ -17,9 +17,8 @@
 		},
 		"mirrorTimeout": "15s",
 		"s3": {
-			"requestTimeout": "2s",
 			"s3endpoint": "http://boulder-seaweedfs:8333",
-			"s3bucket": "btiles1",
+			"s3bucket": "btiles2",
 			"awsConfigFile": "test/config-next/mtca-s3-config.ini",
 			"awsCredsFile": "test/secrets/mtca-s3-creds.ini"
 		}

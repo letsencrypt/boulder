@@ -235,7 +235,7 @@ func TestCheckAlgorithm(t *testing.T) {
 					},
 				},
 			},
-			"JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, P-521, or ML-DSA-44)",
+			"JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, or ML-DSA-44)",
 		},
 		{
 			jose.JSONWebKey{
@@ -251,7 +251,7 @@ func TestCheckAlgorithm(t *testing.T) {
 					},
 				},
 			},
-			"JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512 ML-DSA-44]",
+			"JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ML-DSA-44]",
 		},
 		{
 			jose.JSONWebKey{
@@ -267,7 +267,7 @@ func TestCheckAlgorithm(t *testing.T) {
 					},
 				},
 			},
-			"JWK contains unsupported key type (expected RSA, ECDSA P-256, P-384, P-521, or ML-DSA-44)",
+			"JWS signature header contains unsupported algorithm \"ES512\", expected one of [RS256 ES256 ES384 ML-DSA-44]",
 		},
 		{
 			jose.JSONWebKey{
@@ -283,7 +283,7 @@ func TestCheckAlgorithm(t *testing.T) {
 					},
 				},
 			},
-			"JWS signature header algorithm \"ES512\" does not match expected algorithm \"RS256\" for JWK",
+			"JWS signature header contains unsupported algorithm \"ES512\", expected one of [RS256 ES256 ES384 ML-DSA-44]",
 		},
 		{
 			jose.JSONWebKey{
@@ -964,7 +964,7 @@ func TestParseJWSRequest(t *testing.T) {
 			Name:          "JWS with an invalid algorithm",
 			Request:       makePostRequestWithPath("test-path", wrongSignatureTypeJWSBody),
 			WantErrType:   berrors.BadSignatureAlgorithm,
-			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512 ML-DSA-44]",
+			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ML-DSA-44]",
 			WantStatType:  "JWSAlgorithmCheckFailed",
 		},
 		{
@@ -1292,7 +1292,7 @@ func TestValidJWSForKey(t *testing.T) {
 			JWS:           bJSONWebSignature{wrongAlgJWS},
 			JWK:           goodJWK,
 			WantErrType:   berrors.BadSignatureAlgorithm,
-			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ES512 ML-DSA-44]",
+			WantErrDetail: "JWS signature header contains unsupported algorithm \"HS256\", expected one of [RS256 ES256 ES384 ML-DSA-44]",
 			WantStatType:  "JWSAlgorithmCheckFailed",
 		},
 		{
