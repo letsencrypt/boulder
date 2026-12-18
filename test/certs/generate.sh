@@ -72,7 +72,7 @@ webpki() (
 
 sunlight() (
   mkdir -p test/certs/sunlight
-  go run ./test/sunlight/genkeys/main.go -output-dir test/certs/sunlight -mtca-public-key test/certs/webpki/mtca-1.pubkey.pem
+  go run ./test/sunlight/genkeys/main.go -output-dir test/certs/sunlight -mtca-files test/certs/webpki/mtca-1.cert.pem,test/certs/webpki/mtca-2.cert.pem
 )
 
 REGENERATED=false
