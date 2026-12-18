@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -feuxo pipefail
+set -euo pipefail
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
@@ -28,7 +28,7 @@ then
   export DB_ADDR="boulder-vitess:33577"
 fi
 
-find "${DIR}" -name '*_dburl' -print0 | xargs --verbose --null --no-run-if-empty rm -f
+rm -f "${DIR}"/*_dburl
 
 for DB_USER in "${USERS[@]}" ; do
   if [ "${BOULDER_CONFIG_DIR}" = "test/config-next" ]; then
