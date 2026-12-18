@@ -362,39 +362,6 @@ skip-lints:
 
 This config creates an unsigned certificate for the MTCA `44947.4.1`, containing the public key in `/home/user/mtca-signing-pub.pem`, and writes it to `/home/user/mtca-cert.pem`. It skips many lints because the zlint framework doesn't have good support for MTCAs yet.
 
-### Staging Keyfile (No HSM) Ceremony
-
-This is DANGEROUS. Do not use it unless you know exactly what you're doing. It is not acceptable for use in production environments. It exists solely for use in integration test and staging environments, where software HSMs do not yet have support for ML-DSA key generation and signing operations.
-
-- `ceremony-type`: string describing the ceremony type, `staging-mldsa-keyfile-no-hsm`.
-- `key`: object containing key generation related fields.
-
-    | Field | Description |
-    | --- | --- |
-    | `type` | Specifies the type of key to be generated. Must be 'mldsa'. |
-    | `mldsa-parameter-set` | Specifies the ML-DSA parameter set to use when generating key. Must be `ML-DSA-44`. |
-
-- `outputs`: object containing paths to write outputs.
-
-    | Field | Description |
-    | --- | --- |
-    | `public-key-path`  | Path to store generated PEM public key. |
-    | `private-key-path` | Path to store generated PEM private key. |
-
-Example:
-
-```yaml
-ceremony-type: staging-mldsa-keyfile-no-hsm
-key:
-    type: mldsa
-    mldsa-parameter-set: ML-DSA-44
-outputs:
-    public-key-path: /home/user/mtca.pub.pem
-    private-key-path: /home/user/mtca.key.pem
-```
-
-This config generates an ML-DSA-44 key and writes the private key to `/home/user/mtca.key.pem`.
-
 ### CRL ceremony
 
 - `ceremony-type`: string describing the ceremony type, `crl`.
