@@ -3,14 +3,13 @@ package loglist
 import (
 	_ "embed"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
 	"slices"
 	"time"
-
-	"github.com/google/certificate-transparency-go/loglist3"
 )
 
 // purpose is the use to which a log list will be put. This type exists to allow
@@ -46,22 +45,125 @@ type Log struct {
 	Url            string
 	StartInclusive time.Time
 	EndExclusive   time.Time
-	State          loglist3.LogStatus
+	State          state
 	Type           string
 }
 
+// state is the state of a log, from the perspective of the publisher of the
+// log list. The values are the names used for each state in the log list
+// schema.
+type state string
+
+const (
+	// stateUndefined is the state of a log which has no "state" field, or whose
+	// "state" field doesn't contain any of the states we know about.
+	stateUndefined state = ""
+	statePending   state = "pending"
+	stateQualified state = "qualified"
+	stateUsable    state = "usable"
+	stateReadOnly  state = "readonly"
+	stateRetired   state = "retired"
+	stateRejected  state = "rejected"
+)
+
 // usableForPurpose returns true if the log state is acceptable for the given
 // log list purpose, and false otherwise.
-func usableForPurpose(s loglist3.LogStatus, p purpose) bool {
+func usableForPurpose(s state, p purpose) bool {
 	switch p {
 	case Issuance:
-		return s == loglist3.UsableLogStatus
+		return s == stateUsable
 	case Informational:
-		return s == loglist3.UsableLogStatus || s == loglist3.QualifiedLogStatus || s == loglist3.PendingLogStatus
+		return s == stateUsable || s == stateQualified || s == statePending
 	case Validation:
-		return s == loglist3.UsableLogStatus || s == loglist3.ReadOnlyLogStatus
+		return s == stateUsable || s == stateReadOnly
 	}
 	return false
+}
+
+// The following types mirror just as much of the "v3" log list schema as we
+// need. All other fields are ignored.
+
+type jsonLogList struct {
+	Operators []jsonOperator `json:"operators"`
+}
+
+type jsonOperator struct {
+	Name string `json:"name"`
+	// Logs are logs which implement the RFC 6962 API.
+	Logs []jsonLog `json:"logs"`
+	// TiledLogs are logs which implement the Static CT API.
+	TiledLogs []jsonLog `json:"tiled_logs"`
+}
+
+// jsonLog is a single entry in either the "logs" or the "tiled_logs" list. The
+// two kinds of entry differ only in how they give the log's address: RFC 6962
+// logs have a "url", while Static CT API logs have a "submission_url" (and a
+// "monitoring_url", which we don't need).
+type jsonLog struct {
+	Description      string     `json:"description"`
+	LogID            []byte     `json:"log_id"`
+	Key              []byte     `json:"key"`
+	URL              string     `json:"url"`
+	SubmissionURL    string     `json:"submission_url"`
+	State            *jsonState `json:"state"`
+	TemporalInterval *struct {
+		StartInclusive time.Time `json:"start_inclusive"`
+		EndExclusive   time.Time `json:"end_exclusive"`
+	} `json:"temporal_interval"`
+	Type string `json:"log_type"`
+}
+
+// jsonState is the "state" field of a log. The schema represents the state as
+// an object with a single key naming the state, whose value holds details we
+// don't need.
+type jsonState struct {
+	Pending   *struct{} `json:"pending"`
+	Qualified *struct{} `json:"qualified"`
+	Usable    *struct{} `json:"usable"`
+	ReadOnly  *struct{} `json:"readonly"`
+	Retired   *struct{} `json:"retired"`
+	Rejected  *struct{} `json:"rejected"`
+}
+
+// state returns the single state named by the "state" field. Only one should
+// be present; if somehow there are several, the first in the order below wins.
+func (js *jsonState) state() state {
+	switch {
+	case js == nil:
+		return stateUndefined
+	case js.Pending != nil:
+		return statePending
+	case js.Qualified != nil:
+		return stateQualified
+	case js.Usable != nil:
+		return stateUsable
+	case js.ReadOnly != nil:
+		return stateReadOnly
+	case js.Retired != nil:
+		return stateRetired
+	case js.Rejected != nil:
+		return stateRejected
+	}
+	return stateUndefined
+}
+
+// toLog converts a parsed log list entry into a Log, using the given URL as
+// the address to which submissions should be sent.
+func (jl jsonLog) toLog(operator string, url string) Log {
+	log := Log{
+		Operator: operator,
+		Name:     jl.Description,
+		Id:       base64.StdEncoding.EncodeToString(jl.LogID),
+		Key:      jl.Key,
+		Url:      url,
+		State:    jl.State.state(),
+		Type:     jl.Type,
+	}
+	if jl.TemporalInterval != nil {
+		log.StartInclusive = jl.TemporalInterval.StartInclusive
+		log.EndExclusive = jl.TemporalInterval.EndExclusive
+	}
+	return log
 }
 
 // isTestLog returns true if the log type is test is "test" or "monitoring_only".
@@ -85,7 +187,8 @@ func New(path string) (List, error) {
 // newHelper is a helper to allow the core logic of `New()` to be unit tested
 // without having to write files to disk.
 func newHelper(file []byte) (List, error) {
-	parsed, err := loglist3.NewFromJSON(file)
+	var parsed jsonLogList
+	err := json.Unmarshal(file, &parsed)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse CT Log List: %w", err)
 	}
@@ -93,41 +196,10 @@ func newHelper(file []byte) (List, error) {
 	result := make(List, 0)
 	for _, op := range parsed.Operators {
 		for _, log := range op.Logs {
-			info := Log{
-				Operator: op.Name,
-				Name:     log.Description,
-				Id:       base64.StdEncoding.EncodeToString(log.LogID),
-				Key:      log.Key,
-				Url:      log.URL,
-				State:    log.State.LogStatus(),
-				Type:     log.Type,
-			}
-
-			if log.TemporalInterval != nil {
-				info.StartInclusive = log.TemporalInterval.StartInclusive
-				info.EndExclusive = log.TemporalInterval.EndExclusive
-			}
-
-			result = append(result, info)
+			result = append(result, log.toLog(op.Name, log.URL))
 		}
-
 		for _, log := range op.TiledLogs {
-			info := Log{
-				Operator: op.Name,
-				Name:     log.Description,
-				Id:       base64.StdEncoding.EncodeToString(log.LogID),
-				Key:      log.Key,
-				Url:      log.SubmissionURL,
-				State:    log.State.LogStatus(),
-				Type:     log.Type,
-			}
-
-			if log.TemporalInterval != nil {
-				info.StartInclusive = log.TemporalInterval.StartInclusive
-				info.EndExclusive = log.TemporalInterval.EndExclusive
-			}
-
-			result = append(result, info)
+			result = append(result, log.toLog(op.Name, log.SubmissionURL))
 		}
 	}
 
@@ -185,9 +257,9 @@ func (ll List) forPurpose(p purpose, submitToTestLogs bool) (List, error) {
 	res := make(List, 0)
 	operators := make(map[string]struct{})
 
-	// Test logs in Chrome's all_logs_list.json omit the "state" field. loglist3
-	// interprets this as "UndefinedLogStatus", which causes usableForPurpose()
-	// to return false. To account for this, we skip this check for test logs.
+	// Test logs in Chrome's all_logs_list.json omit the "state" field. We
+	// interpret this as stateUndefined, which causes usableForPurpose() to
+	// return false. To account for this, we skip this check for test logs.
 	for _, log := range ll {
 		// Only consider test logs if we are submitting to test logs:
 		if isTestLog(log) && !submitToTestLogs {
