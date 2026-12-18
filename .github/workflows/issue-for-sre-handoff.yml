@@ -4,12 +4,17 @@ on:
   pull_request:
     types: [review_requested]
     paths:
+    # Keep the relevantPaths regex below in sync with this list.
     - 'test/config-next/*.json'
     - 'test/config-next/*.yaml'
     - 'test/config-next/*.yml'
     - 'sa/db-users/*.sql'
     - 'sa/db-next/**/*.sql'
     - 'sa/db/**/*.sql'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 jobs:
   check-changes:
@@ -21,35 +26,63 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const commentMarker = '<!-- deployment_ticket_check -->';
-            const prAuthor = context.payload.pull_request.user.login;
-            const commentBody = `${commentMarker}\n@${prAuthor}, this PR appears to contain configuration and/or SQL schema changes. Please ensure that a corresponding deployment ticket has been filed with the new values.\n`;
-            const { owner, repo, number: issue_number } = context.issue;
-            const issueRegexp = /IN-\d+/;
+            const { owner, repo, number: pull_number } = context.issue;
+            const pr = context.payload.pull_request;
 
-            // Get PR body and all issue comments.
-            const prBody = context.payload.pull_request.body;
-            const comments = await github.rest.issues.listComments({
+            const issueComments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
-              issue_number
+              issue_number: pull_number
+            });
+            const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, {
+              owner,
+              repo,
+              pull_number
             });
 
-            if (issueRegexp.test(prBody) || comments.data.some(c => issueRegexp.test(c.body))) {
-                // Issue number exists in PR body or comments.
-                return;
-              }
+            // No need to comment if the PR description or any comment already
+            // references a deployment ticket.
+            const issueRegexp = /IN-\d+/;
+            const bodies = [pr.body, ...issueComments.map(c => c.body), ...reviewComments.map(c => c.body)];
+            if (bodies.some(b => issueRegexp.test(b))) {
+              return;
+            }
 
-            if (comments.data.find(c => c.body.includes(commentMarker))) {
-              // Comment already exists.
+            // No need to comment if this task has previously commented on this PR.
+            const commentMarker = '<!-- deployment_ticket_check -->';
+            if (reviewComments.some(c => c.body.includes(commentMarker))) {
+              return;
+            }
+
+            // Keep these in sync with the paths filter above.
+            const relevantPaths = [
+              /^test\/config-next\/[^/]*\.json$/,
+              /^test\/config-next\/[^/]*\.yaml$/,
+              /^test\/config-next\/[^/]*\.yml$/,
+              /^sa\/db-users\/[^/]*\.sql$/,
+              /^sa\/db-next\/.*\.sql$/,
+              /^sa\/db\/.*\.sql$/,
+            ];
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number
+            });
+            const changed = files.map(f => f.filename).filter(name => relevantPaths.some(re => re.test(name)));
+            if (changed.length === 0) {
               return;
             }
 
             // No issue number or comment were found, post the comment.
-            await github.rest.issues.createComment({
+            const fileList = changed.map(name => `- \`${name}\``).join('\n');
+            const commentBody = `${commentMarker}\n@${pr.user.login}, this PR appears to contain configuration and/or SQL schema changes:\n\n${fileList}\n\nPlease ensure that a corresponding deployment ticket has been filed with the new values, then resolve this conversation.\n`;
+            await github.rest.pulls.createReviewComment({
               owner,
               repo,
-              issue_number,
+              pull_number,
+              commit_id: pr.head.sha,
+              path: changed[0],
+              subject_type: 'file',
               body: commentBody
             });
           github-token: ${{ secrets.GITHUB_TOKEN }}
