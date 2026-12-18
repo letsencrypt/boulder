@@ -27,6 +27,7 @@ import (
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
+	"github.com/letsencrypt/boulder/trees/landmark"
 )
 
 // TestCommonNameInCSR ensures that CSRs which have a CN set result in certs
@@ -335,6 +336,98 @@ func TestMTCCheckpointMirrored(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
+	}
+}
+
+// TestMTCLandmarkAllocated issues a certificate, then checks that the mtca
+// allocates a landmark which includes the certificate's log entry and doesn't
+// expire before the certificate does.
+func TestMTCLandmarkAllocated(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("BOULDER_CONFIG_DIR") != "test/config-next" {
+		t.Skip("MTC issuance only available in config-next (due to orders table migrations in boulder_sa_next)")
+	}
+
+	client, err := makeClient()
+	if err != nil {
+		t.Fatalf("creating acme client: %s", err)
+	}
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating keypair: %s", err)
+	}
+
+	ir, err := authAndIssue(client, key, []acme.Identifier{{Type: "dns", Value: random_domain()}}, true, "mtcshortlived")
+	if err != nil {
+		t.Fatalf("issuing test MTC: %s", err)
+	}
+
+	serial := ir.certs[0].SerialNumber
+	if !serial.IsUint64() {
+		t.Fatalf("certificate serial number %s is not an unsigned 64-bit integer", serial)
+	}
+	logNumber, entryIndex, err := core.DecodeMTCSerial(serial.Uint64())
+	if err != nil {
+		t.Fatalf("decoding certificate serial number %s: %s", serial, err)
+	}
+	logID, err := issuancelog.Config{CAID: "44947.4.1", LogNumber: logNumber}.Load()
+	if err != nil {
+		t.Fatalf("loading the issuance log ID: %s", err)
+	}
+
+	// The mtca allocates a landmark at most once per landmark period, which
+	// -fast-landmarks-for-test sets to 5 seconds.
+	landmarksURL := "http://boulder-seaweedfs:8333/btiles1/" + logID.LandmarksPath()
+	deadline := time.Now().Add(30 * time.Second)
+	var latest landmark.Landmark
+	for {
+		resp, err := http.Get(landmarksURL)
+		if err != nil {
+			t.Fatalf("fetching %s: %s", landmarksURL, err)
+		}
+		file, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("reading %s: %s", landmarksURL, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fetching %s: status %d", landmarksURL, resp.StatusCode)
+		}
+		if resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
+			t.Fatalf("landmarks file at %s has content type %q, want %q", landmarksURL, resp.Header.Get("Content-Type"), "text/plain; charset=utf-8")
+		}
+		landmarks, err := landmark.Unmarshal(file, time.Now())
+		if err != nil {
+			t.Fatalf("parsing the landmarks file at %s: %s", landmarksURL, err)
+		}
+		latest = landmarks.Latest()
+		if latest.TreeSize > entryIndex {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("latest landmark at %s has tree size %d, want more than the certificate's entry index %d", landmarksURL, latest.TreeSize, entryIndex)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if latest.Expiry.Before(ir.certs[0].NotAfter) {
+		t.Errorf("landmark %d expires at %s, before the certificate's notAfter of %s", latest.Number, latest.Expiry.UTC(), ir.certs[0].NotAfter)
+	}
+
+	// A landmark is only usable once a checkpoint of at least its tree size is
+	// served.
+	servedURL := "http://boulder-seaweedfs:8333/btiles1/" + logID.CheckpointPath()
+	noteText, _, found := strings.Cut(string(fetchCheckpoint(t, servedURL)), "\n\n")
+	if !found {
+		t.Fatalf("served checkpoint at %s has no signature lines", servedURL)
+	}
+	served, err := checkpoint.Unmarshal([]byte(noteText + "\n"))
+	if err != nil {
+		t.Fatalf("parsing the served checkpoint at %s: %s", servedURL, err)
+	}
+	if served.Tree.N < latest.TreeSize {
+		t.Errorf("landmark %d has tree size %d, but the served checkpoint at %s has tree size %d", latest.Number, latest.TreeSize, servedURL, served.Tree.N)
 	}
 }
 

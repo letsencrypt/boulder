@@ -137,6 +137,14 @@ func (id ID) CheckpointPath() string {
 	return path.Join(id.TilePrefix(), "checkpoint")
 }
 
+// LandmarksPath returns the path of the landmarks file for this log within
+// tile storage.
+//
+// https://c2sp.org/mtc-tlog#landmarks
+func (id ID) LandmarksPath() string {
+	return path.Join(id.TilePrefix(), "landmarks")
+}
+
 // MTCAID returns the trust anchor ID from this issuer certificate's Subject. It
 // returns an error for issuers that are not MTC CAs.
 func MTCAID(caCert *x509.Certificate) (*reloid.RelativeOID, error) {

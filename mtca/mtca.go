@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/entry"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
+	"github.com/letsencrypt/boulder/trees/landmark"
 	"github.com/letsencrypt/boulder/trees/pubkey"
 	"github.com/letsencrypt/boulder/trees/subtree"
 	"github.com/letsencrypt/boulder/trees/tiles"
@@ -50,6 +52,8 @@ var _ mtcapb.MTCAServer = &mtca{}
 
 type mtcaMetrics struct {
 	issueAttempts           *prometheus.CounterVec
+	landmarkTimestamp       prometheus.Gauge
+	landmarkTreeSize        prometheus.Gauge
 	lastSeqSuccessTimestamp prometheus.Gauge
 	sequenceBatchSize       prometheus.Histogram
 	sequenceDuration        *prometheus.HistogramVec
@@ -79,6 +83,14 @@ func newMTCAMetrics(register prometheus.Registerer) *mtcaMetrics {
 		Name: "mtca_issue_attempts_total",
 		Help: "Total count of Issue attempts, with result as success, or a selection of error reasons",
 	}, []string{"result"})
+	landmarkTimestamp := promauto.With(register).NewGauge(prometheus.GaugeOpts{
+		Name: "mtca_landmark_timestamp_seconds",
+		Help: "Timestamp of the allocation of the latest landmark",
+	})
+	landmarkTreeSize := promauto.With(register).NewGauge(prometheus.GaugeOpts{
+		Name: "mtca_landmark_tree_size",
+		Help: "Tree size of the latest landmark",
+	})
 	lastSeqSuccessTimestamp := promauto.With(register).NewGauge(prometheus.GaugeOpts{
 		Name: "mtca_last_sequence_success_timestamp_seconds",
 		Help: "Timestamp of last sequence success",
@@ -116,6 +128,8 @@ func newMTCAMetrics(register prometheus.Registerer) *mtcaMetrics {
 
 	return &mtcaMetrics{
 		issueAttempts,
+		landmarkTimestamp,
+		landmarkTreeSize,
 		lastSeqSuccessTimestamp,
 		sequenceBatchSize,
 		sequenceDuration,
@@ -128,11 +142,15 @@ func newMTCAMetrics(register prometheus.Registerer) *mtcaMetrics {
 }
 
 // New creates a new MTCA service.
+//
+// If landmarkPeriod is zero, the MTCA does not allocate landmarks.
 func New(
 	issuer *issuance.Issuer,
 	profiles map[string]*issuance.Profile,
 	logID *issuancelog.ID,
 	sequencingPeriod time.Duration,
+	landmarkPeriod time.Duration,
+	landmarkCheckPeriod time.Duration,
 	treeDB checkpointDB,
 	s3c simpleS3,
 	logger blog.Logger,
@@ -149,6 +167,15 @@ func New(
 	if sequencingPeriod == 0 {
 		return nil, errors.New("sequencingPeriod must be non-zero")
 	}
+	if landmarkPeriod < 0 {
+		return nil, errors.New("landmarkPeriod must not be negative")
+	}
+	if landmarkPeriod > 0 && landmarkCheckPeriod <= 0 {
+		return nil, errors.New("landmarkCheckPeriod must be positive when landmarkPeriod is set")
+	}
+	if landmarkPeriod > 0 && landmarkCheckPeriod > landmarkPeriod {
+		return nil, errors.New("landmarkCheckPeriod must not be greater than landmarkPeriod")
+	}
 
 	m := &mtca{
 		issuer:   issuer,
@@ -156,7 +183,9 @@ func New(
 		logID:    logID,
 		pool:     &pool{maxSize: maxPoolSize},
 
-		sequencingPeriod: sequencingPeriod,
+		sequencingPeriod:    sequencingPeriod,
+		landmarkPeriod:      landmarkPeriod,
+		landmarkCheckPeriod: landmarkCheckPeriod,
 
 		treedb: treeDB,
 		s3c:    s3c,
@@ -205,6 +234,9 @@ type mtca struct {
 
 	sequencingPeriod time.Duration
 
+	landmarkPeriod      time.Duration
+	landmarkCheckPeriod time.Duration
+
 	// TODO: decide whether we want to route this through the SA or an SA-like object,
 	// or keep a direct DB connection from the MTCA.
 	treedb  checkpointDB
@@ -221,6 +253,7 @@ type checkpointDB interface {
 	InsertSubtree(ctx context.Context, s *treedb.SubtreeModel) (int64, error)
 	WithTransaction(ctx context.Context, f treedb.TxFunc) (any, error)
 	AddMTCASignature(ctx context.Context, id int64, caSig []byte, mtcLogID string) error
+	LatestExpiry(ctx context.Context, mtcLogID string, firstSerial, lastSerial uint64) (time.Time, error)
 }
 
 // simpleS3 matches the subset of the s3.Client interface which we use, to allow
@@ -233,6 +266,9 @@ type simpleS3 interface {
 
 // InitLog creates the database metadata for a new, empty log: one checkpoint and the row
 // in `latestCheckpoint` that refers to it. Should only be run once in a log's lifetime.
+//
+// It also writes the log's landmarks file, with no landmarks allocated. A log
+// without a landmarks file can never allocate landmarks.
 func (m *mtca) InitLog(ctx context.Context) error {
 	candidate := &tiles.Frontier{}
 
@@ -301,14 +337,44 @@ func (m *mtca) InitLog(ctx context.Context) error {
 		return fmt.Errorf("initializing issuance log for %s: a checkpoint is already served at s3://%s/%s, refusing to replace it: %w",
 			m.logID.String(), m.s3c.Bucket(), m.logID.CheckpointPath(), err)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+
+	file, err := landmark.NewSequence().Marshal(m.clk.Now())
+	if err != nil {
+		return err
+	}
+	return m.writeLandmarks(ctx, file, "")
 }
 
 // Preflight loads the frontier into memory and verifies it against the
 // checkpoint signed note. If there is a pending update, it promotes the tiles
 // to the live area and signs a fresh checkpoint if necessary.
+//
+// If the MTCA is configured to allocate landmarks, it also reads the landmarks
+// file and checks that its latest landmark is not ahead of the served
+// checkpoint.
 func (m *mtca) Preflight(ctx context.Context) error {
-	return m.promote(ctx)
+	err := m.promote(ctx)
+	if err != nil {
+		return err
+	}
+
+	if m.landmarkPeriod > 0 {
+		landmarks, _, modified, err := m.readLandmarks(ctx)
+		if err != nil {
+			return err
+		}
+		latest := landmarks.Latest()
+		if latest.TreeSize > m.frontier.TreeSize() {
+			return fmt.Errorf("landmark %d has tree size %d, but the served checkpoint has tree size %d",
+				latest.Number, latest.TreeSize, m.frontier.TreeSize())
+		}
+		m.metrics.landmarkTreeSize.Set(float64(latest.TreeSize))
+		m.metrics.landmarkTimestamp.Set(float64(modified.Unix()))
+	}
+	return nil
 }
 
 type pool struct {
@@ -454,6 +520,8 @@ func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.Iss
 }
 
 // Loop periodically sequences all entries in the pool and sends notifications to the waiting RPCs.
+// If the MTCA is configured to allocate landmarks, it also periodically checks whether a new
+// landmark is due.
 //
 // Must be called after Preflight() returns success.
 //
@@ -464,8 +532,24 @@ func (m *mtca) Loop(ctx context.Context) {
 	since := m.clk.Now()
 	ticker := time.NewTicker(m.sequencingPeriod)
 	defer ticker.Stop()
+
+	// A nil channel is never ready, so when landmarks are disabled the select
+	// below never updates them.
+	var landmarkTimer *time.Timer
+	var landmarkCheck <-chan time.Time
+	if m.landmarkPeriod > 0 {
+		landmarkTimer = time.NewTimer(m.landmarkCheckDelay())
+		defer landmarkTimer.Stop()
+		landmarkCheck = landmarkTimer.C
+	}
 	for {
 		select {
+		case <-landmarkCheck:
+			err := m.updateLandmarks(ctx)
+			if err != nil {
+				m.log.Error(ctx, "Updating landmarks failed", err)
+			}
+			landmarkTimer.Reset(m.landmarkCheckDelay())
 		case <-ticker.C:
 			err := m.sequenceWithMetrics(ctx, since)
 			if err != nil {
@@ -1033,5 +1117,165 @@ func (m *mtca) writeCheckpoint(ctx context.Context, signedNote []byte, prevETag 
 		// This should never happen. Every write returns the new ETag.
 		return fmt.Errorf("writing s3://%s/%s: no ETag in response", bucket, path)
 	}
+	return nil
+}
+
+// landmarkCheckDelay returns how long Loop waits before it next checks whether
+// a landmark is due, which is landmarkCheckPeriod with 20% jitter.
+func (m *mtca) landmarkCheckDelay() time.Duration {
+	jitter := 0.8 + 0.4*rand.Float64()
+	return time.Duration(float64(m.landmarkCheckPeriod) * jitter)
+}
+
+// readLandmarks returns the landmark sequence in the landmarks file, the file's
+// ETag, and the time it was last modified. It returns an error when there is no
+// landmarks file, because only InitLog creates one.
+func (m *mtca) readLandmarks(ctx context.Context) (*landmark.Sequence, string, time.Time, error) {
+	bucket := m.s3c.Bucket()
+	path := m.logID.LandmarksPath()
+	out, err := m.s3c.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &path})
+	if err != nil {
+		respErr, ok := errors.AsType[*awshttp.ResponseError](err)
+		if ok && respErr.HTTPStatusCode() == http.StatusNotFound {
+			return nil, "", time.Time{}, fmt.Errorf("reading s3://%s/%s: log has no landmarks file", bucket, path)
+		}
+		return nil, "", time.Time{}, fmt.Errorf("reading s3://%s/%s: %w", bucket, path, err)
+	}
+	defer out.Body.Close()
+
+	file, err := io.ReadAll(out.Body)
+	if err != nil {
+		return nil, "", time.Time{}, fmt.Errorf("reading s3://%s/%s: %w", bucket, path, err)
+	}
+	if out.ETag == nil {
+		// This should never happen. Every read returns the ETag.
+		return nil, "", time.Time{}, fmt.Errorf("reading s3://%s/%s: no ETag", bucket, path)
+	}
+	if out.LastModified == nil {
+		// This should never happen. Every read returns the modification time.
+		return nil, "", time.Time{}, fmt.Errorf("reading s3://%s/%s: no modification time", bucket, path)
+	}
+	landmarks, err := landmark.Unmarshal(file, m.clk.Now())
+	if err != nil {
+		return nil, "", time.Time{}, fmt.Errorf("parsing s3://%s/%s: %w", bucket, path, err)
+	}
+	return landmarks, *out.ETag, *out.LastModified, nil
+}
+
+// writeLandmarks stores file as the landmarks file. When prevETag is empty it
+// creates the file, otherwise it replaces the one whose ETag is prevETag.
+func (m *mtca) writeLandmarks(ctx context.Context, file []byte, prevETag string) error {
+	bucket := m.s3c.Bucket()
+	contentType := "text/plain; charset=utf-8"
+	cacheControl := "no-store"
+	path := m.logID.LandmarksPath()
+	input := &s3.PutObjectInput{
+		Bucket:       &bucket,
+		Key:          &path,
+		ContentType:  &contentType,
+		CacheControl: &cacheControl,
+		Body:         bytes.NewReader(file),
+	}
+	if prevETag == "" {
+		star := "*"
+		input.IfNoneMatch = &star
+	} else {
+		input.IfMatch = &prevETag
+	}
+
+	_, err := m.s3c.PutObject(ctx, input)
+	if err != nil {
+		return fmt.Errorf("writing s3://%s/%s: %w", bucket, path, err)
+	}
+	return nil
+}
+
+// updateLandmarks allocates a new landmark at the tree size of the served
+// checkpoint and adds it to the top of the landmarks file, if a landmark is
+// due.
+//
+// A landmark is due when the log has grown since the latest landmark, and at
+// least landmarkPeriod has passed since the landmarks file was last modified.
+//
+// It must be called from the same goroutine as sequence(), and only after
+// Preflight() returns success.
+//
+// https://ietf-plants-wg.github.io/merkle-tree-certs/draft-ietf-plants-merkle-tree-certs.html#name-allocating-landmarks
+func (m *mtca) updateLandmarks(ctx context.Context) error {
+	landmarks, etag, modified, err := m.readLandmarks(ctx)
+	if err != nil {
+		return err
+	}
+	latest := landmarks.Latest()
+	m.metrics.landmarkTreeSize.Set(float64(latest.TreeSize))
+	m.metrics.landmarkTimestamp.Set(float64(modified.Unix()))
+
+	now := m.clk.Now()
+	if m.frontier.TreeSize() <= latest.TreeSize || now.Sub(modified) < m.landmarkPeriod {
+		return nil
+	}
+
+	// A landmark must not expire before any certificate it covers. Under the
+	// configured profiles, no certificate issued before now expires later than
+	// one issued now.
+	var expiry time.Time
+	for _, profile := range m.profiles {
+		_, notAfter := profile.GenerateValidity(now)
+		if notAfter.After(expiry) {
+			expiry = notAfter
+		}
+	}
+
+	nextNumber := latest.Number + 1
+
+	// The certificates this landmark adds may have been issued under a profile
+	// that has since been shortened or removed.
+	firstSerial, err := core.EncodeMTCSerial(m.logID.LogNumber(), latest.TreeSize)
+	if err != nil {
+		return fmt.Errorf("allocating landmark %d: %s", nextNumber, err)
+	}
+	lastSerial, err := core.EncodeMTCSerial(m.logID.LogNumber(), m.frontier.TreeSize()-1)
+	if err != nil {
+		return fmt.Errorf("allocating landmark %d: %s", nextNumber, err)
+	}
+	issuedExpiry, err := m.treedb.LatestExpiry(ctx, m.logID.String(), firstSerial, lastSerial)
+	if err != nil {
+		return fmt.Errorf("allocating landmark %d: %s", nextNumber, err)
+	}
+	if issuedExpiry.After(expiry) {
+		expiry = issuedExpiry
+	}
+
+	// A landmark must not expire before the landmark before it.
+	if latest.Expiry.After(expiry) {
+		expiry = latest.Expiry
+	}
+
+	err = landmarks.Append(m.frontier.TreeSize(), expiry)
+	if err != nil {
+		return fmt.Errorf("allocating landmark %d: %s", nextNumber, err)
+	}
+	file, err := landmarks.Marshal(now)
+	if err != nil {
+		return fmt.Errorf("allocating landmark %d: %s", nextNumber, err)
+	}
+
+	next := landmarks.Latest()
+
+	// Expired landmarks are dropped from the landmarks file, so this is the
+	// only lasting record of the landmark's tree size.
+	m.log.AuditInfo(ctx, "Allocating landmark",
+		blog.MTCLogID(m.logID.String()),
+		slog.Int64("landmark", next.Number),
+		slog.Int64("treesize", next.TreeSize),
+		slog.Time("expires", next.Expiry.UTC()),
+	)
+
+	err = m.writeLandmarks(ctx, file, etag)
+	if err != nil {
+		return fmt.Errorf("publishing landmark %d: %s", nextNumber, err)
+	}
+	m.metrics.landmarkTreeSize.Set(float64(next.TreeSize))
+	m.metrics.landmarkTimestamp.Set(float64(now.Unix()))
 	return nil
 }

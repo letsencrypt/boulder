@@ -5,6 +5,7 @@
 			"logNumber": 3
 		},
 		"sequencingPeriod": "100ms",
+		"allocateLandmarks": true,
 		"db": {
 			"dbConnectFile": "test/secrets/mtca1_dburl"
 		},

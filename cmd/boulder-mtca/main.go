@@ -55,10 +55,34 @@ type Config struct {
 
 		// SequencingPeriod controls how frequently the MTCA sequences a batch and signs a checkpoint.
 		SequencingPeriod config.Duration `validate:"required"`
+
+		// AllocateLandmarks controls whether the MTCA allocates landmarks. They
+		// are at least 1 hour apart if the longest MaxValidityPeriod among
+		// CertProfiles is up to 7 days, and 4 hours apart otherwise, per the
+		// CQRP, Section 2.6.2. The log must already have a landmarks file, which
+		// InitLog creates.
+		AllocateLandmarks bool
 	}
 
 	Syslog        blog.Config
 	OpenTelemetry cmd.OpenTelemetryConfig
+}
+
+// landmarkPeriod returns the minimum time between landmarks for an MTCA whose
+// longest certificate validity is maxValidity. The CQRP, Section 2.6.2, sets
+// both an interval and a limit for each case, and allocating no more often
+// than the interval keeps the MTCA within the limit.
+func landmarkPeriod(maxValidity time.Duration) time.Duration {
+	if maxValidity <= 7*24*time.Hour {
+		// "Up to 7-day validity: SHOULD generate landmarks approximately every
+		// hour, and MUST NOT exceed a total of 220 landmarks over any 7-day
+		// period."
+		return time.Hour
+	}
+	// "Exceeding 7-day validity (up to 47 days): SHOULD generate landmarks
+	// approximately every 4 hours, and MUST NOT exceed a total of 370 landmarks
+	// over any 47-day period."
+	return 4 * time.Hour
 }
 
 func main() {
@@ -70,6 +94,7 @@ func main() {
 	// accidentally include `-init-log` in the command intended for general server operation.
 	initLog := flag.Bool("init-log", false, "Initialize log metadata in the database and exit")
 	initLogForTest := flag.Bool("init-log-for-test", false, "For testing: initialize log metadata if not already initialized, then serve")
+	fastLandmarksForTest := flag.Bool("fast-landmarks-for-test", false, "For testing, allocate landmarks seconds apart, not as far apart as the CQRP sets")
 
 	flag.Parse()
 	if *configFile == "" {
@@ -110,6 +135,25 @@ func main() {
 		profile, err := issuance.NewProfile(profileConfig)
 		cmd.FailOnError(err, "Loading profile")
 		profiles[name] = profile
+	}
+
+	var period time.Duration
+	var checkPeriod time.Duration
+	if c.MTCA.AllocateLandmarks {
+		// The CQRP, Section 2.6.2, says "Landmark generation MUST correspond to
+		// the maximum certificate validity issued by the CA Cosigner".
+		var maxValidity time.Duration
+		for _, profileConfig := range c.MTCA.Issuance.CertProfiles {
+			maxValidity = max(maxValidity, profileConfig.MaxValidityPeriod.Duration)
+		}
+		period = landmarkPeriod(maxValidity)
+		// Checking much more often than the MTCA allocates means a landmark
+		// that came due while it was down is allocated soon after it starts.
+		checkPeriod = time.Minute
+		if *fastLandmarksForTest {
+			period = 5 * time.Second
+			checkPeriod = 100 * time.Millisecond
+		}
 	}
 
 	clk := clock.New()
@@ -162,6 +206,8 @@ func main() {
 		profiles,
 		logID,
 		c.MTCA.SequencingPeriod.Duration,
+		period,
+		checkPeriod,
 		treedb.New(dbMap),
 		s3c,
 		slogger,
