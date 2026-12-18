@@ -66,7 +66,7 @@ const (
 	certPath                = "/acme/cert/"
 	renewalInfoPath         = "/acme/renewal-info/"
 	mtcStandalonePath       = "/acme/mtc/sa/"
-	mtcLandmarkRelativePath = "/amce/mtc/lr/"
+	mtcLandmarkRelativePath = "/acme/mtc/lr/"
 
 	// Non-ACME paths.
 	getCertPath     = "/get/cert/"

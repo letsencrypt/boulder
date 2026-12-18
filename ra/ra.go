@@ -2682,7 +2682,7 @@ func (ra *RegistrationAuthorityImpl) GetStandaloneForOrder(ctx context.Context, 
 // next landmark to be cut. It returns an error if the requested order does not
 // belong to the requested account, or if the requested MTC does not belong to
 // the requested order. If the landmark relative cert is not yet ready, it
-// instead returns a retry-after date at which it might be ready.
+// instead returns a retry-after duration after which it might be ready.
 func (ra *RegistrationAuthorityImpl) GetLandmarkRelativeForOrder(ctx context.Context, req *rapb.GetMTCForOrderRequest) (*rapb.LandmarkRelativeResponse, error) {
 	if core.IsAnyNilOrZero(req.RegID, req.OrderID, req.MtcLogID, req.MtcSerialNumber) {
 		return nil, errIncompleteGRPCRequest
@@ -2712,7 +2712,7 @@ func (ra *RegistrationAuthorityImpl) GetLandmarkRelativeForOrder(ctx context.Con
 	}
 
 	// For now, landmark-relative certs are *never* ready.
-	// TODO: Hook this up to mtcb.LandmarkReady and mtcb.GetLandmarkRelative.
+	// TODO(#9170): Hook this up to mtcb.LandmarkReady and mtcb.GetLandmarkRelative.
 	return &rapb.LandmarkRelativeResponse{
 		Payload: &rapb.LandmarkRelativeResponse_RetryAfter{
 			RetryAfter: durationpb.New(24 * time.Hour),
