@@ -861,6 +861,89 @@ func TestRetryMetrics(t *testing.T) {
 		}, 1)
 }
 
+// truncatedResponseExchanger returns a well-formed DNS header followed by a body
+// that has been cut short, so that dns.Msg.Unpack fails only after it has
+// already populated the header (and with it the Rcode).
+type truncatedResponseExchanger struct{}
+
+func (truncatedResponseExchanger) dohQuery(_ context.Context, queryBytes []byte, _ string) ([]byte, error) {
+	query := new(dns.Msg)
+	err := query.Unpack(queryBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := new(dns.Msg)
+	resp.SetReply(query)
+	resp.Answer = append(resp.Answer, &dns.TXT{
+		Hdr: dns.RR_Header{Name: query.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET},
+		Txt: []string{"this record gets cut short"},
+	})
+
+	packed, err := resp.Pack()
+	if err != nil {
+		return nil, err
+	}
+	return packed[:len(packed)-4], nil
+}
+
+// TestLogDNSErrorOnlyForTransportErrors checks that we log the detailed error
+// for problems talking to the resolver, and stay quiet about query response
+// timeouts, which usually just mean the authoritative server was slow.
+func TestLogDNSErrorOnlyForTransportErrors(t *testing.T) {
+	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
+	test.AssertNotError(t, err, "Got error creating StaticProvider")
+
+	testCases := []struct {
+		name         string
+		err          error
+		expectedLogs int
+	}{
+		// A transport error is any internal problem reaching Unbound, e.g. a
+		// TLS handshake or dial failure.
+		{"transport error", errors.New("transport error"), 1},
+		{"response timeout", errDohQueryTimeout, 0},
+		{"canceled", errDohQueryCanceled, 0},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mockLog := blog.NewMock()
+			client := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", mockLog, tlsConfig).(*impl)
+			client.exchanger = &testExchanger{errs: []error{tc.err}}
+
+			_, _, err := client.LookupTXT(context.Background(), "example.com")
+			test.AssertError(t, err, "expected an error from the lookup")
+
+			logs := mockLog.GetAllMatching("logDNSError")
+			test.AssertEquals(t, len(logs), tc.expectedLogs)
+		})
+	}
+}
+
+// TestTotalLookupTimeUnpackFailure checks that a response we could not unpack
+// is recorded as a failure, rather than carrying the RCODE from the header of
+// the message we failed to parse.
+func TestTotalLookupTimeUnpackFailure(t *testing.T) {
+	staticProvider, err := NewStaticProvider([]string{dnsLoopbackAddr})
+	test.AssertNotError(t, err, "Got error creating StaticProvider")
+
+	client := New(time.Second*10, staticProvider, metrics.NoopRegisterer, clock.NewFake(), 1, "", blog.NewMock(), tlsConfig).(*impl)
+	client.exchanger = truncatedResponseExchanger{}
+
+	_, _, err = client.LookupTXT(context.Background(), "example.com")
+	test.AssertError(t, err, "expected an error for a response we cannot unpack")
+
+	test.AssertMetricWithLabelsEquals(t, client.totalLookupTime, prometheus.Labels{
+		"qtype":  "TXT",
+		"result": "failed",
+	}, 1)
+	test.AssertMetricWithLabelsEquals(t, client.totalLookupTime, prometheus.Labels{
+		"qtype":  "TXT",
+		"result": "NOERROR",
+	}, 0)
+}
+
 // rotateFailureExchanger is a dns.Exchange implementation that tracks a count
 // of the number of calls to `Exchange` for a given address in the `lookups`
 // map. For all addresses in the `brokenAddresses` map, a retryable error is

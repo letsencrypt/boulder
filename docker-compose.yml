@@ -119,25 +119,29 @@ services:
           - boulder-proxysql
 
   bredis_1:
-    image: redis:7.0.15
+    image: redis:8.0.2
     volumes:
       - ./test/:/test/:cached
-    command: redis-server /test/redis-ratelimits.config
+    entrypoint: redis-server
+    command: /test/redis-ratelimits.config
+    user: redis
     networks:
       bouldernet:
         ipv4_address: 10.77.77.4
 
   bredis_2:
-    image: redis:7.0.15
+    image: redis:8.0.2
     volumes:
       - ./test/:/test/:cached
-    command: redis-server /test/redis-ratelimits.config
+    entrypoint: redis-server
+    command: /test/redis-ratelimits.config
+    user: redis
     networks:
       bouldernet:
         ipv4_address: 10.77.77.5
 
   bconsul:
-    image: hashicorp/consul:1.22.6
+    image: hashicorp/consul:2.0.3
     volumes:
      - ./test/:/test/:cached
     networks:

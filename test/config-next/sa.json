@@ -9,11 +9,11 @@
 			"maxOpenConns": 100
 		},
 		"incidentsDB": {
-			"dbConnectFile": "test/secrets/incidents_dburl",
+			"dbConnectFile": "test/secrets/incidents_sa_dburl",
 			"maxOpenConns": 100
 		},
 		"incidentsAdminDB": {
-			"dbConnectFile": "test/secrets/incidents_admin_dburl",
+			"dbConnectFile": "test/secrets/incidents_sa_admin_dburl",
 			"maxOpenConns": 100
 		},
 		"lagFactor": "200ms",

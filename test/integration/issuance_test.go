@@ -222,6 +222,12 @@ func TestIssuanceMTC(t *testing.T) {
 
 	// Ensure that the SANs are correct.
 	test.AssertSliceContains(t, ir.certs[0].DNSNames, idents[0].Value)
+
+	ir, err = authAndIssue(client, key, idents, true, "mtc")
+	test.AssertNotError(t, err, "failed to issue test MTC")
+
+	// Ensure that the SANs are correct.
+	test.AssertSliceContains(t, ir.certs[0].DNSNames, idents[0].Value)
 }
 
 // TestMTCCheckpointMirrored issues a standalone certificate, then checks that

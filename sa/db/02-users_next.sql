@@ -1,11 +1,7 @@
 USE boulder_sa_next;
 
-CREATE USER IF NOT EXISTS 'policy'@'%';
 CREATE USER IF NOT EXISTS 'sa'@'%';
 CREATE USER IF NOT EXISTS 'sa_ro'@'%';
-CREATE USER IF NOT EXISTS 'revoker'@'%';
-CREATE USER IF NOT EXISTS 'importer'@'%';
-CREATE USER IF NOT EXISTS 'mailer'@'%';
 CREATE USER IF NOT EXISTS 'cert_checker'@'%';
 CREATE USER IF NOT EXISTS 'test_setup'@'%';
 CREATE USER IF NOT EXISTS 'badkeyrevoker'@'%';
@@ -51,19 +47,6 @@ GRANT SELECT ON replacementOrders TO 'sa_ro'@'%';
 GRANT SELECT ON paused TO 'sa_ro'@'%';
 GRANT SELECT ON overrides TO 'sa_ro'@'%';
 
--- Revoker Tool
-GRANT SELECT,UPDATE ON registrations TO 'revoker'@'%';
-GRANT SELECT ON certificates TO 'revoker'@'%';
-GRANT SELECT ON precertificates TO 'revoker'@'%';
-GRANT SELECT ON keyHashToSerial TO 'revoker'@'%';
-GRANT SELECT,UPDATE ON blockedKeys TO 'revoker'@'%';
-
--- Expiration mailer
-GRANT SELECT ON certificates TO 'mailer'@'%';
-GRANT SELECT ON registrations TO 'mailer'@'%';
-GRANT SELECT,UPDATE ON certificateStatus TO 'mailer'@'%';
-GRANT SELECT ON fqdnSets TO 'mailer'@'%';
-
 -- Cert checker
 GRANT SELECT ON certificates TO 'cert_checker'@'%';
 GRANT SELECT ON authz2 TO 'cert_checker'@'%';
@@ -97,14 +80,14 @@ GRANT ALL PRIVILEGES ON * to 'test_setup'@'%';
 
 USE mtcmeta_44947_4_1_0_3;
 
-CREATE USER IF NOT EXISTS 'mtpublisher'@'%';
+CREATE USER IF NOT EXISTS 'mtpublisher1'@'%';
 CREATE USER IF NOT EXISTS 'mtca1'@'%';
 CREATE USER IF NOT EXISTS 'mtcb1'@'%';
 
 -- MTPublisher
-GRANT SELECT,UPDATE ON checkpoints TO 'mtpublisher'@'%';
-GRANT SELECT ON latestCheckpoint TO 'mtpublisher'@'%';
-GRANT SELECT,UPDATE ON subtrees TO 'mtpublisher'@'%';
+GRANT SELECT,UPDATE ON checkpoints TO 'mtpublisher1'@'%';
+GRANT SELECT ON latestCheckpoint TO 'mtpublisher1'@'%';
+GRANT SELECT,UPDATE ON subtrees TO 'mtpublisher1'@'%';
 
 -- MTCA
 GRANT SELECT,INSERT,UPDATE ON checkpoints TO 'mtca1'@'%';
@@ -123,14 +106,14 @@ GRANT ALL PRIVILEGES ON * to 'test_setup'@'%';
 
 USE mtcmeta_44947_4_2_0_3;
 
-CREATE USER IF NOT EXISTS 'mtpublisher'@'%';
+CREATE USER IF NOT EXISTS 'mtpublisher2'@'%';
 CREATE USER IF NOT EXISTS 'mtca2'@'%';
 CREATE USER IF NOT EXISTS 'mtcb2'@'%';
 
 -- MTPublisher
-GRANT SELECT,UPDATE ON checkpoints TO 'mtpublisher'@'%';
-GRANT SELECT ON latestCheckpoint TO 'mtpublisher'@'%';
-GRANT SELECT,UPDATE ON subtrees TO 'mtpublisher'@'%';
+GRANT SELECT,UPDATE ON checkpoints TO 'mtpublisher2'@'%';
+GRANT SELECT ON latestCheckpoint TO 'mtpublisher2'@'%';
+GRANT SELECT,UPDATE ON subtrees TO 'mtpublisher2'@'%';
 
 -- MTCA
 GRANT SELECT,INSERT,UPDATE ON checkpoints TO 'mtca2'@'%';

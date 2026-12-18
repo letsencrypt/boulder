@@ -10,21 +10,6 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 rm -f /var/run/rsyslogd.pid
 rsyslogd
 
-DB_URL_FILES=(
-  badkeyrevoker_dburl
-  cert_checker_dburl
-  incidents_dburl
-  incidents_admin_dburl
-  mtpublisher_dburl
-  mtca1_dburl
-  mtca2_dburl
-  mtcb1_dburl
-  mtcb2_dburl
-  revoker_dburl
-  sa_dburl
-  sa_ro_dburl
-)
-
 configure_database_endpoints() {
   DB_STYLE="proxysql"
   export DB_ADDR="boulder-proxysql:6033"
@@ -34,15 +19,7 @@ configure_database_endpoints() {
     DB_STYLE="vitess"
     export DB_ADDR="boulder-vitess:33577"
   fi
-
-  SECRETS_DIR="${BOULDER_CONFIG_DIR}/${DB_STYLE}"
-
-  # Configure DBURL symlinks
-  rm -f test/secrets/*_dburl || true
-  for file in ${DB_URL_FILES:+${DB_URL_FILES[@]+"${DB_URL_FILES[@]}"}}
-  do
-    ln -sf "../../${SECRETS_DIR}/${file}" "test/secrets/${file}"
-  done
+  ./test/secrets/mkdburl.sh
 }
 
 # Defaults to MariaDB/ProxySQL unless USE_VITESS is true.
