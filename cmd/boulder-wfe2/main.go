@@ -106,7 +106,7 @@ type Config struct {
 
 		// DirectoryCAAIdentity is the CA's issuer domain name, used for:
 		//   1. /directory response: included in the "meta" caaIdentities field.
-		//   2. dns-persist-01 challenges: included in the issuer-domain-names field.
+		//   2. dns-persist-01 challenges: included in the issuerDomainNames field.
 		//
 		// Must match the VA's IssuerDomain. A mismatch will cause CAA and
 		// dns-persist-01 validation failures.

@@ -59,6 +59,7 @@ message UpdateAuthorizationRequest {
 message PerformValidationRequest {
   core.Authorization authz = 1;
   int64 challengeIndex = 2;
+  bytes clientPayload = 3;
 }
 
 message RevokeCertByApplicantRequest {

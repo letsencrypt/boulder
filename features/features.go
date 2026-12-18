@@ -100,6 +100,12 @@ type Config struct {
 	// GetOrder, so we can calculate the "status" field correctly for MTCs (based
 	// on whether sufficient signatures are available).
 	WFECallsRAForGetOrder bool
+
+	// PassChallengeUpdatePayload tells the WFE and RA to deliver VA to deliver
+	// json body in client challenge update to VA though RA,
+	// to be used for challenge types that uses payload in challengeupdate
+	// ex.(dns-persist-01)
+	PassChallengeUpdatePayload bool
 }
 
 var fMu = new(sync.RWMutex)

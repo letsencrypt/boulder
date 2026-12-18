@@ -66,6 +66,7 @@ type Directory struct {
 		TermsOfService          string            `json:"termsOfService"`
 		Website                 string            `json:"website"`
 		CaaIdentities           []string          `json:"caaIdentities"`
+		IssuerDomainNames       []string          `json:"issuerDomainNames"`
 		ExternalAccountRequired bool              `json:"externalAccountRequired"`
 		Profiles                map[string]string `json:"profiles"`
 	} `json:"meta"`
@@ -211,11 +212,27 @@ type Challenge struct {
 	// IssuerDomainNames is specific to the dns-persist-01 challenge type. It
 	// contains the list of issuer domain names accepted by the CA. For more
 	// information see:
-	// https://datatracker.ietf.org/doc/html/draft-ietf-acme-dns-persist-01#section-3.1
-	IssuerDomainNames []string `json:"issuer-domain-names,omitempty"`
+	// https://datatracker.ietf.org/doc/html/draft-ietf-acme-dns-persist-04#section-3.1
+	IssuerDomainNames []string `json:"issuerDomainNames,omitempty"`
 
 	// Authorization url provided by the rel="up" Link http header
 	AuthorizationURL string `json:"-"`
+}
+
+// UnmarshalJSON also accepts the draft-01 field name "issuer-domain-names" for IssuerDomainNames.
+func (c *Challenge) UnmarshalJSON(b []byte) error {
+	type plain Challenge
+	aux := struct {
+		*plain
+		Draft01IssuerDomainNames []string `json:"issuer-domain-names"`
+	}{plain: (*plain)(c)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	if len(c.IssuerDomainNames) == 0 && len(aux.Draft01IssuerDomainNames) > 0 {
+		c.IssuerDomainNames = aux.Draft01IssuerDomainNames
+	}
+	return nil
 }
 
 // OrderList of challenge objects.

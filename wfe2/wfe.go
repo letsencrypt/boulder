@@ -123,10 +123,12 @@ type WebFrontEndImpl struct {
 	// URL to the current subscriber agreement (should contain some version identifier)
 	SubscriberAgreementURL string
 
-	// DirectoryCAAIdentity is used for the /directory response's "meta"
-	// element's "caaIdentities" field and the "issuer-domain-names" field of
-	// dns-persist-01 challenges. It MUST match the VA's issuerDomain field
-	// value.
+	// DirectoryCAAIdentity is the CA's issuer domain name, used for:
+	//   1. /directory response: included in the "meta" caaIdentities field.
+	//   2. dns-persist-01 challenges: included in the issuerDomainNames field.
+	//
+	// Must match the VA's IssuerDomain. A mismatch will cause CAA and
+	// dns-persist-01 validation failures.
 	DirectoryCAAIdentity string
 
 	// DirectoryWebsite is used for the /directory response's "meta" element's
@@ -567,6 +569,14 @@ func (wfe *WebFrontEndImpl) Directory(
 		// identities so we use just the `wfe.DirectoryCAAIdentity` alone.
 		metaMap["caaIdentities"] = []string{
 			wfe.DirectoryCAAIdentity,
+		}
+
+		// dns-persist-01 wants this too, to non-public CA can identify itself.
+		// must be same with caaIdentities as per CA/B BR.
+		if features.Get().DNSPersist01Enabled {
+			metaMap["issuerDomainNames"] = []string{
+				wfe.DirectoryCAAIdentity,
+			}
 		}
 	}
 	if len(wfe.certProfiles) != 0 {
@@ -1257,7 +1267,7 @@ func (wfe *WebFrontEndImpl) prepChallengeForDisplay(
 	}
 
 	if challenge.Type == core.ChallengeTypeDNSPersist01 {
-		// draft-ietf-acme-dns-persist-01 section 3.1 states, "Servers MUST NOT
+		// draft-ietf-acme-dns-persist-04 section 3.1 states, "Servers MUST NOT
 		// send more than 10 issuer domain names." Be aware of this if we ever
 		// support configuration of multiple CAA identities.
 		challenge.IssuerDomainNames = []string{wfe.DirectoryCAAIdentity}
@@ -1373,12 +1383,25 @@ func (wfe *WebFrontEndImpl) postChallenge(
 		// a KeyAuthorization field. This is no longer the case, since both sides can
 		// calculate the key authorization as needed. We unmarshal here only to check
 		// that the POST body is valid JSON. Any data/fields included are ignored to
-		// be kind to ACMEv2 implementations that still send a key authorization.
-		var challengeUpdate struct{}
+		// be kind to ACMEv2 implementations that still send a key authorization,
+		// unless challenge type itself expects some payload/parameter in it.
+		var challengeUpdate struct {
+			AncestorDomain string `json:"ancestorDomain,omitempty"`
+		}
 		err := json.Unmarshal(body, &challengeUpdate)
 		if err != nil {
 			wfe.sendError(response, logEvent, probs.Malformed("Error unmarshaling challenge response"), err)
 			return
+		}
+
+		if challengeUpdate.AncestorDomain != "" {
+			if authz.Challenges[challengeIndex].Type != core.ChallengeTypeDNSPersist01 {
+				wfe.sendError(response, logEvent, probs.ServerInternal("Currently does not support ancestordomain"), err)
+				return
+			} else if !features.Get().PassChallengeUpdatePayload {
+				wfe.sendError(response, logEvent, probs.Malformed("Ancestordomain challenge parmenter is only for dns-persist-01 challenge"), err)
+				return
+			}
 		}
 
 		authzPB, err := bgrpc.AuthzToPB(authz)
@@ -1387,10 +1410,16 @@ func (wfe *WebFrontEndImpl) postChallenge(
 			return
 		}
 
-		authzPB, err = wfe.ra.PerformValidation(ctx, &rapb.PerformValidationRequest{
+		reqParam := &rapb.PerformValidationRequest{
 			Authz:          authzPB,
 			ChallengeIndex: int64(challengeIndex),
-		})
+		}
+
+		if features.Get().PassChallengeUpdatePayload {
+			reqParam.ClientPayload = body
+		}
+
+		authzPB, err = wfe.ra.PerformValidation(ctx, reqParam)
 		if err != nil || core.IsAnyNilOrZero(authzPB.Id, authzPB.Identifier, authzPB.Status, authzPB.Expires) {
 			wfe.sendError(response, logEvent, web.ProblemDetailsForError(err, "Unable to update challenge"), err)
 			return

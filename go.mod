@@ -88,3 +88,6 @@ require (
 // Note: This replace directive MUST match the replace directive in pkcs11key's
 // go.mod file. Remove it when ML-DSA support is upstreamed to miekg/pkcs11.
 replace github.com/miekg/pkcs11 => github.com/letsencrypt/miekg-pkcs11 v1.1.3-0.20261210225933-ede10f4a7c7e
+
+// Note: remove this replace and update eggsampler when upstream support things needed as needed before marge
+replace github.com/eggsampler/acme/v3 => github.com/orangepizza/eggsampler-acme/v3 v3.8.3-0.20261214103601-9cb54c67a2e6
