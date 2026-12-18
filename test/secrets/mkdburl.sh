@@ -28,7 +28,7 @@ then
   export DB_ADDR="boulder-vitess:33577"
 fi
 
-rm -f "${DIR}"/*_dburl
+find "${DIR}" -name '*_dburl' -print0 | xargs --verbose --null --no-run-if-empty rm -f
 
 for DB_USER in "${USERS[@]}" ; do
   if [ "${BOULDER_CONFIG_DIR}" = "test/config-next" ]; then
