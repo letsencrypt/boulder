@@ -2,11 +2,11 @@ package mtpublisher
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/mod/sumdb/tlog"
@@ -39,19 +39,24 @@ type Mirror interface {
 	CosignSubtree(ctx context.Context, mirrored *checkpoint.Checkpoint, mirrorLine []byte, start, end int64, subtreeHash tlog.Hash) ([]byte, error)
 }
 
+type checkpointWork struct {
+	latest     *treedb.CheckpointModel
+	cp         *checkpoint.Checkpoint
+	signedNote []byte
+}
+
 // publisherMirror is a mirror the publisher submits to.
 type publisherMirror struct {
 	Mirror
 	// cosigner mirrors have their cosignatures stored and their subtrees
 	// signed.
 	cosigner bool
-	// completed is the ID of the last checkpoint a pass completed for this
-	// mirror, which the next pass skips.
-	completed int64
-	// submitting is set while a goroutine is submitting to this mirror.
-	submitting atomic.Bool
-	// signing is set while a goroutine is having this mirror sign subtrees.
-	signing atomic.Bool
+	// completed is the ID of the last checkpoint this mirror cosigned, so
+	// that submitCheckpoint can skip it if a later tick reads it again.
+	completed      int64
+	nextCheckpoint chan checkpointWork
+	// nextSubtrees is nil unless this is a cosigner mirror.
+	nextSubtrees chan []*treedb.SubtreeModel
 }
 
 // mtpublisher obtains and stores its mirrors' cosignatures over the issuance
@@ -63,7 +68,6 @@ type mtpublisher struct {
 	mirrors    []*publisherMirror
 	caVerifier *cosignature.Verifier
 	log        blog.Logger
-	wg         sync.WaitGroup
 }
 
 // New returns a publisher for the issuance log logID. It reconstructs each
@@ -81,19 +85,27 @@ func New(checkpointDB checkpointDB, interval time.Duration, logID *issuancelog.I
 		return nil, errors.New("no cosigner mirrors")
 	}
 
-	var publisherMirrors []*publisherMirror
+	var mirrors []*publisherMirror
 	for _, mirror := range cosigners {
-		publisherMirrors = append(publisherMirrors, &publisherMirror{Mirror: mirror, cosigner: true})
+		mirrors = append(mirrors, &publisherMirror{
+			Mirror:         mirror,
+			cosigner:       true,
+			nextCheckpoint: make(chan checkpointWork, 1),
+			nextSubtrees:   make(chan []*treedb.SubtreeModel),
+		})
 	}
 	for _, mirror := range submitOnly {
-		publisherMirrors = append(publisherMirrors, &publisherMirror{Mirror: mirror})
+		mirrors = append(mirrors, &publisherMirror{
+			Mirror:         mirror,
+			nextCheckpoint: make(chan checkpointWork, 1),
+		})
 	}
 
 	return &mtpublisher{
 		treedb:     checkpointDB,
 		interval:   interval,
 		logID:      logID,
-		mirrors:    publisherMirrors,
+		mirrors:    mirrors,
 		caVerifier: caVerifier,
 		log:        log,
 	}, nil
@@ -108,25 +120,8 @@ type checkpointDB interface {
 	AddSubtreeMirrorSignature(ctx context.Context, id int64, mirrorID string, mirrorSignature []byte, mtcLogID string) error
 }
 
-// startIfIdle runs operationFunc in its own goroutine, unless busy says the
-// one an earlier pass started is still running. It logs each error with the
-// operation and mirrorID.
-func (p *mtpublisher) startIfIdle(ctx context.Context, mirrorID string, busy *atomic.Bool, operation string, operationFunc func(context.Context) error) {
-	if !busy.CompareAndSwap(false, true) {
-		return
-	}
-	p.wg.Go(func() {
-		defer busy.Store(false)
-		ctx := blog.ContextWith(ctx, slog.String("mirrorID", mirrorID))
-		err := operationFunc(ctx)
-		if err != nil {
-			p.log.Error(ctx, "Publish failed", err, slog.String("operation", operation))
-		}
-	})
-}
-
-// publishCheckpoint reads the latest checkpoint and starts submitCheckpoint
-// for each idle mirror. Start calls it at each interval.
+// publishCheckpoint reads the latest checkpoint and sends it to each mirror's
+// checkpointWorker.
 //
 // Builds a checkpoint signed note to send the mirror based on the contents of
 // the latest checkpoint in the DB.
@@ -140,33 +135,50 @@ func (p *mtpublisher) publishCheckpoint(ctx context.Context) error {
 		return fmt.Errorf("selecting the latest checkpoint: %w", err)
 	}
 
+	if len(latest.MTCASignature) == 0 {
+		p.log.Info(ctx, "Waiting for latest checkpoint to have MTCA signature", blog.MTCLogID(p.logID.String()))
+		return nil
+	}
+
+	err = p.publishCheckpointInner(latest)
+	if err != nil {
+		return fmt.Errorf("checkpoint ID %d (%s size %d hash %s): %v",
+			latest.ID, latest.MTCLogID, latest.TreeSize, base64.StdEncoding.EncodeToString(latest.RootHash), err)
+	}
+	return nil
+}
+
+func (p *mtpublisher) publishCheckpointInner(latest *treedb.CheckpointModel) error {
 	if len(latest.RootHash) != tlog.HashSize {
-		return fmt.Errorf("checkpoint %d root hash is %d bytes, want %d", latest.ID, len(latest.RootHash), tlog.HashSize)
+		return fmt.Errorf("root hash is %d bytes, want %d", len(latest.RootHash), tlog.HashSize)
 	}
 
 	// Assemble the checkpoint for submission to the mirrors.
 	tree := tlog.Tree{N: latest.TreeSize, Hash: tlog.Hash(latest.RootHash)}
 	cp := &checkpoint.Checkpoint{Origin: p.logID.Origin(), Tree: tree}
 
-	if len(latest.MTCASignature) == 0 {
-		return fmt.Errorf("checkpoint %d (%s size %d) has no MTCA signature", latest.ID, latest.MTCLogID, latest.TreeSize)
-	}
-
 	// Reconstruct the signed note for submission to the mirrors, and verify
 	// the MTCA signature before submitting it.
 	signedNoteForMirror, err := cp.SignedNote(latest.MTCASignature)
 	if err != nil {
-		return fmt.Errorf("assembling checkpoint %d signed note: %w", latest.ID, err)
+		return fmt.Errorf("assembling signed note: %w", err)
 	}
 	_, _, err = checkpoint.Open(signedNoteForMirror, p.caVerifier)
 	if err != nil {
-		return fmt.Errorf("checkpoint %d MTCA signature: %w", latest.ID, err)
+		return fmt.Errorf("verifying signed note built from DB with MTCA signature: %w", err)
 	}
 
 	for _, mirror := range p.mirrors {
-		p.startIfIdle(ctx, mirror.ID(), &mirror.submitting, "Publishing checkpoint", func(ctx context.Context) error {
-			return p.submitCheckpoint(ctx, mirror, latest, cp, signedNoteForMirror)
-		})
+		// Discard the work waiting in the channel, if there is any, and then
+		// send work. The channel has a buffer of one and no other sender, so
+		// that the send never blocks and the newest work waits while the
+		// receiver is busy. A non-blocking send on an unbuffered channel would
+		// drop it unless the receiver was already waiting.
+		select {
+		case <-mirror.nextCheckpoint:
+		default:
+		}
+		mirror.nextCheckpoint <- checkpointWork{latest: latest, cp: cp, signedNote: signedNoteForMirror}
 	}
 	return nil
 }
@@ -216,13 +228,33 @@ func (p *mtpublisher) submitCheckpoint(ctx context.Context, mirror *publisherMir
 	return nil
 }
 
+// checkpointWorker submits each checkpoint it receives to mirror, until ctx is
+// canceled. It logs each error with the operation and the mirror's ID.
+func (p *mtpublisher) checkpointWorker(ctx context.Context, mirror *publisherMirror) {
+	ctx = blog.ContextWith(ctx, slog.String("mirrorID", mirror.ID()))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case work := <-mirror.nextCheckpoint:
+			if ctx.Err() != nil {
+				return
+			}
+			err := p.submitCheckpoint(ctx, mirror, work.latest, work.cp, work.signedNote)
+			if err != nil {
+				p.log.Error(ctx, "Publish failed", err, slog.String("operation", "Publishing checkpoint"))
+			}
+		}
+	}
+}
+
 // subtreeBatch is the number of unsigned subtrees cosignSubtrees takes per
-// pass.
+// tick.
 const subtreeBatch = 100
 
 // cosignSubtrees reads the unsigned subtrees, newest first, up to subtreeBatch
-// per pass, and starts signSubtrees for each idle cosigner mirror. Start calls
-// it at each interval.
+// per tick, and sends them to each cosigner mirror's subtreeWorker that is
+// waiting to receive.
 func (p *mtpublisher) cosignSubtrees(ctx context.Context) error {
 	subtrees, err := p.treedb.GetUnsignedSubtrees(ctx, p.logID.String(), subtreeBatch)
 	if err != nil {
@@ -248,9 +280,10 @@ func (p *mtpublisher) cosignSubtrees(ctx context.Context) error {
 		if !mirror.cosigner {
 			continue
 		}
-		p.startIfIdle(ctx, mirror.ID(), &mirror.signing, "Cosigning subtrees", func(ctx context.Context) error {
-			return p.signSubtrees(ctx, mirror, subtrees)
-		})
+		select {
+		case mirror.nextSubtrees <- subtrees:
+		default:
+		}
 	}
 	return nil
 }
@@ -267,44 +300,85 @@ func (p *mtpublisher) signSubtrees(ctx context.Context, mirror *publisherMirror,
 			continue
 		}
 
-		subtreeSignature, err := mirror.CosignSubtree(ctx, mirrored, mirrorLine, subtree.SubtreeStart, subtree.SubtreeEnd, tlog.Hash(subtree.SubtreeHash))
-		if err != nil {
-			return fmt.Errorf("cosigning subtree %d (%s [%d, %d)): %w", subtree.ID, subtree.MTCLogID, subtree.SubtreeStart, subtree.SubtreeEnd, err)
+		err := p.signSubtree(ctx, mirror, mirrored, mirrorLine, subtree)
+		if err != nil && !errors.Is(err, treedb.ErrAlreadyCosigned) {
+			return fmt.Errorf("for subtree ID %d (%s [%d, %d)): %w",
+				subtree.ID, subtree.MTCLogID, subtree.SubtreeStart, subtree.SubtreeEnd, err)
 		}
-		err = p.treedb.AddSubtreeMirrorSignature(ctx, subtree.ID, mirror.ID(), subtreeSignature, p.logID.String())
-		if errors.Is(err, treedb.ErrAlreadyCosigned) {
-			p.log.Info(ctx, "Received mirror signature for subtree",
-				blog.MTCLogID(subtree.MTCLogID),
-				slog.Group("subtree",
-					slog.Int64("id", subtree.ID),
-					slog.Int64("start", subtree.SubtreeStart),
-					slog.Int64("end", subtree.SubtreeEnd)),
-			)
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("storing subtree %d cosignature (%s [%d, %d)): %w", subtree.ID, subtree.MTCLogID, subtree.SubtreeStart, subtree.SubtreeEnd, err)
-		}
-		p.log.Info(ctx, "Received and stored mirror signature for subtree",
+		storedInDB := !errors.Is(err, treedb.ErrAlreadyCosigned)
+		p.log.Info(ctx, "Received mirror signature for subtree",
 			blog.MTCLogID(subtree.MTCLogID),
 			slog.Group("subtree",
 				slog.Int64("id", subtree.ID),
 				slog.Int64("start", subtree.SubtreeStart),
-				slog.Int64("end", subtree.SubtreeEnd)),
+				slog.Int64("end", subtree.SubtreeEnd),
+				slog.Bool("storedInDB", storedInDB),
+			),
 		)
 	}
 	return nil
 }
 
-// Start runs publishCheckpoint and cosignSubtrees at each interval, each
-// concurrently, until ctx is cancelled.
-func (p *mtpublisher) Start(ctx context.Context) {
-	p.wg.Go(func() { p.run(ctx, "Publishing checkpoint", p.publishCheckpoint) })
-	p.wg.Go(func() { p.run(ctx, "Cosigning subtrees", p.cosignSubtrees) })
-	p.wg.Wait()
+func (p *mtpublisher) signSubtree(ctx context.Context,
+	mirror *publisherMirror,
+	mirrorCheckpoint *checkpoint.Checkpoint,
+	mirrorCosignatureLine []byte,
+	subtree *treedb.SubtreeModel,
+) error {
+	subtreeSignature, err := mirror.CosignSubtree(ctx, mirrorCheckpoint, mirrorCosignatureLine, subtree.SubtreeStart, subtree.SubtreeEnd, tlog.Hash(subtree.SubtreeHash))
+	if err != nil {
+		return fmt.Errorf("fetching subtree signature from mirror: %w", err)
+	}
+	err = p.treedb.AddSubtreeMirrorSignature(ctx, subtree.ID, mirror.ID(), subtreeSignature, p.logID.String())
+	if err != nil {
+		return fmt.Errorf("storing subtree mirror cosignature in DB: %w", err)
+	}
+	return nil
 }
 
-// run calls operationFunc at each interval until ctx is cancelled. It logs
+// subtreeWorker receives batches of unsigned subtrees and has the mirror sign
+// the ones its checkpoint includes, until ctx is canceled.
+func (p *mtpublisher) subtreeWorker(ctx context.Context, mirror *publisherMirror) {
+	ctx = blog.ContextWith(ctx, slog.String("mirrorID", mirror.ID()))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case subtrees := <-mirror.nextSubtrees:
+			if ctx.Err() != nil {
+				return
+			}
+			err := p.signSubtrees(ctx, mirror, subtrees)
+			if err != nil {
+				p.log.Error(ctx, "Publish failed", err, slog.String("operation", "Cosigning subtrees"))
+			}
+		}
+	}
+}
+
+// Start runs a checkpointWorker for each mirror and a subtreeWorker for each
+// cosigner mirror, and runs publishCheckpoint and cosignSubtrees at each
+// interval, all concurrently, until ctx is canceled.
+func (p *mtpublisher) Start(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, mirror := range p.mirrors {
+		wg.Go(func() { p.checkpointWorker(ctx, mirror) })
+		if mirror.cosigner {
+			wg.Go(func() { p.subtreeWorker(ctx, mirror) })
+		}
+	}
+
+	// At startup, the workers launched above may not be waiting to receive
+	// yet, and a batch sent to a subtreeWorker that is not waiting is
+	// dropped. Wait briefly before the first pass so that they are.
+	time.Sleep(100 * time.Millisecond)
+
+	wg.Go(func() { p.run(ctx, "Publishing checkpoint", p.publishCheckpoint) })
+	wg.Go(func() { p.run(ctx, "Cosigning subtrees", p.cosignSubtrees) })
+	wg.Wait()
+}
+
+// run calls operationFunc at each interval until ctx is canceled. It logs
 // each error with the operation.
 func (p *mtpublisher) run(ctx context.Context, operation string, operationFunc func(context.Context) error) {
 	ticker := time.NewTicker(p.interval)

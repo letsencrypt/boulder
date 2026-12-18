@@ -47,9 +47,17 @@ services {
 
 services {
   id      = "mtca1"
-  name    = "mtca"
+  name    = "mtca-1"
   address = "10.77.77.77"
   port    = 9396
+  tags    = ["tcp"] // Required for SRV RR support in gRPC DNS resolution.
+}
+
+services {
+  id      = "mtca2"
+  name    = "mtca-2"
+  address = "10.77.77.77"
+  port    = 9399
   tags    = ["tcp"] // Required for SRV RR support in gRPC DNS resolution.
 }
 
@@ -221,6 +229,14 @@ services {
   name    = "rva1"
   address = "10.77.77.77"
   port    = 9500
+  tags    = ["tcp"] // Required for SRV RR support in gRPC DNS resolution.
+}
+
+services {
+  id      = "rva1-e"
+  name    = "rva1"
+  address = "10.77.77.77"
+  port    = 9502
   tags    = ["tcp"] // Required for SRV RR support in gRPC DNS resolution.
 }
 

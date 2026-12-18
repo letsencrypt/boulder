@@ -9,8 +9,9 @@
 			"dbConnectFile": "test/secrets/mtca1_dburl"
 		},
 		"s3": {
+			"requestTimeout": "2s",
 			"s3endpoint": "http://boulder-seaweedfs:8333",
-			"s3bucket": "boulder-mtc-tiles",
+			"s3bucket": "btiles1",
 			"awsConfigFile": "test/config-next/mtca-s3-config.ini",
 			"awsCredsFile": "test/secrets/mtca-s3-creds.ini"
 		},
@@ -67,21 +68,34 @@
 						"e_ext_authority_key_identifier_no_key_identifier",
 						"w_ext_subject_key_identifier_missing_sub_cert",
 						"n_ct_sct_policy_count_unsatisfied",
-						"e_subscriber_server_certificate_matches_cps_profile"
+						"e_subscriber_server_certificate_matches_cps_profile",
+						"e_sub_cert_aia_missing",
+						"w_sub_cert_aia_does_not_contain_issuing_ca_url"
 					]
 				}
 			},
 			"issuers": [
 				{
-					"profiles": [
-						"mtcshortlived"
-					],
-					"crlShards": 10,
+					"profiles": [],
+					"crlShards": 2,
 					"issuerURL": "http://ignored.letsencrypt.org",
 					"crlURLBase": "http://ignored.letsencrypt.org/",
 					"location": {
-						"file": "test/certs/webpki/mtca-1.privkey.pem",
-						"certFile": "test/certs/webpki/mtca-1.cert.pem"
+						"configFile": "test/certs/webpki/mtca-2.pkcs11.json",
+						"certFile": "test/certs/webpki/mtca-2.cert.pem",
+						"numSessions": 2
+					}
+				},
+				{
+					"profiles": [
+						"mtcshortlived"
+					],
+					"crlShards": 2,
+					"crlURLBase": "http://ignored.letsencrypt.org/",
+					"location": {
+						"configFile": "test/certs/webpki/mtca-1.pkcs11.json",
+						"certFile": "test/certs/webpki/mtca-1.cert.pem",
+						"numSessions": 2
 					}
 				}
 			]

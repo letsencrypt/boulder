@@ -17,7 +17,9 @@ DB_URL_FILES=(
   incidents_admin_dburl
   mtpublisher_dburl
   mtca1_dburl
-  mtcb_dburl
+  mtca2_dburl
+  mtcb1_dburl
+  mtcb2_dburl
   revoker_dburl
   sa_dburl
   sa_ro_dburl

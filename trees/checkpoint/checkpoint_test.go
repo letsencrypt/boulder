@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -300,7 +301,20 @@ func TestOpenCheckpoint(t *testing.T) {
 		}
 		_, _, err = Open(signed, otherV)
 		if err == nil {
-			t.Error("Open with wrong key = nil error, want error")
+			t.Fatal("Open with wrong key = nil error, want error")
+		}
+
+		_, ok := errors.AsType[*note.UnverifiedNoteError](err)
+		if !ok {
+			t.Errorf("Open with wrong key = %s, want note.UnverifiedNoteError", err)
+		}
+		wantSig := fmt.Sprintf("unverifiedsigs: [%08x,example.com/behind-the-sofa]", verifier.KeyHash())
+		if !strings.Contains(err.Error(), wantSig) {
+			t.Errorf("Open with wrong key = %q, want it to contain %q", err, wantSig)
+		}
+		wantVerifier := fmt.Sprintf("verifiers: [%08x,example.com/behind-the-sofa]", otherV.KeyHash())
+		if !strings.Contains(err.Error(), wantVerifier) {
+			t.Errorf("Open with wrong key = %q, want it to contain %q", err, wantVerifier)
 		}
 	})
 }

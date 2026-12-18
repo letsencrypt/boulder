@@ -98,8 +98,8 @@ GRANT ALL PRIVILEGES ON * to 'test_setup'@'%';
 USE mtcmeta_44947_4_1_0_3;
 
 CREATE USER IF NOT EXISTS 'mtpublisher'@'%';
-CREATE USER IF NOT EXISTS 'mtca'@'%';
-CREATE USER IF NOT EXISTS 'mtcb'@'%';
+CREATE USER IF NOT EXISTS 'mtca1'@'%';
+CREATE USER IF NOT EXISTS 'mtcb1'@'%';
 
 -- MTPublisher
 GRANT SELECT,UPDATE ON checkpoints TO 'mtpublisher'@'%';
@@ -107,16 +107,42 @@ GRANT SELECT ON latestCheckpoint TO 'mtpublisher'@'%';
 GRANT SELECT,UPDATE ON subtrees TO 'mtpublisher'@'%';
 
 -- MTCA
-GRANT SELECT,INSERT,UPDATE ON checkpoints TO 'mtca'@'%';
-GRANT SELECT,INSERT,UPDATE ON latestCheckpoint TO 'mtca'@'%';
-GRANT SELECT,INSERT ON subtrees TO 'mtca'@'%';
-GRANT SELECT,INSERT ON serialMetadata TO 'mtca'@'%';
+GRANT SELECT,INSERT,UPDATE ON checkpoints TO 'mtca1'@'%';
+GRANT SELECT,INSERT,UPDATE ON latestCheckpoint TO 'mtca1'@'%';
+GRANT SELECT,INSERT ON subtrees TO 'mtca1'@'%';
+GRANT SELECT,INSERT ON serialMetadata TO 'mtca1'@'%';
 
 -- MTCB
-GRANT SELECT ON checkpoints TO 'mtcb'@'%';
-GRANT SELECT ON latestCheckpoint TO 'mtcb'@'%';
-GRANT SELECT ON subtrees TO 'mtcb'@'%';
-GRANT SELECT ON serialMetadata TO 'mtcb'@'%';
+GRANT SELECT ON checkpoints TO 'mtcb1'@'%';
+GRANT SELECT ON latestCheckpoint TO 'mtcb1'@'%';
+GRANT SELECT ON subtrees TO 'mtcb1'@'%';
+GRANT SELECT ON serialMetadata TO 'mtcb1'@'%';
+
+-- Test setup and teardown
+GRANT ALL PRIVILEGES ON * to 'test_setup'@'%';
+
+USE mtcmeta_44947_4_2_0_3;
+
+CREATE USER IF NOT EXISTS 'mtpublisher'@'%';
+CREATE USER IF NOT EXISTS 'mtca2'@'%';
+CREATE USER IF NOT EXISTS 'mtcb2'@'%';
+
+-- MTPublisher
+GRANT SELECT,UPDATE ON checkpoints TO 'mtpublisher'@'%';
+GRANT SELECT ON latestCheckpoint TO 'mtpublisher'@'%';
+GRANT SELECT,UPDATE ON subtrees TO 'mtpublisher'@'%';
+
+-- MTCA
+GRANT SELECT,INSERT,UPDATE ON checkpoints TO 'mtca2'@'%';
+GRANT SELECT,INSERT,UPDATE ON latestCheckpoint TO 'mtca2'@'%';
+GRANT SELECT,INSERT ON subtrees TO 'mtca2'@'%';
+GRANT SELECT,INSERT ON serialMetadata TO 'mtca2'@'%';
+
+-- MTCB
+GRANT SELECT ON checkpoints TO 'mtcb2'@'%';
+GRANT SELECT ON latestCheckpoint TO 'mtcb2'@'%';
+GRANT SELECT ON subtrees TO 'mtcb2'@'%';
+GRANT SELECT ON serialMetadata TO 'mtcb2'@'%';
 
 -- Test setup and teardown
 GRANT ALL PRIVILEGES ON * to 'test_setup'@'%';

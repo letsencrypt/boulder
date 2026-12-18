@@ -60,8 +60,10 @@ func runUpdater(t *testing.T, configFile string) {
 	c := exec.Command(binPath, "crl-updater", "-config", configFile, "-debug-addr", ":8022", "-runOnce")
 	out, err := c.CombinedOutput()
 	for _, line := range strings.Split(string(out), "\n") {
-		// Print the updater's stdout for debugging, but only if the test fails.
-		t.Log(line)
+		// Print the updater's stdout for debugging, but only if the test fails and the line is nonempty.
+		if line != "" {
+			t.Logf("crl-updater: %s\n", line)
+		}
 	}
 	test.AssertNotError(t, err, "crl-updater failed")
 }

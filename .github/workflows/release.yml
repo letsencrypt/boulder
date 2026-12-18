@@ -11,7 +11,7 @@ on:
 
 jobs:
   draft-release:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
@@ -36,6 +36,7 @@ jobs:
       matrix:
         GO_VERSION:
           - "1.27.4"
+    # This must remain on 24.04 as long as we're deploying RVA instances on 24.04.
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -83,7 +84,7 @@ jobs:
 
   publish-release:
     needs: push-release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:

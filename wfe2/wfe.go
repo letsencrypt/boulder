@@ -1872,7 +1872,7 @@ func (wfe *WebFrontEndImpl) MTCStandalone(ctx context.Context, logEvent *web.Req
 		return
 	}
 
-	logEvent.Extra["RequestedMtcSerial"] = reqMtcSerial
+	logEvent.Extra["RequestedMtcSerial"] = fmt.Sprintf("%016x", reqMtcSerial)
 
 	// Verify that the request path account ID matches the POST-as-GET-validated account ID
 	if reqAcctID != acct.ID {

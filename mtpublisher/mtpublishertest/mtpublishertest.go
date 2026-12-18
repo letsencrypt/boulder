@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto"
 	"fmt"
+	"sync"
 	"time"
 
 	"golang.org/x/mod/sumdb/tlog"
@@ -20,6 +21,7 @@ import (
 type TestMirror struct {
 	cosignerID string
 	cosigner   *cosignature.Cosigner
+	mu         sync.Mutex
 	// latest is the last checkpoint the mirror cosigned and latestLine its
 	// cosignature line, which it serves.
 	latest     *checkpoint.Checkpoint
@@ -56,6 +58,8 @@ func (m *TestMirror) SubmitCheckpoint(_ context.Context, cp *checkpoint.Checkpoi
 	if err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.latest = cp
 	m.latestLine = cosignatureLine
 	return cosignatureLine, nil
@@ -68,6 +72,8 @@ func (m *TestMirror) LatestCheckpoint(_ context.Context, origin string) (*checkp
 	if origin != m.cosigner.Origin() {
 		return nil, nil, fmt.Errorf("origin %q is not this mirror's log %q", origin, m.cosigner.Origin())
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.latest == nil {
 		return nil, nil, fmt.Errorf("no checkpoint of %q was submitted yet", origin)
 	}

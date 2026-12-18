@@ -1,6 +1,8 @@
 // Package pkcs11key implements crypto.Signer for PKCS #11 private keys.
 // See https://docs.oasis-open.org/pkcs11/pkcs11-base/v2.40/pkcs11-base-v2.40.pdf
-// for details of the Cryptoki PKCS#11 API.
+// for details of the Cryptoki PKCS#11 API, and
+// https://docs.oasis-open.org/pkcs11/pkcs11-spec/v3.2/pkcs11-spec-v3.2.html
+// for ML-DSA, which was added in version 3.2.
 // See https://github.com/letsencrypt/pkcs11key/blob/master/test.sh for examples
 // of how to test and/or benchmark.
 package pkcs11key
@@ -9,6 +11,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"encoding/asn1"
 	"errors"
@@ -58,6 +61,13 @@ var curveOIDs = map[string]asn1.ObjectIdentifier{
 	"P-256": oidNamedCurveP256,
 	"P-384": oidNamedCurveP384,
 	"P-521": oidNamedCurveP521,
+}
+
+// The CKA_PARAMETER_SET value of each ML-DSA parameter set.
+var mldsaParameterSets = map[mldsa.Parameters]uint{
+	mldsa.MLDSA44(): pkcs11.CKP_ML_DSA_44,
+	mldsa.MLDSA65(): pkcs11.CKP_ML_DSA_65,
+	mldsa.MLDSA87(): pkcs11.CKP_ML_DSA_87,
 }
 
 type rfc5480ECDSASignature struct {
@@ -241,6 +251,17 @@ func (ps *Key) getPublicKeyID(publicKey crypto.PublicKey) ([]byte, error) {
 			pkcs11.NewAttribute(pkcs11.CKA_EC_PARAMS, curveOID),
 			pkcs11.NewAttribute(pkcs11.CKA_EC_POINT, marshalledPoint),
 		}
+	case *mldsa.PublicKey:
+		parameterSet, ok := mldsaParameterSets[key.Parameters()]
+		if !ok {
+			return nil, fmt.Errorf("unsupported ML-DSA parameter set %s", key.Parameters())
+		}
+		template = []*pkcs11.Attribute{
+			pkcs11.NewAttribute(pkcs11.CKA_CLASS, pkcs11.CKO_PUBLIC_KEY),
+			pkcs11.NewAttribute(pkcs11.CKA_KEY_TYPE, pkcs11.CKK_ML_DSA),
+			pkcs11.NewAttribute(pkcs11.CKA_PARAMETER_SET, parameterSet),
+			pkcs11.NewAttribute(pkcs11.CKA_VALUE, key.Bytes()),
+		}
 	default:
 		return nil, fmt.Errorf("unsupported public key of type %T", publicKey)
 	}
@@ -391,7 +412,14 @@ func (ps *Key) Public() crypto.PublicKey {
 }
 
 // Sign performs a signature using the PKCS #11 key.
-func (ps *Key) Sign(rand io.Reader, msg []byte, opts crypto.SignerOpts) (signature []byte, err error) {
+//
+// For an RSA or ECDSA key, msg is a digest and opts must identify the hash
+// function used to compute that digest. This is the same behavior as the go
+// stdlib crypto/rsa and crypto/ecdsa PrivateKey.Sign methods.
+//
+// For an ML-DSA key, msg is the message itself. Signing a mu message
+// representative is not supported, nor is providing a context string.
+func (ps *Key) Sign(_ io.Reader, msg []byte, opts crypto.SignerOpts) (signature []byte, err error) {
 	ps.sessionMu.Lock()
 	defer ps.sessionMu.Unlock()
 	if ps.session == nil {
@@ -418,11 +446,17 @@ func (ps *Key) Sign(rand io.Reader, msg []byte, opts crypto.SignerOpts) (signatu
 	}
 
 	// Verify that the length of the hash is as expected
-	hash := opts.HashFunc()
-	hashLen := hash.Size()
-	if len(msg) != hashLen {
-		err = fmt.Errorf("pkcs11key: input size does not match hash function output size: %d vs %d", len(msg), hashLen)
-		return
+	var hash crypto.Hash
+	switch ps.publicKey.(type) {
+	case *mldsa.PublicKey:
+		// We check the ML-DSA opts in mldsaMechanism()
+	default:
+		hash = opts.HashFunc()
+		hashLen := hash.Size()
+		if len(msg) != hashLen {
+			err = fmt.Errorf("pkcs11key: input size does not match hash function output size: %d vs %d", len(msg), hashLen)
+			return
+		}
 	}
 
 	// Add DigestInfo prefix
@@ -448,6 +482,12 @@ func (ps *Key) Sign(rand io.Reader, msg []byte, opts crypto.SignerOpts) (signatu
 	case *ecdsa.PublicKey:
 		isECDSA = true
 		mechanism = []*pkcs11.Mechanism{pkcs11.NewMechanism(pkcs11.CKM_ECDSA, nil)}
+		signatureInput = msg
+	case *mldsa.PublicKey:
+		mechanism, err = mldsaMechanism(opts)
+		if err != nil {
+			return
+		}
 		signatureInput = msg
 	default:
 		return nil, fmt.Errorf("unrecognized key type %T", ps.publicKey)
@@ -503,6 +543,27 @@ func rsaPKCS1Mechanism(hash crypto.Hash) (mechanism []*pkcs11.Mechanism, prefix 
 
 	mechanism = []*pkcs11.Mechanism{pkcs11.NewMechanism(pkcs11.CKM_RSA_PKCS, nil)}
 	return
+}
+
+func mldsaMechanism(opts crypto.SignerOpts) (mechanism []*pkcs11.Mechanism, err error) {
+	if opts != nil {
+		switch opts.HashFunc() {
+		case 0:
+			mldsaOpts, ok := opts.(*mldsa.Options)
+			if ok && mldsaOpts != nil && mldsaOpts.Context != "" {
+				err = errors.New("pkcs11key: signing with an ML-DSA context string is not supported")
+				return
+			}
+		case crypto.MLDSAMu:
+			err = errors.New("pkcs11key: signing an ML-DSA μ message representative is not supported")
+			return
+		default:
+			err = errors.New("pkcs11key: signing a hash with ML-DSA is not supported")
+			return
+		}
+	}
+
+	return []*pkcs11.Mechanism{pkcs11.NewMechanism(pkcs11.CKM_ML_DSA, nil)}, nil
 }
 
 func ecdsaPKCS11ToRFC5480(pkcs11Signature []byte) (rfc5480Signature []byte, err error) {

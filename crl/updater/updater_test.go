@@ -416,7 +416,7 @@ func TestUpdateShard(t *testing.T) {
 	cu.mtca = &fakeCA{gcc: generateCRLStream{sendErr: sentinelErr}}
 	err = cu.updateShard(ctx, cu.clk.Now(), e1.NameID(), 1, true)
 	test.AssertError(t, err, "CA error")
-	test.AssertContains(t, err.Error(), "sending CA metadata")
+	test.AssertContains(t, err.Error(), "sending metadata")
 	test.AssertErrorIs(t, err, sentinelErr)
 	test.AssertMetricWithLabelsEquals(t, cu.updatedCounter, prometheus.Labels{
 		"issuer": "(TEST) Elegant Elephant E1", "result": "failed",

@@ -196,7 +196,7 @@ type IssuerConfig struct {
 	// precertificate's key algorithm.
 	Profiles []string `validate:"dive,alphanum,min=1,max=32"`
 
-	IssuerURL  string `validate:"required,url"`
+	IssuerURL  string `validate:"omitempty,url"`
 	CRLURLBase string `validate:"required,url,startswith=http://,endswith=/"`
 
 	// Number of CRL shards. Must be positive, but can be 1 for no sharding.
@@ -258,8 +258,8 @@ func newIssuer(config IssuerConfig, cert *Certificate, signer crypto.Signer, clk
 		return nil, err
 	}
 
-	if config.IssuerURL == "" {
-		return nil, errors.New("issuer URL is required")
+	if config.IssuerURL == "" && !cert.IsMTC() {
+		return nil, errors.New("issuer URL is required for non-MTC CAs")
 	}
 	if config.CRLURLBase == "" {
 		return nil, errors.New("crlURLBase is required")

@@ -3,6 +3,7 @@
 apt-get update
 
 # Install system deps
+# libssl3t64 and libstdc++6 are runtime dependencies of the softhsm we build.
 apt-get install -y --no-install-recommends \
   mariadb-client-core \
   rsyslog \
@@ -12,7 +13,8 @@ apt-get install -y --no-install-recommends \
   python3-pip \
   gcc \
   ca-certificates \
-  softhsm2
+  libssl3t64 \
+  libstdc++6
 
 PROTO_ARCH=x86_64
 if [ "${TARGETPLATFORM}" = linux/arm64 ]
