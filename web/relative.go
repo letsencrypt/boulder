@@ -18,9 +18,9 @@ func RelativeEndpoint(request *http.Request, basePath string, segments ...string
 	proto := RequestProto(request)
 	host := RequestHost(request)
 
-	// Default to "localhost" when no request.Host is provided. Otherwise requests
+	// Default to "localhost" when we have no host at all. Otherwise requests
 	// with an empty `Host` produce results like `http:///acme/new-authz`
-	if request.Host == "" {
+	if host == "" {
 		host = "localhost"
 	}
 

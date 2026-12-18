@@ -47,6 +47,15 @@ func TestRelativeEndpoint(t *testing.T) {
 			xProto: "https",
 			want:   "https://proxy.example/acme/new-order",
 		},
+		{
+			name:  "forwarded host with empty request host",
+			xHost: "proxy.example",
+			want:  "http://proxy.example/acme/new-order",
+		},
+		{
+			name: "empty request host and no forwarded host",
+			want: "http://localhost/acme/new-order",
+		},
 	}
 
 	for _, tc := range testCases {
