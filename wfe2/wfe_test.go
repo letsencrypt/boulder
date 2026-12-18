@@ -35,6 +35,7 @@ import (
 	"github.com/jmhodges/clock"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -1128,8 +1129,13 @@ func TestHTTPMethods(t *testing.T) {
 			Allowed: getOrPost,
 		},
 		{
-			Name:    "MTC path should be POST only",
-			Path:    mtcPath + "1/2/3/4",
+			Name:    "MTC standalone path should be POST only",
+			Path:    mtcStandalonePath + "1/2/3/4",
+			Allowed: postOnly,
+		},
+		{
+			Name:    "MTC landmark-relative path should be POST only",
+			Path:    mtcLandmarkRelativePath + "1/2/3/4",
 			Allowed: postOnly,
 		},
 	}
@@ -4787,13 +4793,6 @@ func (ra *mockRAWithGetOrder) GetOrder(_ context.Context, req *rapb.GetOrderRequ
 	return nil, berrors.NotFoundError("No order found for ID %d", req.OrderID)
 }
 
-func (ra *mockRAWithGetOrder) GetStandalone(_ context.Context, req *rapb.StandaloneRequest, _ ...grpc.CallOption) (*rapb.StandaloneResponse, error) {
-	if req.MtcSerialNumber == 666 {
-		return &rapb.StandaloneResponse{}, errors.New("mock error")
-	}
-	return &rapb.StandaloneResponse{CertDER: []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2}}, nil
-}
-
 func TestMTCGetOrder(t *testing.T) {
 	t.Cleanup(features.Reset)
 
@@ -4816,7 +4815,7 @@ func TestMTCGetOrder(t *testing.T) {
 		{
 			name:   "MTC Order",
 			path:   "1/2",
-			expect: `{ "status": "valid", "expires": "` + orderExpiry + `", "identifiers": [ { "type": "dns", "value": "example.com" } ], "authorizations": [ "http://localhost/acme/authz/1/1", "http://localhost/acme/authz/1/2" ], "finalize": "http://localhost/acme/finalize/1/2", "profile": "default", "certificate": "http://localhost/acme/mtc/1/2/44947.4.1.0.3/4" }`,
+			expect: `{ "status": "valid", "expires": "` + orderExpiry + `", "identifiers": [ { "type": "dns", "value": "example.com" } ], "authorizations": [ "http://localhost/acme/authz/1/1", "http://localhost/acme/authz/1/2" ], "finalize": "http://localhost/acme/finalize/1/2", "profile": "default", "certificate": "http://localhost/acme/mtc/sa/1/2/44947.4.1.0.3/4" }`,
 		},
 		{
 			name:   "Not Ready MTC Order",
@@ -4854,127 +4853,114 @@ func TestMTCGetOrder(t *testing.T) {
 	}
 }
 
-func TestMerkleTreeCertificate(t *testing.T) {
+// fakeRAWithMTC returns the configured responses from GetStandaloneForOrder
+// and GetLandmarkRelativeForOrder, regardless of the request.
+type fakeRAWithMTC struct {
+	rapb.RegistrationAuthorityClient
+	standalone          *rapb.MTCResponse
+	standaloneErr       error
+	landmarkRelative    *rapb.LandmarkRelativeResponse
+	landmarkRelativeErr error
+}
+
+func (ra *fakeRAWithMTC) GetStandaloneForOrder(_ context.Context, _ *rapb.GetMTCForOrderRequest, _ ...grpc.CallOption) (*rapb.MTCResponse, error) {
+	return ra.standalone, ra.standaloneErr
+}
+
+func (ra *fakeRAWithMTC) GetLandmarkRelativeForOrder(_ context.Context, _ *rapb.GetMTCForOrderRequest, _ ...grpc.CallOption) (*rapb.LandmarkRelativeResponse, error) {
+	return ra.landmarkRelative, ra.landmarkRelativeErr
+}
+
+// Useful constants for the test cases below. The MTC DER/PEM is arbitrary.
+// The property list is the example from draft-ietf-tls-trust-anchor-ids,
+// Section 7.4.
+var (
+	testMTCCertDER         = []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2}
+	testMTCCertPEM         = "-----BEGIN CERTIFICATE-----\nAgMFBwsNERMXHR8dFxMRDQsHBQMC\n-----END CERTIFICATE-----\n"
+	testMTCCertPropList    = must.Do(base64.StdEncoding.DecodeString("ACoAAAAEgf1ZAQABABoAGAmRC5ELAgJkgUgNgf1Zgf1ZAwMqgGSBSAACAAA="))
+	testMTCCertPropListPEM = "-----BEGIN CERTIFICATE PROPERTIES-----\nACoAAAAEgf1ZAQABABoAGAmRC5ELAgJkgUgNgf1Zgf1ZAwMqgGSBSAACAAA=\n-----END CERTIFICATE PROPERTIES-----\n"
+)
+
+func TestMTCStandalone(t *testing.T) {
 	t.Parallel()
 
-	type expectResponse struct {
-		isJSON bool
-		expect string
-	}
-
 	testCases := []struct {
-		name    string
-		pathAdd string
-		expResp expectResponse
+		name            string
+		pathAdd         string
+		accept          string
+		ra              *fakeRAWithMTC
+		wantProblem     string
+		wantContentType string
+		wantBody        string
 	}{
 		{
-			name:    "Request using unparsable acctID",
-			pathAdd: "k/2/44947.4.1.0.3/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
-			},
+			name:        "Request using unparsable acctID",
+			pathAdd:     "oops/2/44947.4.1.0.3/4",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
 		},
 		{
-			name:    "Request using unparsable orderID",
-			pathAdd: "1/k/44947.4.1.0.3/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
-			},
+			name:        "Request using unparsable orderID",
+			pathAdd:     "1/oops/44947.4.1.0.3/4",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
 		},
 		{
-			name:    "Request using unparsable MTCSerial",
-			pathAdd: "1/2/44947.4.1.0.3/k",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
-			},
+			name:        "Request using unparsable mtcSerial",
+			pathAdd:     "1/2/44947.4.1.0.3/oops",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
 		},
 		{
-			name:    "Request using non-existent Order ID",
-			pathAdd: "1/9/44947.4.1.0.3/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "No order for ID 9", "status": 404}`,
-			},
+			name:        "Request using wrong acctID",
+			pathAdd:     "9/2/44947.4.1.0.3/4",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:unauthorized", "detail": "Not allowed for ID 1", "status": 403}`,
 		},
 		{
-			name:    "Request using wrong Account ID for extant MTC Order",
-			pathAdd: "9/2/44947.4.1.0.3/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:unauthorized", "detail": "Not allowed for ID 1", "status": 403}`,
-			},
+			name:        "Order not found",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{standaloneErr: berrors.NotFoundError("No order with ID 2")},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "Failed to retrieve merkle tree certificate :: No order with ID 2", "status": 404}`,
 		},
 		{
-			name:    "Request using wrong Account ID for extant Classic Order",
-			pathAdd: "9/1/44947.4.1.0.3/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:unauthorized", "detail": "Not allowed for ID 1", "status": 403}`,
-			},
+			name:        "Order serial mismatch",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{standaloneErr: berrors.MalformedError("Mismatch between requested and stored MTC serial")},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "Failed to retrieve merkle tree certificate :: Mismatch between requested and stored MTC serial", "status": 400}`,
 		},
 		{
-			name:    "Request using wrong Log ID for extant MTC Order",
-			pathAdd: "1/2/44947.4.1.0.9/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "MTC request URL details do not match order details", "status": 400}`,
-			},
+			name:        "RA fails",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{standaloneErr: errors.New("fake error")},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:serverInternal", "detail": "Failed to retrieve merkle tree certificate", "status": 500}`,
 		},
 		{
-			name:    "Request using wrong Log ID for extant Classic Order",
-			pathAdd: "1/1/44947.4.1.0.9/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "No merkle tree certificate for order ID 1", "status": 404}`,
-			},
+			name:        "RA returns no certificate",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{standalone: &rapb.MTCResponse{}},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:serverInternal", "detail": "Problem getting merkle tree certificate", "status": 500}`,
 		},
 		{
-			name:    "Request using wrong Serial Number for extant MTC Order",
-			pathAdd: "1/2/44947.4.1.0.3/9",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "MTC request URL details do not match order details", "status": 400}`,
-			},
+			name:            "Request is correct",
+			pathAdd:         "1/2/44947.4.1.0.3/4",
+			ra:              &fakeRAWithMTC{standalone: &rapb.MTCResponse{CertDER: testMTCCertDER, CertPropList: testMTCCertPropList}},
+			wantContentType: "application/pem-certificate-chain",
+			wantBody:        testMTCCertPEM,
 		},
 		{
-			name:    "Request using wrong Serial Number for extant Classic Order",
-			pathAdd: "1/1/44947.4.1.0.3/9",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "No merkle tree certificate for order ID 1", "status": 404}`,
-			},
+			name:            "Request is correct, with properties",
+			pathAdd:         "1/2/44947.4.1.0.3/4",
+			accept:          "text/plain,application/pem-certificate-chain-with-properties,application/pem-certificate-chain",
+			ra:              &fakeRAWithMTC{standalone: &rapb.MTCResponse{CertDER: testMTCCertDER, CertPropList: testMTCCertPropList}},
+			wantContentType: "application/pem-certificate-chain-with-properties",
+			wantBody:        testMTCCertPropListPEM + testMTCCertPEM,
 		},
 		{
-			name:    "Request using trigger-mock Serial Number for error GetStandalone response",
-			pathAdd: "1/4/44947.4.1.0.3/666",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:serverInternal", "detail": "Failed to retrieve merkle tree certificate", "status": 500}`,
-			},
-		},
-		{
-			name:    "Request for order in processing",
-			pathAdd: "1/3/44947.4.1.0.3/4",
-			expResp: expectResponse{
-				isJSON: true,
-				expect: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "No order for ID 3", "status": 404}`,
-			},
-		},
-		{
-			name:    "Request is Correct",
-			pathAdd: "1/2/44947.4.1.0.3/4",
-			expResp: expectResponse{
-				isJSON: false,
-				expect: "-----BEGIN CERTIFICATE-----\nAgMFBwsNERMXHR8dFxMRDQsHBQMC\n-----END CERTIFICATE-----\n",
-			},
+			name:            "Request is correct, with properties, but the RA has none",
+			pathAdd:         "1/2/44947.4.1.0.3/4",
+			accept:          "text/plain,application/pem-certificate-chain-with-properties,application/pem-certificate-chain",
+			ra:              &fakeRAWithMTC{standalone: &rapb.MTCResponse{CertDER: testMTCCertDER}},
+			wantContentType: "application/pem-certificate-chain-with-properties",
+			wantBody:        "-----BEGIN CERTIFICATE PROPERTIES-----\nAAA=\n-----END CERTIFICATE PROPERTIES-----\n" + testMTCCertPEM,
 		},
 	}
-
-	fc := clock.NewFake()
-	fc.Set(time.Now())
 
 	wfe, _, signer := setupWFE(t)
 	mux := wfe.Handler(metrics.NoopRegisterer)
@@ -4984,23 +4970,186 @@ func TestMerkleTreeCertificate(t *testing.T) {
 		return makePostRequestWithPath(path, jwsBody)
 	}
 
-	mockRA := &mockRAWithGetOrder{}
-	mockRA.clk = fc
-	wfe.ra = mockRA
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			wfe.ra = tc.ra
+			if tc.ra == nil {
+				wfe.ra = &fakeRAWithMTC{}
+			}
+
+			responseWriter := httptest.NewRecorder()
+			request := makePost(1, mtcStandalonePath+tc.pathAdd, "")
+			if tc.accept != "" {
+				request.Header.Set("Accept", tc.accept)
+			}
+			mux.ServeHTTP(responseWriter, request)
+
+			if tc.wantProblem != "" {
+				test.AssertUnmarshaledEquals(t, responseWriter.Body.String(), tc.wantProblem)
+				return
+			}
+
+			test.AssertEquals(t, responseWriter.Code, http.StatusOK)
+			test.AssertEquals(t, responseWriter.Header().Get("Content-Type"), tc.wantContentType)
+			test.AssertEquals(t, responseWriter.Body.String(), tc.wantBody)
+			test.AssertEquals(t, responseWriter.Header().Get("Content-Length"), strconv.Itoa(len(tc.wantBody)))
+
+			// draft-ietf-plants-merkle-tree-certs-07 Section 9.2: the standalone
+			// certificate links to the landmark-relative certificate as an
+			// optional alternate.
+			wantLink := fmt.Sprintf("<http://localhost%s%s>;rel=\"acme-optional-alternate\"", mtcLandmarkRelativePath, tc.pathAdd)
+			links := responseWriter.Header().Values("Link")
+			test.Assert(t, slices.Contains(links, wantLink), fmt.Sprintf("Link headers %q do not include %q", links, wantLink))
+		})
+	}
+}
+
+func TestMTCLandmarkRelative(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name            string
+		pathAdd         string
+		accept          string
+		ra              *fakeRAWithMTC
+		wantProblem     string
+		wantStatus      int
+		wantContentType string
+		wantBody        string
+	}{
+		{
+			name:        "Request using unparsable acctID",
+			pathAdd:     "oops/2/44947.4.1.0.3/4",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
+		},
+		{
+			name:        "Request using unparsable orderID",
+			pathAdd:     "1/oops/44947.4.1.0.3/4",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
+		},
+		{
+			name:        "Request using unparsable mtcSerial",
+			pathAdd:     "1/2/44947.4.1.0.3/oops",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "not found", "status": 404}`,
+		},
+		{
+			name:        "Request using wrong acctID",
+			pathAdd:     "9/2/44947.4.1.0.3/4",
+			wantProblem: `{"type": "urn:ietf:params:acme:error:unauthorized", "detail": "Not allowed for ID 1", "status": 403}`,
+		},
+		{
+			name:        "Order not found",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{landmarkRelativeErr: berrors.NotFoundError("No order with ID 2")},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "Failed to retrieve merkle tree certificate :: No order with ID 2", "status": 404}`,
+		},
+		{
+			name:        "Order serial mismatch",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{landmarkRelativeErr: berrors.MalformedError("Mismatch between requested and stored MTC serial")},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:malformed", "detail": "Failed to retrieve merkle tree certificate :: Mismatch between requested and stored MTC serial", "status": 400}`,
+		},
+		{
+			name:        "RA fails",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{landmarkRelativeErr: errors.New("fake error")},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:serverInternal", "detail": "Failed to retrieve merkle tree certificate", "status": 500}`,
+		},
+		{
+			name:        "RA returns empty response",
+			pathAdd:     "1/2/44947.4.1.0.3/4",
+			ra:          &fakeRAWithMTC{landmarkRelative: &rapb.LandmarkRelativeResponse{}},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:serverInternal", "detail": "Problem getting merkle tree certificate", "status": 500}`,
+		},
+		{
+			name:    "RA returns no certificate",
+			pathAdd: "1/2/44947.4.1.0.3/4",
+			ra: &fakeRAWithMTC{landmarkRelative: &rapb.LandmarkRelativeResponse{
+				Payload: &rapb.LandmarkRelativeResponse_MtcResponse{MtcResponse: &rapb.MTCResponse{}},
+			}},
+			wantProblem: `{"type": "urn:ietf:params:acme:error:serverInternal", "detail": "Problem getting merkle tree certificate", "status": 500}`,
+		},
+		{
+			name:    "Certificate is not yet available",
+			pathAdd: "1/2/44947.4.1.0.3/4",
+			ra: &fakeRAWithMTC{landmarkRelative: &rapb.LandmarkRelativeResponse{
+				Payload: &rapb.LandmarkRelativeResponse_RetryAfter{RetryAfter: durationpb.New(time.Hour)},
+			}},
+			wantStatus: http.StatusAccepted,
+		},
+		{
+			name:    "Request is correct",
+			pathAdd: "1/2/44947.4.1.0.3/4",
+			ra: &fakeRAWithMTC{landmarkRelative: &rapb.LandmarkRelativeResponse{
+				Payload: &rapb.LandmarkRelativeResponse_MtcResponse{MtcResponse: &rapb.MTCResponse{CertDER: testMTCCertDER, CertPropList: testMTCCertPropList}},
+			}},
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/pem-certificate-chain",
+			wantBody:        testMTCCertPEM,
+		},
+		{
+			name:    "Request is correct, with properties",
+			pathAdd: "1/2/44947.4.1.0.3/4",
+			accept:  "application/pem-certificate-chain-with-properties",
+			ra: &fakeRAWithMTC{landmarkRelative: &rapb.LandmarkRelativeResponse{
+				Payload: &rapb.LandmarkRelativeResponse_MtcResponse{MtcResponse: &rapb.MTCResponse{CertDER: testMTCCertDER, CertPropList: testMTCCertPropList}},
+			}},
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/pem-certificate-chain-with-properties",
+			wantBody:        testMTCCertPropListPEM + testMTCCertPEM,
+		},
+		{
+			name:    "Request is correct, with properties, but the RA has none",
+			pathAdd: "1/2/44947.4.1.0.3/4",
+			accept:  "application/pem-certificate-chain-with-properties",
+			ra: &fakeRAWithMTC{landmarkRelative: &rapb.LandmarkRelativeResponse{
+				Payload: &rapb.LandmarkRelativeResponse_MtcResponse{MtcResponse: &rapb.MTCResponse{CertDER: testMTCCertDER}},
+			}},
+			wantStatus:      http.StatusOK,
+			wantContentType: "application/pem-certificate-chain-with-properties",
+			wantBody:        "-----BEGIN CERTIFICATE PROPERTIES-----\nAAA=\n-----END CERTIFICATE PROPERTIES-----\n" + testMTCCertPEM,
+		},
+	}
+
+	wfe, _, signer := setupWFE(t)
+	mux := wfe.Handler(metrics.NoopRegisterer)
+
+	makePost := func(keyID int64, path, body string) *http.Request {
+		_, _, jwsBody := signer.byKeyID(keyID, nil, fmt.Sprintf("http://localhost%s", path), body)
+		return makePostRequestWithPath(path, jwsBody)
+	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			wfe.ra = tc.ra
+			if tc.ra == nil {
+				wfe.ra = &fakeRAWithMTC{}
+			}
 
 			responseWriter := httptest.NewRecorder()
-			requestPath := mtcPath + tc.pathAdd
-			mux.ServeHTTP(responseWriter, makePost(1, requestPath, ""))
-
-			if tc.expResp.isJSON {
-				test.AssertUnmarshaledEquals(t, responseWriter.Body.String(), tc.expResp.expect)
-			} else {
-				test.AssertEquals(t, responseWriter.Body.String(), tc.expResp.expect)
+			request := makePost(1, mtcLandmarkRelativePath+tc.pathAdd, "")
+			if tc.accept != "" {
+				request.Header.Set("Accept", tc.accept)
 			}
+			mux.ServeHTTP(responseWriter, request)
+
+			if tc.wantProblem != "" {
+				test.AssertUnmarshaledEquals(t, responseWriter.Body.String(), tc.wantProblem)
+				return
+			}
+
+			test.AssertEquals(t, responseWriter.Code, tc.wantStatus)
+			if tc.wantStatus == http.StatusAccepted {
+				// RFC 9110 Section 10.2.3: Retry-After is a number of seconds
+				// (or an HTTP-date, which Boulder does not use).
+				_, err := strconv.Atoi(responseWriter.Header().Get("Retry-After"))
+				test.AssertNotError(t, err, fmt.Sprintf("Retry-After %q is not a number of seconds", responseWriter.Header().Get("Retry-After")))
+				return
+			}
+
+			test.AssertEquals(t, responseWriter.Header().Get("Content-Type"), tc.wantContentType)
+			test.AssertEquals(t, responseWriter.Body.String(), tc.wantBody)
+			test.AssertEquals(t, responseWriter.Header().Get("Content-Length"), strconv.Itoa(len(tc.wantBody)))
 		})
 	}
 }

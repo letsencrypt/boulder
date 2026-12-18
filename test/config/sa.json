@@ -9,7 +9,7 @@
 			"maxOpenConns": 100
 		},
 		"incidentsDB": {
-			"dbConnectFile": "test/secrets/incidents_dburl",
+			"dbConnectFile": "test/secrets/incidents_sa_dburl",
 			"maxOpenConns": 100
 		},
 		"ParallelismPerRPC": 20,

@@ -244,7 +244,6 @@ func (c *impl) exchangeOne(ctx context.Context, hostname string, qtype uint16) (
 		if err != nil {
 			if !errors.Is(err, errDohQueryTimeout) && !errors.Is(err, errDohQueryCanceled) {
 				c.dohTransportErrors.With(prometheus.Labels{"resolver": chosenServer}).Inc()
-			} else {
 				c.log.Infof("logDNSError chosenServer=[%s] hostname=[%s] queryType=[%s] err=[%s]", chosenServer, hostname, qtypeStr, err)
 			}
 
@@ -279,11 +278,15 @@ func (c *impl) exchangeOne(ctx context.Context, hostname string, qtype uint16) (
 			return nil, chosenServer, err
 		}
 
-		parsedResponse = new(dns.Msg)
-		err = parsedResponse.Unpack(resp)
+		// Only assign to parsedResponse once we have a message we could
+		// actually parse, so that the deferred metric above does not report the
+		// RCODE of a header we failed to read the rest of.
+		unpacked := new(dns.Msg)
+		err = unpacked.Unpack(resp)
 		if err != nil {
 			return nil, chosenServer, fmt.Errorf("doh: unpacking response: %w", err)
 		}
+		parsedResponse = unpacked
 
 		return parsedResponse, chosenServer, nil
 	}

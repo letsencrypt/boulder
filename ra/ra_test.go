@@ -4757,73 +4757,207 @@ func TestAddRateLimitOverride(t *testing.T) {
 	test.AssertEquals(t, mockSA.inserted.Override.Burst, ov.Override.Burst)
 }
 
-// mockMTCBGetStandalone returns some fixed values in response to
-// GetStandalone()
-type mockMTCBGetStandalone struct {
+// fakeMTCBWithStandalone returns the configured response from GetStandalone,
+// regardless of the request.
+type fakeMTCBWithStandalone struct {
 	mtcbpb.MTCBClient
+	standalone    *mtcbpb.StandaloneResponse
+	standaloneErr error
 }
 
-var errMockMTCBError error = errors.New("mock error")
-
-// GetStandalone in this mock always returns the same palindromic nonsense bytes
-// of primes, unless the request is for MtcSerialNumber 666, in which case an
-// empty StandaloneResponse and a mock error are returned; or Serial 667, in
-// which case an empty StandaloneResponse and a nil error are returned (which
-// would be abnormal MTCB behavior).
-func (mtcb *mockMTCBGetStandalone) GetStandalone(_ context.Context, req *mtcbpb.StandaloneRequest, _ ...grpc.CallOption) (*mtcbpb.StandaloneResponse, error) {
-	if req.MtcSerialNumber == 666 {
-		return &mtcbpb.StandaloneResponse{}, errMockMTCBError
-	}
-	if req.MtcSerialNumber == 667 {
-		// return an empty response and nil error, which would be a weird thing
-		return &mtcbpb.StandaloneResponse{}, nil
-	}
-	return &mtcbpb.StandaloneResponse{CertDER: []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2}}, nil
+func (mtcb *fakeMTCBWithStandalone) GetStandalone(_ context.Context, _ *mtcbpb.StandaloneRequest, _ ...grpc.CallOption) (*mtcbpb.StandaloneResponse, error) {
+	return mtcb.standalone, mtcb.standaloneErr
 }
 
-func TestGetStandalone(t *testing.T) {
-	_, _, ra, _, _, _, cleanup := initAuthorities(t)
-	defer cleanup()
+func TestGetMTCForOrderErrors(t *testing.T) {
+	t.Parallel()
 
-	// test error when the RA has no MTCB backend
-	_, err := ra.GetStandalone(ctx, &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3, MtcSubtreeID: 3})
-	test.AssertError(t, err, "expected failure")
-	test.AssertContains(t, err.Error(), "no MTCB backend")
-
-	mockMTCB := &mockMTCBGetStandalone{}
-	ra.mtcb = mockMTCB
+	fc := clock.NewFake()
+	future := timestamppb.New(fc.Now().Add(24 * time.Hour))
+	past := timestamppb.New(fc.Now().Add(-time.Hour))
 
 	testCases := []struct {
-		Name        string
-		Request     *rapb.StandaloneRequest
-		ExpectError error
+		name     string
+		req      *rapb.GetMTCForOrderRequest
+		order    *corepb.Order
+		noMTCB   bool
+		wantErr  error
+		wantText string
 	}{
 		{
-			Name:        "Send Incomplete gRPC",
-			Request:     &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3},
-			ExpectError: errIncompleteGRPCRequest,
+			name:    "missing regID",
+			req:     &rapb.GetMTCForOrderRequest{OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			wantErr: errIncompleteGRPCRequest,
 		},
 		{
-			Name:        "Expect Mock Error",
-			Request:     &rapb.StandaloneRequest{MtcLogID: "6", MtcSerialNumber: 666, MtcSubtreeID: 3},
-			ExpectError: errMockMTCBError,
+			name:    "missing orderID",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			wantErr: errIncompleteGRPCRequest,
 		},
 		{
-			Name:        "Expect Incomplete gRPC",
-			Request:     &rapb.StandaloneRequest{MtcLogID: "9", MtcSerialNumber: 667, MtcSubtreeID: 3},
-			ExpectError: errIncompleteGRPCResponse,
+			name:    "missing log ID",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcSerialNumber: 56},
+			wantErr: errIncompleteGRPCRequest,
+		},
+		{
+			name:    "missing serial",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3"},
+			wantErr: errIncompleteGRPCRequest,
+		},
+		{
+			name:     "no MTCB backend",
+			req:      &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			noMTCB:   true,
+			wantText: "no MTCB backend",
+		},
+		{
+			name:    "order belongs to another account",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			order:   &corepb.Order{RegistrationID: 2, Status: string(core.StatusValid), Expires: future},
+			wantErr: berrors.NotFound,
+		},
+		{
+			name:    "order is still processing",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			order:   &corepb.Order{RegistrationID: 1, Status: string(core.StatusProcessing), Expires: future},
+			wantErr: berrors.NotFound,
+		},
+		{
+			name:    "order is ready but not finalized",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			order:   &corepb.Order{RegistrationID: 1, Status: string(core.StatusReady), Expires: future},
+			wantErr: berrors.NotFound,
+		},
+		{
+			name:    "order is expired",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			order:   &corepb.Order{RegistrationID: 1, Status: string(core.StatusValid), Expires: past},
+			wantErr: berrors.NotFound,
+		},
+		{
+			name:    "order did not result in an MTC",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56},
+			order:   &corepb.Order{RegistrationID: 1, Status: string(core.StatusValid), Expires: future, CertificateSerial: "abcd"},
+			wantErr: berrors.NotFound,
+		},
+		{
+			name:    "requested log ID does not match order",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.9", MtcSerialNumber: 56},
+			order:   &corepb.Order{RegistrationID: 1, Status: string(core.StatusValid), Expires: future, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56, MtcSubtreeID: 34},
+			wantErr: berrors.Malformed,
+		},
+		{
+			name:    "requested serial does not match order",
+			req:     &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 57},
+			order:   &corepb.Order{RegistrationID: 1, Status: string(core.StatusValid), Expires: future, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56, MtcSubtreeID: 34},
+			wantErr: berrors.Malformed,
 		},
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.Name, func(t *testing.T) {
-			_, err := ra.GetStandalone(ctx, tc.Request)
-			test.AssertDeepEquals(t, err, tc.ExpectError)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ra := &RegistrationAuthorityImpl{
+				clk:      fc,
+				SA:       &mockSAWithGetOrder{order: tc.order},
+				mtcb:     &fakeMTCBWithStandalone{},
+				profiles: &validationProfiles{},
+			}
+			if tc.noMTCB {
+				ra.mtcb = nil
+			}
+
+			_, err := ra.GetStandaloneForOrder(context.Background(), tc.req)
+			if err == nil {
+				t.Fatal("GetStandaloneForOrder: got nil error, want error")
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("GetStandaloneForOrder: got error %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantText != "" && !strings.Contains(err.Error(), tc.wantText) {
+				t.Errorf("GetStandaloneForOrder: got error %q, want it to contain %q", err, tc.wantText)
+			}
+
+			_, err = ra.GetLandmarkRelativeForOrder(context.Background(), tc.req)
+			if err == nil {
+				t.Fatal("GetLandmarkRelativeForOrder: got nil error, want error")
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("GetLandmarkRelativeForOrder: got error %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantText != "" && !strings.Contains(err.Error(), tc.wantText) {
+				t.Errorf("GetLandmarkRelativeForOrder: got error %q, want it to contain %q", err, tc.wantText)
+			}
 		})
 	}
+}
 
-	// finally test a non-error case
-	resp, err := ra.GetStandalone(ctx, &rapb.StandaloneRequest{MtcLogID: "3", MtcSerialNumber: 3, MtcSubtreeID: 3})
-	test.AssertNotError(t, err, "expected success")
-	test.AssertDeepEquals(t, resp.CertDER, []byte{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 29, 23, 19, 17, 13, 11, 7, 5, 3, 2})
+func TestGetStandaloneForOrder(t *testing.T) {
+	t.Parallel()
+
+	fc := clock.NewFake()
+	ra := &RegistrationAuthorityImpl{
+		clk: fc,
+		SA: &mockSAWithGetOrder{order: &corepb.Order{
+			RegistrationID:  1,
+			Status:          string(core.StatusValid),
+			Expires:         timestamppb.New(fc.Now().Add(24 * time.Hour)),
+			MtcLogID:        "44947.4.1.0.3",
+			MtcSerialNumber: 56,
+			MtcSubtreeID:    34,
+		}},
+		profiles: &validationProfiles{},
+	}
+	req := &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56}
+
+	errFakeMTCB := errors.New("fake error")
+	ra.mtcb = &fakeMTCBWithStandalone{standaloneErr: errFakeMTCB}
+	_, err := ra.GetStandaloneForOrder(context.Background(), req)
+	if !errors.Is(err, errFakeMTCB) {
+		t.Errorf("got error %v, want %v", err, errFakeMTCB)
+	}
+
+	ra.mtcb = &fakeMTCBWithStandalone{standalone: &mtcbpb.StandaloneResponse{CertDER: []byte{1, 2, 3}}}
+	resp, err := ra.GetStandaloneForOrder(context.Background(), req)
+	if err != nil {
+		t.Fatalf("GetStandaloneForOrder: %s", err)
+	}
+	test.AssertDeepEquals(t, resp.CertDER, []byte{1, 2, 3})
+
+	// TODO(#9170): Test the certificate property list once the RA forwards it
+	// from the MTCB.
+}
+
+func TestGetLandmarkRelativeForOrder(t *testing.T) {
+	t.Parallel()
+
+	fc := clock.NewFake()
+	ra := &RegistrationAuthorityImpl{
+		clk: fc,
+		SA: &mockSAWithGetOrder{order: &corepb.Order{
+			RegistrationID:  1,
+			Status:          string(core.StatusValid),
+			Expires:         timestamppb.New(fc.Now().Add(24 * time.Hour)),
+			MtcLogID:        "44947.4.1.0.3",
+			MtcSerialNumber: 56,
+			MtcSubtreeID:    34,
+		}},
+		mtcb:     &fakeMTCBWithStandalone{},
+		profiles: &validationProfiles{},
+	}
+
+	resp, err := ra.GetLandmarkRelativeForOrder(context.Background(), &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56})
+	if err != nil {
+		t.Fatalf("GetLandmarkRelativeForOrder: %s", err)
+	}
+	payload, ok := resp.Payload.(*rapb.LandmarkRelativeResponse_RetryAfter)
+	if !ok {
+		t.Fatalf("Payload = %T, want *rapb.LandmarkRelativeResponse_RetryAfter", resp.Payload)
+	}
+	if payload.RetryAfter.AsDuration() <= 0 {
+		t.Errorf("RetryAfter = %s, want a positive duration", payload.RetryAfter.AsDuration())
+	}
+
+	// TODO(#9170): Test returning an actual certificate and property list.
 }
