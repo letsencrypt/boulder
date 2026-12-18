@@ -6,6 +6,10 @@ on:
     paths:
       - 'features/features.go'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   check-features:
     runs-on: ubuntu-latest
@@ -43,32 +47,35 @@ jobs:
           NEW_FLAGS: ${{ steps.newflags.outputs.flagnames }}
         with:
           script: |
-            const { owner, repo, number: issue_number } = context.issue;
+            const { owner, repo, number: pull_number } = context.issue;
+            const pr = context.payload.pull_request;
 
             // No need to comment if the PR description already has a CPS review.
-            const reviewRegexp = /^CPS Compliance Review:/;
-            if (reviewRegexp.test(context.payload.pull_request.body)) {
+            const reviewRegexp = /^CPS Compliance Review:/m;
+            if (reviewRegexp.test(pr.body)) {
               return;
             }
 
             // No need to comment if this task has previously commented on this PR.
             const commentMarker = '<!-- cps_review_check -->';
-            const comments = await github.rest.issues.listComments({
+            const comments = await github.paginate(github.rest.pulls.listReviewComments, {
               owner,
               repo,
-              issue_number
+              pull_number
             });
-            if (comments.data.find(c => c.body.includes(commentMarker))) {
+            if (comments.some(c => c.body.includes(commentMarker))) {
               return;
             }
 
             // No existing review or comment found, post the comment.
-            const prAuthor = context.payload.pull_request.user.login;
             const flagNames = process.env.NEW_FLAGS;
-            const commentBody = `${commentMarker}\n@${prAuthor}, this PR adds one or more new feature flags: ${flagNames}. As such, this PR must be accompanied by a review of the Let's Encrypt CP/CPS to ensure that our behavior both before and after this flag is flipped is compliant with that document.\n\nPlease conduct such a review, then add your findings to the PR description in a paragraph beginning with "CPS Compliance Review:".`;
-            await github.rest.issues.createComment({
+            const commentBody = `${commentMarker}\n@${pr.user.login}, this PR adds one or more new feature flags: ${flagNames}. As such, this PR must be accompanied by a review of the Let's Encrypt CP/CPS to ensure that our behavior both before and after this flag is flipped is compliant with that document.\n\nPlease conduct such a review, add your findings to the PR description in a paragraph beginning with "CPS Compliance Review:", then resolve this conversation.`;
+            await github.rest.pulls.createReviewComment({
               owner,
               repo,
-              issue_number,
+              pull_number,
+              commit_id: pr.head.sha,
+              path: 'features/features.go',
+              subject_type: 'file',
               body: commentBody
             });
