@@ -65,10 +65,11 @@ type Config struct {
 		SequencingPeriod config.Duration `validate:"required"`
 
 		// SequencingTimeout controls when to give up on sequencing and error.
-		// This should be fairly generous, on the order of seconds.
+		// This should be fairly generous, on the order of seconds. Default: 8s.
 		SequencingTimeout config.Duration
 
-		// MaxPoolSize controls how many entries the MTCA can hold for the next sequencing run. Past this, MTCA errors.
+		// MaxPoolSize controls how many entries the MTCA can hold for the next sequencing run.
+		// Past this, MTCA errors. Default: 100.
 		MaxPoolSize int
 	}
 
