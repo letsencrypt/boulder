@@ -673,8 +673,10 @@ func (f *Frontier) appendHash(val tlog.Hash, level int) {
 // Tiles are written to a prefix determined by the tree size and root hash, so as
 // not to conflict with live-published tiles.
 //
+// It returns the S3 object keys of the tiles that were written.
+//
 // Errors if the tree is empty.
-func (f *Frontier) Stage(ctx context.Context, s3c simpleS3, prefix string) error {
+func (f *Frontier) Stage(ctx context.Context, s3c simpleS3, prefix string) ([]string, error) {
 	rootHash := f.RootHash()
 	return f.store(ctx, s3c,
 		fmt.Sprintf("pending/%s/%d-%s", prefix, f.TreeSize(),
@@ -685,7 +687,7 @@ func (f *Frontier) Stage(ctx context.Context, s3c simpleS3, prefix string) error
 //
 // Errors if the tree is empty.
 func (f *Frontier) Publish(ctx context.Context, s3c simpleS3, prefix string) error {
-	err := f.store(ctx, s3c, prefix)
+	_, err := f.store(ctx, s3c, prefix)
 	if err != nil {
 		return err
 	}
@@ -698,39 +700,51 @@ func (f *Frontier) Publish(ctx context.Context, s3c simpleS3, prefix string) err
 	return nil
 }
 
-// store stores all tiles to the given prefix.
-func (f *Frontier) store(ctx context.Context, s3c simpleS3, prefix string) error {
+// store stores all tiles to the given prefix, and returns the S3 object keys
+// of the tiles that were stored. Tiles with coords.W == 0 are never stored,
+// and contribute no keys.
+func (f *Frontier) store(ctx context.Context, s3c simpleS3, prefix string) ([]string, error) {
 	if f.treeSize == 0 {
-		return fmt.Errorf("an empty tree has nothing to write")
+		return nil, fmt.Errorf("an empty tree has nothing to write")
 	}
 
 	if f.dirtyLevel == lowestTilesLayer {
 		// Nothing's dirty!
+		return nil, nil
+	}
+
+	// keys collects the S3 object keys of the tiles stored below. writeTile
+	// returns "" for tiles with coords.W == 0, which are never stored.
+	var keys []string
+	storeTile := func(coords tlog.Tile, body []byte, compress bool) error {
+		key, err := writeTile(ctx, s3c, prefix, coords, body, compress)
+		if err != nil {
+			return err
+		}
+		if key != "" {
+			keys = append(keys, key)
+		}
 		return nil
 	}
 
 	for _, t := range f.fullEntryTiles {
-		err := writeTile(ctx, s3c, prefix, t.coords, t.data, true)
-		if err != nil {
-			return err
+		if err := storeTile(t.coords, t.data, true); err != nil {
+			return nil, err
 		}
 	}
 
-	err := writeTile(ctx, s3c, prefix, f.entryTile.coords, f.entryTile.data, true)
-	if err != nil {
-		return err
+	if err := storeTile(f.entryTile.coords, f.entryTile.data, true); err != nil {
+		return nil, err
 	}
 
 	for _, t := range f.fullPubkeyTiles {
-		err := writeTile(ctx, s3c, prefix, t.coords, t.data, true)
-		if err != nil {
-			return err
+		if err := storeTile(t.coords, t.data, true); err != nil {
+			return nil, err
 		}
 	}
 
-	err = writeTile(ctx, s3c, prefix, f.pubkeyTile.coords, f.pubkeyTile.data, true)
-	if err != nil {
-		return err
+	if err := storeTile(f.pubkeyTile.coords, f.pubkeyTile.data, true); err != nil {
+		return nil, err
 	}
 
 	dirtyHashTiles := append(f.fullHashesTiles, f.hashesTiles[:f.dirtyLevel+1]...)
@@ -740,18 +754,18 @@ func (f *Frontier) store(ctx context.Context, s3c simpleS3, prefix string) error
 		for i := range len(dt.data) {
 			body = append(body, dt.data[i][:]...)
 		}
-		err := writeTile(ctx, s3c, prefix, dt.coords, body, false)
-		if err != nil {
-			return err
+		if err := storeTile(dt.coords, body, false); err != nil {
+			return nil, err
 		}
 	}
 
-	return nil
+	return keys, nil
 }
 
-// writeTile writes a single tile (hash tile or entry tile).
+// writeTile writes a single tile (hash tile or entry tile) and returns the
+// S3 object key that was written.
 //
-// If coords.W is 0, returns nil without writing anything.
+// If coords.W is 0, nothing is written and the returned key is empty.
 //
 // If compress is true, compresses the data before storing.
 func writeTile(
@@ -761,10 +775,10 @@ func writeTile(
 	coords tlog.Tile,
 	body []byte,
 	compress bool,
-) error {
+) (string, error) {
 	if coords.W == 0 {
 		// Neither write nor read an empty tile. They do not exist in storage.
-		return nil
+		return "", nil
 	}
 
 	key := path.Join(prefix, tilePath(coords))
@@ -779,12 +793,12 @@ func writeTile(
 		gzipWriter := gzip.NewWriter(&buf)
 		_, err := gzipWriter.Write(body)
 		if err != nil {
-			return fmt.Errorf("gzipping for %s: %s", url, err)
+			return "", fmt.Errorf("gzipping for %s: %s", url, err)
 		}
 
 		err = gzipWriter.Close()
 		if err != nil {
-			return fmt.Errorf("closing gzipper for %s: %s", url, err)
+			return "", fmt.Errorf("closing gzipper for %s: %s", url, err)
 		}
 
 		body = buf.Bytes()
@@ -802,9 +816,9 @@ func writeTile(
 		Body:            bytes.NewReader(body),
 	})
 	if err != nil {
-		return fmt.Errorf("writing %s: %w", url, err)
+		return "", fmt.Errorf("writing %s: %w", url, err)
 	}
-	return nil
+	return key, nil
 }
 
 // tilePath returns a tile path like tile/0/x001/x234/067.p/23.

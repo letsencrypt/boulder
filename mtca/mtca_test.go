@@ -1376,15 +1376,16 @@ func TestPromoteRecovery(t *testing.T) {
 	}
 
 	faults := []struct {
-		name   string
-		inject func(m *mtca, db *fakeDB, fs *faultS3)
+		name        string
+		inject      func(m *mtca, db *fakeDB, fs *faultS3)
+		objectsLeak bool
 	}{
 		{"commit lands but returns an error", func(m *mtca, db *fakeDB, fs *faultS3) {
 			db.commitErr = errInjected
-		}},
+		}, true},
 		{"publishing tiles fails", func(m *mtca, db *fakeDB, fs *faultS3) {
 			fs.failPut = isLiveTile(m)
-		}},
+		}, true},
 		{"publishing tiles fails partway", func(m *mtca, db *fakeDB, fs *faultS3) {
 			liveTile := isLiveTile(m)
 			written := 0
@@ -1395,24 +1396,24 @@ func TestPromoteRecovery(t *testing.T) {
 				written++
 				return written > 1
 			}
-		}},
+		}, true},
 		{"storing the signature fails", func(m *mtca, db *fakeDB, fs *faultS3) {
 			db.addMTCASignatureErr = errInjected
-		}},
+		}, true},
 		{"storing the signature lands but returns an error", func(m *mtca, db *fakeDB, fs *faultS3) {
 			db.addMTCASignatureErr = errInjected
 			db.addMTCASignatureLands = true
-		}},
+		}, true},
 		{"writing the checkpoint fails", func(m *mtca, db *fakeDB, fs *faultS3) {
 			fs.failPut = isCheckpoint(m)
-		}},
+		}, true},
 		{"writing the checkpoint lands but returns an error", func(m *mtca, db *fakeDB, fs *faultS3) {
 			fs.failPut = isCheckpoint(m)
 			fs.land = true
-		}},
+		}, true},
 		{"inserting a subtree fails", func(m *mtca, db *fakeDB, fs *faultS3) {
 			db.insertSubtreeErr = errInjected
-		}},
+		}, false},
 	}
 
 	for _, fault := range faults {
@@ -1472,6 +1473,21 @@ func TestPromoteRecovery(t *testing.T) {
 					err = m.Preflight(t.Context())
 					if err != nil {
 						t.Fatalf("Preflight in a second mtca: %s", err)
+					}
+				}
+
+				if recovery == "next tick" {
+					stagedPrefix := stagedPrefixOf(m.logID.TilePrefix(), committed.TreeSize, committed.RootHash)
+					m.purgeWG.Wait()
+					got := countKeysForPrefix(fs3, stagedPrefix)
+					if fault.objectsLeak {
+						if got == 0 {
+							t.Errorf("staged tiles were purged after recovery, want them to leak: got 0")
+						}
+					} else {
+						if got != 0 {
+							t.Errorf("staged tiles remain after recovery: got %d, want 0", got)
+						}
 					}
 				}
 
@@ -1664,6 +1680,9 @@ func TestPromoteRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sequencing one entry: %s", err)
 		}
+		// The arrange funcs touch fs3.Objects directly, which the purge
+		// goroutine mutates.
+		m.purgeWG.Wait()
 		res := <-results
 		if res.err != nil {
 			t.Fatalf("Issue: %s", res.err)
@@ -1829,4 +1848,155 @@ func TestPromoteRefusals(t *testing.T) {
 			<-results
 		})
 	}
+}
+
+// countKeysForPrefix returns the number of objects in fs3 whose keys begin with prefix.
+func countKeysForPrefix(fs3 *bs3test.FakeS3, prefix string) int {
+	n := 0
+	for k := range fs3.Objects {
+		if strings.HasPrefix(k, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// stagedPrefixOf returns the S3 key prefix under which Frontier.Stage() stores
+// the tiles for a frontier at the given tree size and root hash.
+func stagedPrefixOf(tilePrefix string, treeSize int64, rootHash []byte) string {
+	return fmt.Sprintf("pending/%s/%d-%s/", tilePrefix, treeSize, hex.EncodeToString(rootHash))
+}
+
+// TestPurgePendingTiles checks that a successful sequence hands the staged
+// tiles it wrote under pending/ to the purge function at the end of promote(),
+// and that the purge deletes exactly those objects while leaving live tiles and
+// staged dirs for other frontier states alone.
+func TestPurgePendingTiles(t *testing.T) {
+	mtca, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setting up mtca: %s", err)
+	}
+	mirrorCosign(t, mtca)
+
+	mtca.pool.maxSize = 2
+	results := issueMany(t, mtca, 2)
+
+	// Add decoy objects that must survive the purge: staged dirs for older and
+	// newer tree sizes than the one this sequence produces.
+	wantSize := mtca.frontier.TreeSize() + 2
+	decoys := []string{
+		stagedPrefixOf(mtca.logID.TilePrefix(), wantSize-1, []byte("0123456789abcdef0123456789abcdef0123456789abcdef")) + "tile/entries/000.p/0",
+		stagedPrefixOf(mtca.logID.TilePrefix(), wantSize+1, []byte("fedcba9876543210fedcba9876543210fedcba98")) + "tile/entries/000.p/0",
+	}
+	for _, key := range decoys {
+		fs3.Objects[key] = bs3test.StoredObject{Data: []byte("decoy")}
+	}
+
+	err = mtca.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequencing: %s", err)
+	}
+
+	// Wait for the purge from promote() to finish before touching fs3.Objects,
+	// which the purge goroutine mutates.
+	mtca.purgeWG.Wait()
+
+	// Remember the staged prefix to check that exactly those keys were deleted.
+	rootHash := mtca.frontier.RootHash()
+	stagedPrefix := stagedPrefixOf(mtca.logID.TilePrefix(), mtca.frontier.TreeSize(), rootHash[:])
+
+	// The tree is at size 3 (InitLog seeded it with one null entry, and two
+	// entries were issued), so staging wrote exactly three tiles: an entry
+	// tile, a pubkey tile, and one level-0 hash tile.
+	const expectedStagedKeys = 3
+
+	got := collectResults(t, results, 2)
+
+	// The in-memory frontier, DB checkpoint, and stored tiles must agree after
+	// the purge, which shows it left the live tiles and checkpoint intact.
+	latest := verifyStores(t, mtca, fs3)
+	verifyCheckpoint(t, mtca, latest)
+	validateStoredEntries(t, fs3, mtca.logID.TilePrefix(), latest.TreeSize, got)
+	validateSerialMetadata(t, mtca, fs3, latest.TreeSize, got)
+
+	if latest.TreeSize != wantSize {
+		t.Fatalf("tree size after sequence: got %d, want %d", latest.TreeSize, wantSize)
+	}
+
+	// The staged dir for the current frontier state must be gone.
+	if countKeysForPrefix(fs3, stagedPrefix) != 0 {
+		t.Errorf("staged tiles remain after purge: got %d, want 0", countKeysForPrefix(fs3, stagedPrefix))
+	}
+
+	// Decoy objects must be untouched.
+	for _, key := range decoys {
+		if _, ok := fs3.Objects[key]; !ok {
+			t.Errorf("decoy object %q was purged", key)
+		}
+	}
+
+	// Metrics: one successful purge observation, and one count per staged object.
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "purge_pending", "result": "success"}, 1)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "purge_pending", "result": "failed"}, 0)
+	// The counter should have counted exactly this test's staged tiles.
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.purgePendingKeys, prometheus.Labels{"issuer": mtca.logID.CAID().String()}, float64(expectedStagedKeys))
+}
+
+// TestFailedSequenceLeavesPendingTiles checks that when a sequencing pass
+// fails, the staged tiles it wrote are left in storage (purge only runs after
+// a successful sequence), and the in-memory frontier reverts to the pre-pass
+// state.
+func TestFailedSequenceLeavesPendingTiles(t *testing.T) {
+	mtca, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setting up mtca: %s", err)
+	}
+	mirrorCosign(t, mtca)
+	fake := mtca.treedb.(*fakeDB)
+
+	oldTreeSize := mtca.frontier.TreeSize()
+	oldRootHash := mtca.frontier.RootHash()
+
+	mtca.pool.maxSize = 2
+	results := issueMany(t, mtca, 2)
+
+	// Fail writing the serial metadata, after the candidate tiles have been
+	// staged but before the frontier is updated.
+	fake.addSerialsErr = errors.New("db failure")
+	err = mtca.sequence(t.Context())
+	if err == nil || !strings.Contains(err.Error(), fake.addSerialsErr.Error()) {
+		t.Fatalf("sequencing with failing AddSerials: got %v, want error containing %q", err, fake.addSerialsErr)
+	}
+
+	// The waiting RPCs should get their responses.
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err == nil {
+			t.Errorf("Issue with failing AddSerials: got serial %016x, want error", res.MtcSerialNumber)
+		}
+	}
+
+	// The in-memory frontier must be unchanged, still matching the DB.
+	verifyStores(t, mtca, fs3)
+	if mtca.frontier.TreeSize() != oldTreeSize {
+		t.Errorf("frontier TreeSize after failed sequence: got %d, want %d", mtca.frontier.TreeSize(), oldTreeSize)
+	}
+	currentRootHash := mtca.frontier.RootHash()
+	if !bytes.Equal(currentRootHash[:], oldRootHash[:]) {
+		t.Error("frontier RootHash changed after failed sequence")
+	}
+
+	// The staged tiles written by the failed pass must still be in storage:
+	// purge only runs after a successful sequence, so they are left in place.
+	// They're identified by the inserted (but unsigned) new checkpoint.
+	newCP := fake.checkpoints[len(fake.checkpoints)-1]
+	stagedPrefix := stagedPrefixOf(mtca.logID.TilePrefix(), newCP.TreeSize, newCP.RootHash)
+	if countKeysForPrefix(fs3, stagedPrefix) == 0 {
+		t.Fatal("staged tiles for the failed pass were never written or were purged")
+	}
+
+	// No purge should have run.
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "purge_pending", "result": "success"}, 0)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.tileStoreDurations, prometheus.Labels{"operation": "purge_pending", "result": "failed"}, 0)
+	test.AssertMetricWithLabelsEquals(t, mtca.metrics.purgePendingKeys, prometheus.Labels{}, 0)
 }
