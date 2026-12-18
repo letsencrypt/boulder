@@ -17,8 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/jmhodges/clock"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -42,6 +44,15 @@ import (
 // maximum pool size, and upper bound for associated metric buckets
 const maxPoolSize int = 100
 
+// maxDeleteKeys is the maximum number of keys the S3 DeleteObjects API accepts
+// in a single request.
+const maxDeleteKeys int = 1000
+
+// purgeTimeout is the context timeout applied to each background purge of
+// pending tiles. Purges are best-effort, so a timeout abandons any remaining
+// deletions.
+const purgeTimeout = 12 * time.Second
+
 var ErrIssuanceLogAlreadyInitialized = errors.New("issuance log already initialized")
 var ErrCheckpointNotReady = errors.New("not ready - no mirror signature")
 var ErrCheckpointChanged = errors.New("served checkpoint is not the one this MTCA last wrote")
@@ -58,6 +69,7 @@ type mtcaMetrics struct {
 	signatureErrors         prometheus.Counter
 	tileStoreDurations      *prometheus.HistogramVec
 	treeSize                prometheus.Gauge
+	purgePendingKeys        prometheus.Counter
 }
 
 func roundedExponentialBucketsRange(min, max float64, count, decimals int) []float64 {
@@ -113,6 +125,10 @@ func newMTCAMetrics(register prometheus.Registerer) *mtcaMetrics {
 		Name: "mtca_tree_size",
 		Help: "Current merkle tree size",
 	})
+	purgePendingKeys := promauto.With(register).NewCounter(prometheus.CounterOpts{
+		Name: "mtca_purge_pending_keys_total",
+		Help: "Total count of keys of pending tiles submitted for deletion",
+	})
 
 	return &mtcaMetrics{
 		issueAttempts,
@@ -124,6 +140,7 @@ func newMTCAMetrics(register prometheus.Registerer) *mtcaMetrics {
 		signatureErrors,
 		tileStoreDurations,
 		treeSize,
+		purgePendingKeys,
 	}
 }
 
@@ -205,6 +222,11 @@ type mtca struct {
 
 	sequencingPeriod time.Duration
 
+	// purgeWG tracks in-flight purgePendingTiles goroutines, one started per
+	// successful promotion. Callers can Wait on it to ensure the last purge
+	// finishes.
+	purgeWG sync.WaitGroup
+
 	// TODO: decide whether we want to route this through the SA or an SA-like object,
 	// or keep a direct DB connection from the MTCA.
 	treedb  checkpointDB
@@ -228,6 +250,7 @@ type checkpointDB interface {
 type simpleS3 interface {
 	PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+	DeleteObjects(ctx context.Context, params *s3.DeleteObjectsInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error)
 	Bucket() string
 }
 
@@ -242,7 +265,7 @@ func (m *mtca) InitLog(ctx context.Context) error {
 	}
 
 	// Check that we can write to the pending area.
-	err = candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
+	_, err = candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
 	if err != nil {
 		return fmt.Errorf("staging candidate tiles: %s", err)
 	}
@@ -308,7 +331,7 @@ func (m *mtca) InitLog(ctx context.Context) error {
 // checkpoint signed note. If there is a pending update, it promotes the tiles
 // to the live area and signs a fresh checkpoint if necessary.
 func (m *mtca) Preflight(ctx context.Context) error {
-	return m.promote(ctx)
+	return m.promote(ctx, nil)
 }
 
 type pool struct {
@@ -483,6 +506,9 @@ func (m *mtca) Loop(ctx context.Context) {
 					fmt.Errorf("Sequence pool not empty after context canceled"),
 					slog.Int("poolsize", poolSize))
 			}
+			// Wait for any in-flight purges. They are detached from ctx, so
+			// each runs to completion or until purgeTimeout.
+			m.purgeWG.Wait()
 			return
 		}
 	}
@@ -529,9 +555,14 @@ func (m *mtca) sequenceWithMetrics(ctx context.Context, since time.Time) error {
 // Each entry in the pool will get a notification on its channel: either the index at which
 // it was sequenced, or an indication of error during sequencing.
 func (m *mtca) sequence(ctx context.Context) error {
-	// Try recovering from a failed promote() from a previous tick or crashed process.
-	// No-op if there is nothing staged.
-	err := m.promote(ctx)
+	// Try recovering from a failed promote() from a previous tick or crashed
+	// process. The keys of any previously staged tiles are not carried by the
+	// mtca, so pass nil - this promote() does not purge them, and they are left
+	// in place.
+	//
+	// TODO(#9050): have WithPendingEntries() return the list of tiles it read
+	// from the pending area to make purge possible during crash recovery.
+	err := m.promote(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("promoting previously staged tree state: %s", err)
 	}
@@ -639,8 +670,9 @@ func (m *mtca) sequence(ctx context.Context) error {
 	}
 
 	observationStart := m.clk.Now()
-	// Store tiles in the pending area.
-	err = candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
+	// Store the tiles in the pending area, returning the object keys so that
+	// the final promote() can hand them to a purge.
+	keys, err := candidate.Stage(ctx, m.s3c, m.logID.TilePrefix())
 	if err != nil {
 		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "stage_candidate", "result": "failed"}).Observe(m.clk.Since(observationStart).Seconds())
 		return fmt.Errorf("staging candidate tiles: %s", err)
@@ -701,7 +733,10 @@ func (m *mtca) sequence(ctx context.Context) error {
 	}
 	m.metrics.sequenceTxDuration.With(prometheus.Labels{"result": "success"}).Observe(m.clk.Since(txStart).Seconds())
 
-	err = m.promote(ctx)
+	// Hand the staged tile keys to promote(), which purges them once it has
+	// finished promoting. If sequence() fails before this point, the list of
+	// keys is lost and the staged tiles are orphaned in the pending area.
+	err = m.promote(ctx, keys)
 	if err != nil {
 		// Note: we don't retry here since we'll retry at the beginning of the
 		// next tick before doing any other work.
@@ -787,8 +822,12 @@ func (m *mtca) sequence(ctx context.Context) error {
 // promote copies staged tree state to a live one, signs it, and writes the
 // signature to both the database and the tile storage, in that order.
 //
+// keys is the S3 object keys of the tiles that Stage() wrote to the pending
+// area. Upon successful promotion they are handed to a background purge so the
+// next sequencing tick isn't blocked on S3.
+//
 // If the latest checkpoint is already live, signed, and valid, this is a no-op.
-func (m *mtca) promote(ctx context.Context) error {
+func (m *mtca) promote(ctx context.Context, keys []string) error {
 	latestFromTiles, checkpointETag, err := m.readCheckpoint(ctx)
 	if err != nil {
 		return err
@@ -900,7 +939,79 @@ func (m *mtca) promote(ctx context.Context) error {
 
 	m.frontier = candidate
 	m.metrics.treeSize.Set(float64(m.frontier.TreeSize()))
+
+	// Best-effort background purge. A purge error is logged, but does not fail
+	// the promotion.
+	m.purgePendingTilesAsync(ctx, keys)
 	return nil
+}
+
+// purgePendingTiles deletes the given S3 object keys, which are the tiles that
+// Stage() wrote to the pending area. It runs after a successful promotion.
+func (m *mtca) purgePendingTiles(ctx context.Context, keys []string) (err error) {
+	start := m.clk.Now()
+	defer func() {
+		result := "success"
+		if err != nil {
+			result = "failed"
+		}
+		m.metrics.tileStoreDurations.With(prometheus.Labels{"operation": "purge_pending", "result": result}).Observe(m.clk.Since(start).Seconds())
+	}()
+
+	bucket := m.s3c.Bucket()
+
+	// Delete the keys in batches of maxDeleteKeys.
+	for len(keys) > 0 {
+		n := min(len(keys), maxDeleteKeys)
+		batch := keys[:n]
+		keys = keys[n:]
+
+		// Count the keys submitted for deletion, even if this call fails.
+		m.metrics.purgePendingKeys.Add(float64(len(batch)))
+
+		identifiers := make([]types.ObjectIdentifier, 0, len(batch))
+		for _, key := range batch {
+			identifiers = append(identifiers, types.ObjectIdentifier{Key: &key})
+		}
+
+		out, err := m.s3c.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &bucket,
+			Delete: &types.Delete{
+				Objects: identifiers,
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("deleting pending tiles: %w", err)
+		}
+		// DeleteObjects succeeds as a whole even when individual keys fail;
+		// those are reported in out.Errors.
+		if len(out.Errors) > 0 {
+			e := out.Errors[0]
+			return fmt.Errorf("deleting pending tiles: %d of %d keys failed, first %q: %s: %s",
+				len(out.Errors), len(batch), aws.ToString(e.Key), aws.ToString(e.Code), aws.ToString(e.Message))
+		}
+	}
+
+	return nil
+}
+
+// purgePendingTilesAsync starts purgePendingTiles on a background goroutine,
+// with its own context timeout, so that a slow purge doesn't block the next
+// sequencing tick. Each in-flight purge is tracked on purgeWG, so that callers
+// can wait for it to finish. It does nothing if there are no keys to purge.
+func (m *mtca) purgePendingTilesAsync(ctx context.Context, keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	// Detach from ctx so that shutdown waits for the purge to finish rather
+	// than aborting it and leaking the staged tiles.
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), purgeTimeout)
+	m.purgeWG.Go(func() {
+		defer cancel()
+		if err := m.purgePendingTiles(pctx, keys); err != nil {
+			m.log.Error(ctx, "Pending tiles purge failed", err)
+		}
+	})
 }
 
 // signCheckpoint signs c and returns:

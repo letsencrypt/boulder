@@ -14,6 +14,7 @@ import (
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
@@ -94,6 +95,31 @@ func (f *FakeS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFn
 		ContentEncoding: o.ContentEncoding,
 		ETag:            etag,
 	}, nil
+}
+
+// DeleteObjects removes the named objects from storage. Missing keys are
+// treated as already deleted, matching real S3.
+func (f *FakeS3) DeleteObjects(ctx context.Context, params *s3.DeleteObjectsInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// Real S3 rejects the whole request as MalformedXML, so validate before
+	// deleting anything.
+	if params.Delete == nil {
+		return nil, errors.New("DeleteObjects: Delete is nil")
+	}
+	for _, ident := range params.Delete.Objects {
+		if ident.Key == nil {
+			return nil, errors.New("DeleteObjects: object identifier has nil Key")
+		}
+	}
+
+	var deleted []types.DeletedObject
+	for _, ident := range params.Delete.Objects {
+		delete(f.Objects, *ident.Key)
+		deleted = append(deleted, types.DeletedObject{Key: ident.Key})
+	}
+	return &s3.DeleteObjectsOutput{Deleted: deleted}, nil
 }
 
 // Bucket returns a fixed bucket name, "fakebucket".

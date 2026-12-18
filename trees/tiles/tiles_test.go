@@ -547,12 +547,12 @@ func TestWriteTileOverwrites(t *testing.T) {
 	coords := tlog.Tile{L: 0, N: 0, W: 1}
 	body := bytes.Repeat([]byte{'h'}, tlog.HashSize)
 
-	err := writeTile(t.Context(), fs3, "", coords, body, false)
+	_, err := writeTile(t.Context(), fs3, "", coords, body, false)
 	if err != nil {
 		t.Fatalf("first writeTile: %s", err)
 	}
 
-	err = writeTile(t.Context(), fs3, "", coords, body, false)
+	_, err = writeTile(t.Context(), fs3, "", coords, body, false)
 	if err != nil {
 		t.Errorf("second writeTile: %s", err)
 	}
@@ -777,7 +777,7 @@ func stageCandidate(t *testing.T, base *Frontier, fs3 *bs3test.FakeS3, n int, of
 			t.Fatalf("AppendEntry(%d): %s", i, err)
 		}
 	}
-	err := candidate.Stage(t.Context(), fs3, prefix)
+	_, err := candidate.Stage(t.Context(), fs3, prefix)
 	if err != nil {
 		t.Fatalf("staging candidate of size %d: %s", n, err)
 	}
