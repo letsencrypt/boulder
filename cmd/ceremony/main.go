@@ -393,6 +393,9 @@ type keyConfig struct {
 	Outputs      struct {
 		PublicKeyPath    string `yaml:"public-key-path"`
 		PKCS11ConfigPath string `yaml:"pkcs11-config-path"`
+		// LunaAttestationPath is optional, and only works with a Thales
+		// Luna HSM.
+		LunaAttestationPath string `yaml:"luna-attestation-path"`
 	} `yaml:"outputs"`
 }
 
@@ -412,6 +415,15 @@ func (kc keyConfig) validate() error {
 	err = checkOutputFile(kc.Outputs.PublicKeyPath, "public-key-path")
 	if err != nil {
 		return err
+	}
+	if kc.Outputs.LunaAttestationPath != "" {
+		err = checkOutputFile(kc.Outputs.LunaAttestationPath, "luna-attestation-path")
+		if err != nil {
+			return err
+		}
+		if kc.Key.Type == "mldsa" {
+			return errors.New("outputs.luna-attestation-path is not supported for key.type = mldsa")
+		}
 	}
 
 	return nil
@@ -850,8 +862,22 @@ func keyCeremony(configBytes []byte) error {
 		return fmt.Errorf("failed to setup session and PKCS#11 context for slot %d: %s", config.PKCS11.StoreSlot, err)
 	}
 	log.Printf("Opened PKCS#11 session for slot %d\n", config.PKCS11.StoreSlot)
-	if _, err = generateKey(session, config.PKCS11.StoreLabel, config.Outputs.PublicKeyPath, config.Key); err != nil {
+	keyInfo, err := generateKey(session, config.PKCS11.StoreLabel, config.Outputs.PublicKeyPath, config.Key)
+	if err != nil {
 		return err
+	}
+
+	if config.Outputs.LunaAttestationPath != "" {
+		log.Println("Retrieving key attestation")
+		bundle, err := lunaAttestationBundle(session, config.PKCS11.Module, config.PKCS11.StoreSlot, keyInfo.key, keyInfo.id)
+		if err != nil {
+			return fmt.Errorf("failed to retrieve key attestation: %w", err)
+		}
+		err = writeFile(config.Outputs.LunaAttestationPath, bundle)
+		if err != nil {
+			return fmt.Errorf("failed to write key attestation to %q: %w", config.Outputs.LunaAttestationPath, err)
+		}
+		log.Printf("Key attestation written to %q\n", config.Outputs.LunaAttestationPath)
 	}
 
 	if config.Outputs.PKCS11ConfigPath != "" {

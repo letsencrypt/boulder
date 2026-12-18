@@ -279,6 +279,7 @@ This config generates a CSR signed by a key in the HSM, identified by the object
     | --- | --- |
     | `public-key-path` | Path to store generated PEM public key. |
     | `pkcs11-config-path` | Optional. Path to store a JSON PKCS#11 config file for the generated key. |
+    | `luna-attestation-path` | Optional. Path to store the HSM's attestation of the generated key, which Thales calls a Public Key Confirmation. It is the DER PKCS#7 bundle of certificates that `cmu getpkc` produces, and is not verified. Only works with a Thales Luna HSM, and only for `rsa` and `ecdsa` keys. |
 
 Example:
 

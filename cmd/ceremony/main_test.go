@@ -1047,8 +1047,9 @@ func TestKeyConfigValidate(t *testing.T) {
 					RSAModLength: 2048,
 				},
 				Outputs: struct {
-					PublicKeyPath    string `yaml:"public-key-path"`
-					PKCS11ConfigPath string `yaml:"pkcs11-config-path"`
+					PublicKeyPath       string `yaml:"public-key-path"`
+					PKCS11ConfigPath    string `yaml:"pkcs11-config-path"`
+					LunaAttestationPath string `yaml:"luna-attestation-path"`
 				}{
 					PublicKeyPath:    "path",
 					PKCS11ConfigPath: "path.json",
@@ -1067,8 +1068,9 @@ func TestKeyConfigValidate(t *testing.T) {
 					MLDSAParameterSet: "ML-DSA-44",
 				},
 				Outputs: struct {
-					PublicKeyPath    string `yaml:"public-key-path"`
-					PKCS11ConfigPath string `yaml:"pkcs11-config-path"`
+					PublicKeyPath       string `yaml:"public-key-path"`
+					PKCS11ConfigPath    string `yaml:"pkcs11-config-path"`
+					LunaAttestationPath string `yaml:"luna-attestation-path"`
 				}{
 					PublicKeyPath: "path",
 				},
