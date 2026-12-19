@@ -2,6 +2,7 @@ package reloid
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 )
 
@@ -163,6 +164,39 @@ func TestPEN(t *testing.T) {
 			}
 			if fromBytes.PEN() != tc.expectPEN {
 				t.Errorf("FromBytes(%x).PEN() = %d, want %d", fromString.Bytes(), fromBytes.PEN(), tc.expectPEN)
+			}
+		})
+	}
+}
+
+func TestComponents(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		oid    string
+		expect [][]byte
+	}{
+		{oid: "0", expect: [][]byte{{0x00}}},
+		{oid: "85.2", expect: [][]byte{{0x55}, {0x02}}},
+		{oid: "32473.9", expect: [][]byte{{0x81, 0xfd, 0x59}, {0x09}}},
+		{oid: "0.128.0.268435456", expect: [][]byte{{0x00}, {0x81, 0x00}, {0x00}, {0x81, 0x80, 0x80, 0x80, 0x00}}},
+	} {
+		t.Run(tc.oid, func(t *testing.T) {
+			t.Parallel()
+
+			oid, err := FromString(tc.oid)
+			if err != nil {
+				t.Fatalf("FromString(%q): %s", tc.oid, err)
+			}
+			got := oid.Components()
+			if !slices.EqualFunc(got, tc.expect, bytes.Equal) {
+				t.Errorf("Components() = %x, want %x", got, tc.expect)
+			}
+
+			// Changing a returned component must not change the OID.
+			got[0][0] ^= 0x7f
+			if !slices.EqualFunc(oid.Components(), tc.expect, bytes.Equal) {
+				t.Errorf("Components() after changing an earlier result = %x, want %x", oid.Components(), tc.expect)
 			}
 		})
 	}
