@@ -2673,7 +2673,7 @@ func (ra *RegistrationAuthorityImpl) GetStandaloneForOrder(ctx context.Context, 
 
 	return &rapb.MTCResponse{
 		CertDER:      mtcbResp.CertDER,
-		CertPropList: []byte{0, 0}, // TODO(#9170): fill this out.
+		CertPropList: mtcbResp.CertPropList,
 	}, nil
 }
 
@@ -2711,11 +2711,36 @@ func (ra *RegistrationAuthorityImpl) GetLandmarkRelativeForOrder(ctx context.Con
 		return nil, berrors.MalformedError("Mismatch between requested and stored MTC serial")
 	}
 
-	// For now, landmark-relative certs are *never* ready.
-	// TODO(#9170): Hook this up to mtcb.LandmarkReady and mtcb.GetLandmarkRelative.
+	ready, err := ra.mtcb.LandmarkReady(ctx, &mtcbpb.LandmarkReadyRequest{
+		MtcLogID:        order.MtcLogID,
+		MtcSerialNumber: order.MtcSerialNumber,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if !ready.Ready {
+		return &rapb.LandmarkRelativeResponse{
+			Payload: &rapb.LandmarkRelativeResponse_RetryAfter{
+				RetryAfter: ready.RetryAfter,
+			},
+		}, nil
+	}
+
+	mtcbResp, err := ra.mtcb.GetLandmarkRelative(ctx, &mtcbpb.LandmarkRelativeRequest{
+		MtcLogID:        order.MtcLogID,
+		MtcSerialNumber: order.MtcSerialNumber,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	return &rapb.LandmarkRelativeResponse{
-		Payload: &rapb.LandmarkRelativeResponse_RetryAfter{
-			RetryAfter: durationpb.New(24 * time.Hour),
+		Payload: &rapb.LandmarkRelativeResponse_MtcResponse{
+			MtcResponse: &rapb.MTCResponse{
+				CertDER:      mtcbResp.CertDER,
+				CertPropList: mtcbResp.CertPropList,
+			},
 		},
 	}, nil
 }

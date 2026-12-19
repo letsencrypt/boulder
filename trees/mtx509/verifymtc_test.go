@@ -429,3 +429,120 @@ func TestStandaloneOversizeSerial(t *testing.T) {
 		t.Errorf("Standalone: got %q, want it to contain %q", err, "not representable as a uint64")
 	}
 }
+
+func TestLandmarkRelative(t *testing.T) {
+	t.Parallel()
+
+	mtca := newMTCA(t)
+	mismatchedSubjectIssuer := newIssuer(t, nil)
+
+	// newBasicInputs proves entry 3 against the subtree [0, 6), which we treat
+	// as a trusted landmark subtree.
+	basic := newBasicInputs(t, mtca)
+	mtcleMarshaled, err := basic.mtcle.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal: %s", err)
+	}
+	trustedHash, err := subtree.HashFromProof(tlog.RecordHash(mtcleMarshaled), basic.proof.InclusionProof, 3, 0, 6)
+	if err != nil {
+		t.Fatalf("HashFromProof: %s", err)
+	}
+
+	testCases := []struct {
+		name    string
+		modify  func(s *certInputs)
+		issuer  *x509.Certificate
+		trusted subtree.Subtree
+		// wantErr is a substring of the expected error, or empty for success.
+		wantErr string
+	}{
+		{
+			name: "valid",
+			modify: func(s *certInputs) {
+				s.proof.Signatures = nil
+			},
+			issuer:  mtca.cert,
+			trusted: subtree.Subtree{Start: 0, End: 6},
+		},
+		{
+			name:    "valid with a cosignature",
+			modify:  func(*certInputs) {},
+			issuer:  mtca.cert,
+			trusted: subtree.Subtree{Start: 0, End: 6},
+		},
+		{
+			name: "issuer subject does not match",
+			modify: func(s *certInputs) {
+				s.proof.Signatures = nil
+			},
+			issuer:  mismatchedSubjectIssuer,
+			trusted: subtree.Subtree{Start: 0, End: 6},
+			wantErr: "does not match issuer's subject",
+		},
+		{
+			name: "subtree is not the trusted one",
+			modify: func(s *certInputs) {
+				s.proof.Signatures = nil
+			},
+			issuer:  mtca.cert,
+			trusted: subtree.Subtree{Start: 0, End: 8},
+			wantErr: "want trusted subtree [0, 8)",
+		},
+		{
+			name: "serial for a different entry",
+			modify: func(s *certInputs) {
+				s.proof.Signatures = nil
+				s.serial = mtcSerial(5, 2)
+			},
+			issuer:  mtca.cert,
+			trusted: subtree.Subtree{Start: 0, End: 6},
+			wantErr: "want trusted subtree hash",
+		},
+		{
+			name: "tampered inclusion proof",
+			modify: func(s *certInputs) {
+				s.proof.Signatures = nil
+				s.proof.InclusionProof[0][0] ^= 1
+			},
+			issuer:  mtca.cert,
+			trusted: subtree.Subtree{Start: 0, End: 6},
+			wantErr: "want trusted subtree hash",
+		},
+		{
+			name: "truncated inclusion proof",
+			modify: func(s *certInputs) {
+				s.proof.Signatures = nil
+				s.proof.InclusionProof = s.proof.InclusionProof[:len(s.proof.InclusionProof)-1]
+			},
+			issuer:  mtca.cert,
+			trusted: subtree.Subtree{Start: 0, End: 6},
+			wantErr: "evaluating subtree inclusion proof",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inputs := newBasicInputs(t, mtca)
+			// Each call to newBasicInputs makes a new entry, so reuse the one
+			// that trustedHash was computed from.
+			inputs.mtcle = basic.mtcle
+			inputs.spki = basic.spki
+			tc.modify(inputs)
+			certDER := mkStandalone(t, inputs)
+
+			err := VerifyLandmarkRelative(certDER, tc.issuer, tc.trusted, trustedHash)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("VerifyLandmarkRelative: %s", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("VerifyLandmarkRelative: got nil error, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("VerifyLandmarkRelative: got %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}

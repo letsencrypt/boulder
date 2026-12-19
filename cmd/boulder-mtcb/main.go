@@ -11,6 +11,7 @@ import (
 	"github.com/letsencrypt/boulder/blog"
 	"github.com/letsencrypt/boulder/bs3"
 	"github.com/letsencrypt/boulder/cmd"
+	"github.com/letsencrypt/boulder/config"
 	bgrpc "github.com/letsencrypt/boulder/grpc"
 	"github.com/letsencrypt/boulder/issuance"
 	"github.com/letsencrypt/boulder/mtcb"
@@ -41,6 +42,14 @@ type IssuerConfig struct {
 	DB       cmd.DBConfig `validate:"required"`
 	S3       bs3.Config   `validate:"required"`
 	CertFile string       `validate:"required"`
+
+	// MaxValidityPeriod is the longest MaxValidityPeriod among the CertProfiles
+	// of this issuer's MTCA. As in the MTCA, it sets how far apart the issuer's
+	// landmarks are, per the CQRP, Section 2.6.2. The MTCB uses that to
+	// estimate when a landmark-relative certificate will become available. If
+	// it is not set, the MTCB does not serve landmark-relative certificates for
+	// this issuer.
+	MaxValidityPeriod config.Duration `validate:"-"`
 }
 
 func main() {
@@ -104,6 +113,7 @@ func main() {
 			Cert:        issuer,
 			DBConn:      treedb.New(dbMap),
 			TileStorage: s3c,
+			MaxValidity: conf.MaxValidityPeriod.Duration,
 		})
 	}
 

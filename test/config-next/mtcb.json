@@ -32,7 +32,8 @@
 					"awsConfigFile": "test/config-next/mtca-s3-config.ini",
 					"awsCredsFile": "test/secrets/mtca-s3-creds.ini"
 				},
-				"certFile": "test/certs/webpki/mtca-1.cert.pem"
+				"certFile": "test/certs/webpki/mtca-1.cert.pem",
+				"maxValidityPeriod": "160h"
 			},
 			{
 				"db": {
@@ -45,7 +46,8 @@
 					"awsConfigFile": "test/config-next/mtca-s3-config.ini",
 					"awsCredsFile": "test/secrets/mtca-s3-creds.ini"
 				},
-				"certFile": "test/certs/webpki/mtca-2.cert.pem"
+				"certFile": "test/certs/webpki/mtca-2.cert.pem",
+				"maxValidityPeriod": "1000h"
 			}
 		]
 	},

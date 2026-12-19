@@ -91,21 +91,6 @@ CREATE TABLE `subtrees` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
 
-CREATE TABLE `landmarks` (
-    `id` bigint(20) NOT NULL AUTO_INCREMENT,
-    -- ASCII-format OID relative to 1.3.6.1.4.1
-    `mtcLogID` varchar(255) NOT NULL,
-    -- Each newly added landmark must have a strictly larger landmarkNumber
-    -- than the previous one. We'll enforce this at the application level,
-    -- not the database level.
-    `landmarkNumber` bigint(20) unsigned NOT NULL,
-    `treeSize` bigint(20) unsigned NOT NULL,
-    `created` datetime DEFAULT current_timestamp(),
-    PRIMARY KEY (`id`),
-    KEY `mtcLogID_landmarkNumber` (`mtcLogID`, `landmarkNumber`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
-
-
 CREATE TABLE `serialMetadata` (
     -- ASCII-format OID relative to 1.3.6.1.4.1
     `mtcLogID` varchar(255) NOT NULL,

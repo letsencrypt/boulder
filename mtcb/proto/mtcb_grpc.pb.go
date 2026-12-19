@@ -21,6 +21,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	MTCB_StandaloneReady_FullMethodName     = "/mtcb.MTCB/StandaloneReady"
 	MTCB_GetStandalone_FullMethodName       = "/mtcb.MTCB/GetStandalone"
+	MTCB_LandmarkReady_FullMethodName       = "/mtcb.MTCB/LandmarkReady"
 	MTCB_GetLandmarkRelative_FullMethodName = "/mtcb.MTCB/GetLandmarkRelative"
 	MTCB_GetMetadata_FullMethodName         = "/mtcb.MTCB/GetMetadata"
 )
@@ -36,6 +37,10 @@ type MTCBClient interface {
 	StandaloneReady(ctx context.Context, in *StandaloneReadyRequest, opts ...grpc.CallOption) (*StandaloneReadyResponse, error)
 	// GetStandalone returns a standalone certificate.
 	GetStandalone(ctx context.Context, in *StandaloneRequest, opts ...grpc.CallOption) (*StandaloneResponse, error)
+	// LandmarkReady returns whether a landmark includes a given
+	// TBSCertificateLogEntry, so that a landmark-relative certificate can be
+	// built. If not, it estimates how long it will be until one does.
+	LandmarkReady(ctx context.Context, in *LandmarkReadyRequest, opts ...grpc.CallOption) (*LandmarkReadyResponse, error)
 	// GetLandmarkRelative returns a landmark-relative certificate.
 	GetLandmarkRelative(ctx context.Context, in *LandmarkRelativeRequest, opts ...grpc.CallOption) (*LandmarkRelativeResponse, error)
 	// GetMetadata returns metadata about a given certificate.
@@ -64,6 +69,16 @@ func (c *mTCBClient) GetStandalone(ctx context.Context, in *StandaloneRequest, o
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(StandaloneResponse)
 	err := c.cc.Invoke(ctx, MTCB_GetStandalone_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mTCBClient) LandmarkReady(ctx context.Context, in *LandmarkReadyRequest, opts ...grpc.CallOption) (*LandmarkReadyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LandmarkReadyResponse)
+	err := c.cc.Invoke(ctx, MTCB_LandmarkReady_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +116,10 @@ type MTCBServer interface {
 	StandaloneReady(context.Context, *StandaloneReadyRequest) (*StandaloneReadyResponse, error)
 	// GetStandalone returns a standalone certificate.
 	GetStandalone(context.Context, *StandaloneRequest) (*StandaloneResponse, error)
+	// LandmarkReady returns whether a landmark includes a given
+	// TBSCertificateLogEntry, so that a landmark-relative certificate can be
+	// built. If not, it estimates how long it will be until one does.
+	LandmarkReady(context.Context, *LandmarkReadyRequest) (*LandmarkReadyResponse, error)
 	// GetLandmarkRelative returns a landmark-relative certificate.
 	GetLandmarkRelative(context.Context, *LandmarkRelativeRequest) (*LandmarkRelativeResponse, error)
 	// GetMetadata returns metadata about a given certificate.
@@ -120,6 +139,9 @@ func (UnimplementedMTCBServer) StandaloneReady(context.Context, *StandaloneReady
 }
 func (UnimplementedMTCBServer) GetStandalone(context.Context, *StandaloneRequest) (*StandaloneResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetStandalone not implemented")
+}
+func (UnimplementedMTCBServer) LandmarkReady(context.Context, *LandmarkReadyRequest) (*LandmarkReadyResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method LandmarkReady not implemented")
 }
 func (UnimplementedMTCBServer) GetLandmarkRelative(context.Context, *LandmarkRelativeRequest) (*LandmarkRelativeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetLandmarkRelative not implemented")
@@ -184,6 +206,24 @@ func _MTCB_GetStandalone_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MTCB_LandmarkReady_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LandmarkReadyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MTCBServer).LandmarkReady(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MTCB_LandmarkReady_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MTCBServer).LandmarkReady(ctx, req.(*LandmarkReadyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MTCB_GetLandmarkRelative_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(LandmarkRelativeRequest)
 	if err := dec(in); err != nil {
@@ -234,6 +274,10 @@ var MTCB_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetStandalone",
 			Handler:    _MTCB_GetStandalone_Handler,
+		},
+		{
+			MethodName: "LandmarkReady",
+			Handler:    _MTCB_LandmarkReady_Handler,
 		},
 		{
 			MethodName: "GetLandmarkRelative",

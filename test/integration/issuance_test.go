@@ -4,6 +4,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/mldsa"
@@ -23,13 +24,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/eggsampler/acme/v3"
+	"golang.org/x/mod/sumdb/tlog"
 
 	"github.com/letsencrypt/boulder/core"
+	"github.com/letsencrypt/boulder/mtcb"
 	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
+	"github.com/letsencrypt/boulder/trees/landmark"
+	"github.com/letsencrypt/boulder/trees/mtx509"
+	"github.com/letsencrypt/boulder/trees/proof"
+	"github.com/letsencrypt/boulder/trees/subtree"
+	"github.com/letsencrypt/boulder/trees/tiles"
 )
 
 // TestCommonNameInCSR ensures that CSRs which have a CN set result in certs
@@ -252,24 +261,183 @@ func TestIssuanceMTC(t *testing.T) {
 		t.Errorf("standalone certificate response does not contain the issued certificate after the properties: %q", body)
 	}
 
+	// The mtc profile issues from mtca-2, whose log is served from btiles2.
+	serial := ir.certs[0].SerialNumber
+	if !serial.IsUint64() {
+		t.Fatalf("certificate serial number %s is not an unsigned 64-bit integer", serial)
+	}
+	logNumber, entryIndex, err := core.DecodeMTCSerial(serial.Uint64())
+	if err != nil {
+		t.Fatalf("decoding certificate serial number %s: %s", serial, err)
+	}
+	logID, err := issuancelog.Config{CAID: "44947.4.2", LogNumber: logNumber}.Load()
+	if err != nil {
+		t.Fatalf("loading the issuance log ID: %s", err)
+	}
+	caCert, err := core.LoadCert("test/certs/webpki/mtca-2.cert.pem")
+	if err != nil {
+		t.Fatalf("loading the MTCA certificate: %s", err)
+	}
+	bucketURL := "http://boulder-seaweedfs:8333/btiles2"
+
+	expectProps, err := mtcb.StandaloneCertProps(logID.CAID())
+	if err != nil {
+		t.Fatalf("building the expected standalone certificate properties: %s", err)
+	}
+	if props != nil && !bytes.Equal(props.Bytes, expectProps) {
+		t.Errorf("standalone certificate properties = %x, want %x", props.Bytes, expectProps)
+	}
+
 	// The standalone certificate links to the landmark-relative certificate as
-	// an optional alternate. That certificate is not yet available, so per
-	// Section 9.1 the server responds with 202 Accepted and a Retry-After.
+	// an optional alternate. Until a landmark includes the certificate, per
+	// Section 9.1 the server responds with 202 Accepted and a Retry-After. The
+	// mtca allocates a landmark at most once per landmark period, which
+	// test/startservers.py sets to 5 seconds. The mtcb doesn't know that, so
+	// its Retry-After is much longer, and we poll sooner. The mtcb reads the
+	// landmarks file at most once per landmark.CheckPeriod, so it can take that
+	// long to see the new landmark.
 	lrURL := linkWithRel(resp.Header, "acme-optional-alternate")
 	if lrURL == "" {
 		t.Fatalf("no acme-optional-alternate Link header on standalone certificate response: %v", resp.Header)
 	}
-	resp, body, err = fetchWithAccept(client, lrURL, "")
+	deadline := time.Now().Add(landmark.CheckPeriod + 30*time.Second)
+	for {
+		resp, body, err = fetchWithAccept(client, lrURL, "application/pem-certificate-chain-with-properties")
+		if err != nil {
+			t.Fatalf("fetching landmark-relative certificate: %s", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("fetching landmark-relative certificate: got status %d, want 200 or 202; body %q", resp.StatusCode, body)
+		}
+		retryAfter, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+		if err != nil || retryAfter <= 0 {
+			t.Fatalf("landmark-relative certificate Retry-After = %q, want a positive number of seconds", resp.Header.Get("Retry-After"))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("landmark-relative certificate at %s is still not available", lrURL)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if ct := resp.Header.Get("Content-Type"); ct != "application/pem-certificate-chain-with-properties" {
+		t.Errorf("landmark-relative certificate Content-Type = %q, want application/pem-certificate-chain-with-properties", ct)
+	}
+	if alternate := linkWithRel(resp.Header, "alternate"); alternate != ir.Certificate {
+		t.Errorf("landmark-relative certificate alternate link = %q, want the standalone certificate URL %q", alternate, ir.Certificate)
+	}
+	props, rest = pem.Decode(body)
+	if props == nil || props.Type != "CERTIFICATE PROPERTIES" {
+		t.Fatalf("landmark-relative certificate response does not start with a CERTIFICATE PROPERTIES block: %q", body)
+	}
+	cert, _ = pem.Decode(rest)
+	if cert == nil || cert.Type != "CERTIFICATE" {
+		t.Fatalf("landmark-relative certificate response does not contain a certificate after the properties: %q", body)
+	}
+
+	// The landmark-relative certificate asserts the same information as the
+	// standalone certificate, with no cosignatures.
+	lrCert, err := x509.ParseCertificate(cert.Bytes)
 	if err != nil {
-		t.Fatalf("fetching landmark-relative certificate: %s", err)
+		t.Fatalf("parsing landmark-relative certificate: %s", err)
 	}
-	if resp.StatusCode != http.StatusAccepted {
-		t.Errorf("fetching landmark-relative certificate: got status %d, want 202; body %q", resp.StatusCode, body)
+	if !bytes.Equal(lrCert.RawTBSCertificate, ir.certs[0].RawTBSCertificate) {
+		t.Errorf("landmark-relative tbsCertificate = %x, want the standalone certificate's %x", lrCert.RawTBSCertificate, ir.certs[0].RawTBSCertificate)
 	}
-	retryAfter := resp.Header.Get("Retry-After")
-	if _, err := strconv.Atoi(retryAfter); err != nil {
-		t.Errorf("landmark-relative certificate Retry-After = %q, want a number of seconds", retryAfter)
+	mtcProof, err := proof.UnmarshalMTCProof(lrCert.Signature)
+	if err != nil {
+		t.Fatalf("parsing landmark-relative certificate's MTCProof: %s", err)
 	}
+	if len(mtcProof.Signatures) != 0 {
+		t.Errorf("landmark-relative certificate has %d cosignatures, want none", len(mtcProof.Signatures))
+	}
+
+	// Work out which landmark subtree the certificate should be in, as a
+	// relying party's landmark service would, from the landmarks file.
+	landmarksURL := bucketURL + "/" + logID.LandmarksPath()
+	landmarksResp, err := http.Get(landmarksURL)
+	if err != nil {
+		t.Fatalf("fetching %s: %s", landmarksURL, err)
+	}
+	landmarksFile, err := io.ReadAll(landmarksResp.Body)
+	landmarksResp.Body.Close()
+	if err != nil {
+		t.Fatalf("reading %s: %s", landmarksURL, err)
+	}
+	if landmarksResp.StatusCode != http.StatusOK {
+		t.Fatalf("fetching %s: status %d", landmarksURL, landmarksResp.StatusCode)
+	}
+	landmarks, err := landmark.Unmarshal(landmarksFile, time.Now())
+	if err != nil {
+		t.Fatalf("parsing the landmarks file at %s: %s", landmarksURL, err)
+	}
+	lm, landmarkSubtree, err := landmarks.SubtreeFor(entryIndex)
+	if err != nil {
+		t.Fatalf("finding the landmark subtree for entry %d: %s", entryIndex, err)
+	}
+
+	expectProps, err = mtcb.LandmarkRelativeCertProps(logID, lm.Number)
+	if err != nil {
+		t.Fatalf("building the expected landmark-relative certificate properties: %s", err)
+	}
+	if !bytes.Equal(props.Bytes, expectProps) {
+		t.Errorf("landmark-relative certificate properties = %x, want %x", props.Bytes, expectProps)
+	}
+
+	// Compute the landmark subtree's hash from the log's tiles, checked
+	// against the served checkpoint, and verify the certificate against it.
+	caPubKey, ok := caCert.PublicKey.(*mldsa.PublicKey)
+	if !ok {
+		t.Fatalf("MTCA certificate public key is %T, want *mldsa.PublicKey", caCert.PublicKey)
+	}
+	caVerifier, err := cosignature.NewVerifier(logID.CAID(), caPubKey)
+	if err != nil {
+		t.Fatalf("creating the MTCA verifier: %s", err)
+	}
+	servedURL := bucketURL + "/" + logID.CheckpointPath()
+	served, _, err := checkpoint.Open(fetchCheckpoint(t, servedURL), caVerifier)
+	if err != nil {
+		t.Fatalf("opening the served checkpoint at %s: %s", servedURL, err)
+	}
+	if served.Tree.N < lm.TreeSize {
+		t.Fatalf("served checkpoint tree size = %d, want at least landmark %d's tree size %d", served.Tree.N, lm.Number, lm.TreeSize)
+	}
+	hashReader := tlog.TileHashReader(served.Tree, tiles.NewTileReader(t.Context(), httpBucket(bucketURL), logID.TilePrefix()))
+	trustedHash, err := subtree.HashSubtree(landmarkSubtree.Start, landmarkSubtree.End, hashReader)
+	if err != nil {
+		t.Fatalf("computing the hash of landmark subtree [%d, %d): %s", landmarkSubtree.Start, landmarkSubtree.End, err)
+	}
+	err = mtx509.VerifyLandmarkRelative(cert.Bytes, caCert, landmarkSubtree, trustedHash)
+	if err != nil {
+		t.Errorf("verifying landmark-relative certificate against landmark %d: %s", lm.Number, err)
+	}
+}
+
+// httpBucket is the URL of a tile storage bucket. It reads the bucket's
+// objects over plain HTTP, for use with tiles.NewTileReader.
+type httpBucket string
+
+func (b httpBucket) Bucket() string {
+	return string(b)
+}
+
+func (b httpBucket) GetObject(ctx context.Context, params *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	url := string(b) + "/" + *params.Key
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("fetching %s: status %d", url, resp.StatusCode)
+	}
+	return &s3.GetObjectOutput{Body: resp.Body}, nil
 }
 
 // TestMTCCheckpointMirrored issues a standalone certificate, then checks that
@@ -377,6 +545,98 @@ func TestMTCCheckpointMirrored(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
+	}
+}
+
+// TestMTCLandmarkAllocated issues a certificate, then checks that the mtca
+// allocates a landmark which includes the certificate's log entry and doesn't
+// expire before the certificate does.
+func TestMTCLandmarkAllocated(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("BOULDER_CONFIG_DIR") != "test/config-next" {
+		t.Skip("MTC issuance only available in config-next (due to orders table migrations in boulder_sa_next)")
+	}
+
+	client, err := makeClient()
+	if err != nil {
+		t.Fatalf("creating acme client: %s", err)
+	}
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("generating keypair: %s", err)
+	}
+
+	ir, err := authAndIssue(client, key, []acme.Identifier{{Type: "dns", Value: random_domain()}}, true, "mtcshortlived")
+	if err != nil {
+		t.Fatalf("issuing test MTC: %s", err)
+	}
+
+	serial := ir.certs[0].SerialNumber
+	if !serial.IsUint64() {
+		t.Fatalf("certificate serial number %s is not an unsigned 64-bit integer", serial)
+	}
+	logNumber, entryIndex, err := core.DecodeMTCSerial(serial.Uint64())
+	if err != nil {
+		t.Fatalf("decoding certificate serial number %s: %s", serial, err)
+	}
+	logID, err := issuancelog.Config{CAID: "44947.4.1", LogNumber: logNumber}.Load()
+	if err != nil {
+		t.Fatalf("loading the issuance log ID: %s", err)
+	}
+
+	// The mtca allocates a landmark at most once per landmark period, which
+	// test/startservers.py sets to 5 seconds.
+	landmarksURL := "http://boulder-seaweedfs:8333/btiles1/" + logID.LandmarksPath()
+	deadline := time.Now().Add(30 * time.Second)
+	var latest landmark.Landmark
+	for {
+		resp, err := http.Get(landmarksURL)
+		if err != nil {
+			t.Fatalf("fetching %s: %s", landmarksURL, err)
+		}
+		file, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("reading %s: %s", landmarksURL, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("fetching %s: status %d", landmarksURL, resp.StatusCode)
+		}
+		if resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
+			t.Fatalf("landmarks file at %s has content type %q, want %q", landmarksURL, resp.Header.Get("Content-Type"), "text/plain; charset=utf-8")
+		}
+		landmarks, err := landmark.Unmarshal(file, time.Now())
+		if err != nil {
+			t.Fatalf("parsing the landmarks file at %s: %s", landmarksURL, err)
+		}
+		latest = landmarks.Latest()
+		if latest.TreeSize > entryIndex {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("latest landmark at %s has tree size %d, want more than the certificate's entry index %d", landmarksURL, latest.TreeSize, entryIndex)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	if latest.Expiry.Before(ir.certs[0].NotAfter) {
+		t.Errorf("landmark %d expires at %s, before the certificate's notAfter of %s", latest.Number, latest.Expiry.UTC(), ir.certs[0].NotAfter)
+	}
+
+	// A landmark is only usable once a checkpoint of at least its tree size is
+	// served.
+	servedURL := "http://boulder-seaweedfs:8333/btiles1/" + logID.CheckpointPath()
+	noteText, _, found := strings.Cut(string(fetchCheckpoint(t, servedURL)), "\n\n")
+	if !found {
+		t.Fatalf("served checkpoint at %s has no signature lines", servedURL)
+	}
+	served, err := checkpoint.Unmarshal([]byte(noteText + "\n"))
+	if err != nil {
+		t.Fatalf("parsing the served checkpoint at %s: %s", servedURL, err)
+	}
+	if served.Tree.N < latest.TreeSize {
+		t.Errorf("landmark %d has tree size %d, but the served checkpoint at %s has tree size %d", latest.Number, latest.TreeSize, servedURL, served.Tree.N)
 	}
 }
 

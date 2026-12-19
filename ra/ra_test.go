@@ -4918,46 +4918,146 @@ func TestGetStandaloneForOrder(t *testing.T) {
 		t.Errorf("got error %v, want %v", err, errFakeMTCB)
 	}
 
-	ra.mtcb = &fakeMTCBWithStandalone{standalone: &mtcbpb.StandaloneResponse{CertDER: []byte{1, 2, 3}}}
+	ra.mtcb = &fakeMTCBWithStandalone{standalone: &mtcbpb.StandaloneResponse{CertDER: []byte{1, 2, 3}, CertPropList: []byte{4, 5, 6}}}
 	resp, err := ra.GetStandaloneForOrder(context.Background(), req)
 	if err != nil {
 		t.Fatalf("GetStandaloneForOrder: %s", err)
 	}
 	test.AssertDeepEquals(t, resp.CertDER, []byte{1, 2, 3})
+	test.AssertDeepEquals(t, resp.CertPropList, []byte{4, 5, 6})
+}
 
-	// TODO(#9170): Test the certificate property list once the RA forwards it
-	// from the MTCB.
+// fakeMTCBWithLandmark returns the configured responses from LandmarkReady and
+// GetLandmarkRelative, and records the requests it gets.
+type fakeMTCBWithLandmark struct {
+	mtcbpb.MTCBClient
+	ready               *mtcbpb.LandmarkReadyResponse
+	readyErr            error
+	landmarkRelative    *mtcbpb.LandmarkRelativeResponse
+	landmarkRelativeErr error
+
+	readyReq            *mtcbpb.LandmarkReadyRequest
+	landmarkRelativeReq *mtcbpb.LandmarkRelativeRequest
+}
+
+func (mtcb *fakeMTCBWithLandmark) LandmarkReady(_ context.Context, req *mtcbpb.LandmarkReadyRequest, _ ...grpc.CallOption) (*mtcbpb.LandmarkReadyResponse, error) {
+	mtcb.readyReq = req
+	return mtcb.ready, mtcb.readyErr
+}
+
+func (mtcb *fakeMTCBWithLandmark) GetLandmarkRelative(_ context.Context, req *mtcbpb.LandmarkRelativeRequest, _ ...grpc.CallOption) (*mtcbpb.LandmarkRelativeResponse, error) {
+	mtcb.landmarkRelativeReq = req
+	return mtcb.landmarkRelative, mtcb.landmarkRelativeErr
 }
 
 func TestGetLandmarkRelativeForOrder(t *testing.T) {
 	t.Parallel()
 
-	fc := clock.NewFake()
-	ra := &RegistrationAuthorityImpl{
-		clk: fc,
-		SA: &mockSAWithGetOrder{order: &corepb.Order{
-			RegistrationID:  1,
-			Status:          string(core.StatusValid),
-			Expires:         timestamppb.New(fc.Now().Add(24 * time.Hour)),
-			MtcLogID:        "44947.4.1.0.3",
-			MtcSerialNumber: 56,
-			MtcSubtreeID:    34,
-		}},
-		mtcb:     &fakeMTCBWithStandalone{},
-		profiles: &validationProfiles{},
+	errFakeMTCB := errors.New("fake error")
+
+	testCases := []struct {
+		name string
+		mtcb *fakeMTCBWithLandmark
+		// wantErr is the expected error, if any.
+		wantErr error
+		// wantRetryAfter is the expected retry-after payload, if any.
+		wantRetryAfter time.Duration
+		// wantCert is whether the fake's certificate is the expected payload.
+		wantCert bool
+	}{
+		{
+			name: "not ready",
+			mtcb: &fakeMTCBWithLandmark{
+				ready: &mtcbpb.LandmarkReadyResponse{RetryAfter: durationpb.New(51 * time.Minute)},
+			},
+			wantRetryAfter: 51 * time.Minute,
+		},
+		{
+			name: "readiness check fails",
+			mtcb: &fakeMTCBWithLandmark{
+				readyErr: errFakeMTCB,
+			},
+			wantErr: errFakeMTCB,
+		},
+		{
+			name: "ready",
+			mtcb: &fakeMTCBWithLandmark{
+				ready:            &mtcbpb.LandmarkReadyResponse{Ready: true},
+				landmarkRelative: &mtcbpb.LandmarkRelativeResponse{CertDER: []byte{1, 2, 3}, CertPropList: []byte{4, 5, 6}},
+			},
+			wantCert: true,
+		},
+		{
+			name: "ready, but building fails",
+			mtcb: &fakeMTCBWithLandmark{
+				ready:               &mtcbpb.LandmarkReadyResponse{Ready: true},
+				landmarkRelativeErr: errFakeMTCB,
+			},
+			wantErr: errFakeMTCB,
+		},
 	}
 
-	resp, err := ra.GetLandmarkRelativeForOrder(context.Background(), &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56})
-	if err != nil {
-		t.Fatalf("GetLandmarkRelativeForOrder: %s", err)
-	}
-	payload, ok := resp.Payload.(*rapb.LandmarkRelativeResponse_RetryAfter)
-	if !ok {
-		t.Fatalf("Payload = %T, want *rapb.LandmarkRelativeResponse_RetryAfter", resp.Payload)
-	}
-	if payload.RetryAfter.AsDuration() <= 0 {
-		t.Errorf("RetryAfter = %s, want a positive duration", payload.RetryAfter.AsDuration())
-	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	// TODO(#9170): Test returning an actual certificate and property list.
+			fc := clock.NewFake()
+			ra := &RegistrationAuthorityImpl{
+				clk: fc,
+				SA: &mockSAWithGetOrder{order: &corepb.Order{
+					RegistrationID:  1,
+					Status:          string(core.StatusValid),
+					Expires:         timestamppb.New(fc.Now().Add(24 * time.Hour)),
+					MtcLogID:        "44947.4.1.0.3",
+					MtcSerialNumber: 56,
+					MtcSubtreeID:    34,
+				}},
+				mtcb:     tc.mtcb,
+				profiles: &validationProfiles{},
+			}
+
+			resp, err := ra.GetLandmarkRelativeForOrder(t.Context(), &rapb.GetMTCForOrderRequest{RegID: 1, OrderID: 1, MtcLogID: "44947.4.1.0.3", MtcSerialNumber: 56})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("GetLandmarkRelativeForOrder: got error %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetLandmarkRelativeForOrder: %s", err)
+			}
+
+			if tc.mtcb.readyReq.MtcLogID != "44947.4.1.0.3" || tc.mtcb.readyReq.MtcSerialNumber != 56 {
+				t.Errorf("LandmarkReady request = %v, want log 44947.4.1.0.3 and serial 56", tc.mtcb.readyReq)
+			}
+
+			if !tc.wantCert {
+				payload, ok := resp.Payload.(*rapb.LandmarkRelativeResponse_RetryAfter)
+				if !ok {
+					t.Fatalf("Payload = %T, want *rapb.LandmarkRelativeResponse_RetryAfter", resp.Payload)
+				}
+				if payload.RetryAfter.AsDuration() != tc.wantRetryAfter {
+					t.Errorf("RetryAfter = %s, want %s", payload.RetryAfter.AsDuration(), tc.wantRetryAfter)
+				}
+				if tc.mtcb.landmarkRelativeReq != nil {
+					t.Errorf("GetLandmarkRelative was called with %v, want no call", tc.mtcb.landmarkRelativeReq)
+				}
+				return
+			}
+
+			payload, ok := resp.Payload.(*rapb.LandmarkRelativeResponse_MtcResponse)
+			if !ok {
+				t.Fatalf("Payload = %T, want *rapb.LandmarkRelativeResponse_MtcResponse", resp.Payload)
+			}
+			if !bytes.Equal(payload.MtcResponse.CertDER, tc.mtcb.landmarkRelative.CertDER) {
+				t.Errorf("CertDER = %x, want %x", payload.MtcResponse.CertDER, tc.mtcb.landmarkRelative.CertDER)
+			}
+			if !bytes.Equal(payload.MtcResponse.CertPropList, tc.mtcb.landmarkRelative.CertPropList) {
+				t.Errorf("CertPropList = %x, want %x", payload.MtcResponse.CertPropList, tc.mtcb.landmarkRelative.CertPropList)
+			}
+			if tc.mtcb.landmarkRelativeReq.MtcLogID != "44947.4.1.0.3" || tc.mtcb.landmarkRelativeReq.MtcSerialNumber != 56 {
+				t.Errorf("GetLandmarkRelative request = %v, want log 44947.4.1.0.3 and serial 56", tc.mtcb.landmarkRelativeReq)
+			}
+		})
+	}
 }

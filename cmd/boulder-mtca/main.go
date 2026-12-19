@@ -23,6 +23,7 @@ import (
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
 	"github.com/letsencrypt/boulder/sa"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
+	"github.com/letsencrypt/boulder/trees/landmark"
 	"github.com/letsencrypt/boulder/trees/treedb"
 )
 
@@ -55,6 +56,13 @@ type Config struct {
 
 		// SequencingPeriod controls how frequently the MTCA sequences a batch and signs a checkpoint.
 		SequencingPeriod config.Duration `validate:"required"`
+
+		// AllocateLandmarks controls whether the MTCA allocates landmarks. They
+		// are at least 1 hour apart if the longest MaxValidityPeriod among
+		// CertProfiles is up to 7 days, and 4 hours apart otherwise, per the
+		// CQRP, Section 2.6.2. The log must already have a landmarks file, which
+		// InitLog creates.
+		AllocateLandmarks bool
 	}
 
 	Syslog        blog.Config
@@ -70,6 +78,8 @@ func main() {
 	// accidentally include `-init-log` in the command intended for general server operation.
 	initLog := flag.Bool("init-log", false, "Initialize log metadata in the database and exit")
 	initLogForTest := flag.Bool("init-log-for-test", false, "For testing: initialize log metadata if not already initialized, then serve")
+	landmarkPeriodForTest := flag.Duration("landmark-period-for-test", 0, "For testing: allocate landmarks this far apart, not as far apart as the CQRP sets")
+	landmarkCheckPeriodForTest := flag.Duration("landmark-check-period-for-test", 0, "For testing: check whether a landmark is due this often, not once a minute")
 
 	flag.Parse()
 	if *configFile == "" {
@@ -110,6 +120,25 @@ func main() {
 		profile, err := issuance.NewProfile(profileConfig)
 		cmd.FailOnError(err, "Loading profile")
 		profiles[name] = profile
+	}
+
+	var period time.Duration
+	var checkPeriod time.Duration
+	if c.MTCA.AllocateLandmarks {
+		// The CQRP, Section 2.6.2, says "Landmark generation MUST correspond to
+		// the maximum certificate validity issued by the CA Cosigner".
+		var maxValidity time.Duration
+		for _, profileConfig := range c.MTCA.Issuance.CertProfiles {
+			maxValidity = max(maxValidity, profileConfig.MaxValidityPeriod.Duration)
+		}
+		period = landmark.Period(maxValidity)
+		if *landmarkPeriodForTest > 0 {
+			period = *landmarkPeriodForTest
+		}
+		checkPeriod = landmark.CheckPeriod
+		if *landmarkCheckPeriodForTest > 0 {
+			checkPeriod = *landmarkCheckPeriodForTest
+		}
 	}
 
 	clk := clock.New()
@@ -162,6 +191,8 @@ func main() {
 		profiles,
 		logID,
 		c.MTCA.SequencingPeriod.Duration,
+		period,
+		checkPeriod,
 		treedb.New(dbMap),
 		s3c,
 		slogger,

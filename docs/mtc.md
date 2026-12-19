@@ -122,10 +122,18 @@ certificates from a variety of MTCAs, including those that were issued in other
 datacenters (assuming their tile data and database are accessible, ideally via
 replication).
 
-MTCB reads checkpoint signed notes from tile storage to figure out what the
-latest tree size is for any given tree. It reads from the shared database to
-figure out whether a given subtree is ready to use: that is, whether it has an
-MTCA signature and a mirror signature.
+For the creation of Standalone certificates, the MTCB reads checkpoint signed
+notes from tile storage to figure out what the latest tree size is for any given
+tree. It reads from the shared database to figure out whether a given subtree is
+ready to use: that is, whether it has an MTCA signature and a mirror signature.
+
+For the creation of Landmark-Relative certificates, it reads the landmarks file
+from tile storage to figure out which landmark, if any, includes a given entry.
+It caches each landmarks file for one minute at a time, to prevent bursty
+traffic from driving our read load. It uses each issuer's configured
+`maxValidityPeriod` to compute the landmark allocation cadence, which it uses to
+provide Retry-After durations for landmark-relative certs that are not yet
+ready.
 
 It serves these RPCs:
 
@@ -136,10 +144,21 @@ It serves these RPCs:
    (also based on tile storage) and attaching the previously-generated
    signatures from the subtrees table to make an MTCProof structure for the
    standalone certificate's Signature field.
+ - LandmarkReady(): used by the RA to decide if a landmark-relative certificate
+   can be downloaded, which is once the landmarks file has a landmark whose
+   tree size is greater than the entry's index. If the cert is not ready, it instead returns a duration that the client should wait until retrying. This duration is jittered to spread out requests from waiting clients.
  - GetLandmarkRelative(): builds a TBSCertificateLogEntry into an X.509
-   certificate by calculating a subtree inclusion proof to a landmark subtree
-   to make an MTCProof. Does not use any signatures. To be implemented.
+   certificate by calculating a subtree inclusion proof to a landmark subtree to
+   make an MTCProof. Does not use any signatures. Before returning the
+   certificate, MTCB checks that its inclusion proof gives the same subtree hash
+   as the log's tiles do.
  - GetMetadata(): returns the metadata for a given certificate.
+
+GetStandalone() and GetLandmarkRelative() also return the certificate's
+[CertificatePropertyList], which tells a TLS server which clients to send the
+certificate to.
+
+[CertificatePropertyList]: https://www.ietf.org/archive/id/draft-ietf-tls-trust-anchor-ids-07.html#name-certificate-properties
 
 ## MTPublisher behavior
 
@@ -218,8 +237,19 @@ end-entity keys only) and for the MTCA (ML-DSA end-entity keys only).
 
 Once an order is "valid", the ACME client fetches the certificate as usual. The
 WFE is responsible for rendering the order object, and orders that represent
-an MTC get an MTC-specific "certificate" URL. The WFE handles that path by calling
-RA.GetStandalone(), which calls MTCB.GetStandalone().
+an MTC get an MTC-specific "certificate" URL. The WFE handles that path by
+calling RA.GetStandaloneForOrder(), which calls MTCB.GetStandalone().
+
+The standalone certificate response has an "acme-optional-alternate" link to the
+landmark-relative certificate URL. The WFE handles that path by calling
+RA.GetLandmarkRelativeForOrder(), which calls MTCB.LandmarkReady(). If no
+landmark includes the certificate yet, the WFE responds with 202 Accepted and a
+Retry-After header carrying MTCB's estimate. Otherwise the RA calls
+MTCB.GetLandmarkRelative(), and the WFE serves the certificate.
+
+For both certificates, if the client's Accept header includes
+`application/pem-certificate-chain-with-properties`, the WFE puts the
+CertificatePropertyList from MTCB ahead of the certificate.
 
 ## Known issues
 

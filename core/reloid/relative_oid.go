@@ -150,3 +150,18 @@ func (r *RelativeOID) String() string {
 func (r *RelativeOID) Bytes() []byte {
 	return bytes.Clone(r.der)
 }
+
+// Components returns the DER (base-128) encoded representations of each
+// component of the relative OID.
+func (r *RelativeOID) Components() [][]byte {
+	var res [][]byte
+	var cur []byte
+	for _, b := range r.der {
+		cur = append(cur, b)
+		if b&0x80 == 0 {
+			res = append(res, cur)
+			cur = nil
+		}
+	}
+	return res
+}
