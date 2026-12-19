@@ -23,6 +23,7 @@ import (
 	mtcapb "github.com/letsencrypt/boulder/mtca/proto"
 	"github.com/letsencrypt/boulder/sa"
 	"github.com/letsencrypt/boulder/trees/issuancelog"
+	"github.com/letsencrypt/boulder/trees/landmark"
 	"github.com/letsencrypt/boulder/trees/treedb"
 )
 
@@ -66,28 +67,6 @@ type Config struct {
 
 	Syslog        blog.Config
 	OpenTelemetry cmd.OpenTelemetryConfig
-}
-
-// landmarkCheckPeriod is how often the MTCA checks whether a new landmark is
-// due. Checking much more often than it allocates means a landmark that came
-// due while the MTCA was down is allocated soon after it starts.
-const landmarkCheckPeriod = time.Minute
-
-// landmarkPeriod returns the minimum time between landmarks for an MTCA whose
-// longest certificate validity is maxValidity. The CQRP, Section 2.6.2, sets
-// both an interval and a limit for each case, and allocating no more often
-// than the interval keeps the MTCA within the limit.
-func landmarkPeriod(maxValidity time.Duration) time.Duration {
-	if maxValidity <= 7*24*time.Hour {
-		// "Up to 7-day validity: SHOULD generate landmarks approximately every
-		// hour, and MUST NOT exceed a total of 220 landmarks over any 7-day
-		// period."
-		return time.Hour
-	}
-	// "Exceeding 7-day validity (up to 47 days): SHOULD generate landmarks
-	// approximately every 4 hours, and MUST NOT exceed a total of 370 landmarks
-	// over any 47-day period."
-	return 4 * time.Hour
 }
 
 func main() {
@@ -152,11 +131,11 @@ func main() {
 		for _, profileConfig := range c.MTCA.Issuance.CertProfiles {
 			maxValidity = max(maxValidity, profileConfig.MaxValidityPeriod.Duration)
 		}
-		period = landmarkPeriod(maxValidity)
+		period = landmark.Period(maxValidity)
 		if *landmarkPeriodForTest > 0 {
 			period = *landmarkPeriodForTest
 		}
-		checkPeriod = landmarkCheckPeriod
+		checkPeriod = landmark.CheckPeriod
 		if *landmarkCheckPeriodForTest > 0 {
 			checkPeriod = *landmarkCheckPeriodForTest
 		}

@@ -15,11 +15,41 @@ import (
 	"time"
 
 	"github.com/letsencrypt/boulder/trees"
+	"github.com/letsencrypt/boulder/trees/subtree"
 )
 
 // maxNumber is the largest landmark number a landmarks file can carry per
 // mtc-tlog.
 const maxNumber = 1<<48 - 1
+
+// CheckPeriod is how often an MTCA checks whether a new landmark is due.
+// Checking much more often than it allocates means a landmark that came due
+// while the MTCA was down is allocated soon after it starts.
+const CheckPeriod = time.Minute
+
+// Period returns the minimum time between landmarks for a log whose longest
+// certificate validity is maxValidity. The CQRP, Section 2.6.2, sets both an
+// interval and a limit for each case, and allocating no more often than the
+// interval keeps the log within the limit.
+func Period(maxValidity time.Duration) time.Duration {
+	if maxValidity <= 7*24*time.Hour {
+		// "Up to 7-day validity: SHOULD generate landmarks approximately every
+		// hour, and MUST NOT exceed a total of 220 landmarks over any 7-day
+		// period."
+		return time.Hour
+	}
+	// "Exceeding 7-day validity (up to 47 days): SHOULD generate landmarks
+	// approximately every 4 hours, and MUST NOT exceed a total of 370 landmarks
+	// over any 47-day period."
+	return 4 * time.Hour
+}
+
+// ErrNotAllocated is returned when no landmark includes a log entry yet.
+var ErrNotAllocated = errors.New("no landmark includes the entry yet")
+
+// ErrExpired is returned when the landmark that includes a log entry is too
+// old for the sequence to hold its landmark subtrees.
+var ErrExpired = errors.New("the landmark which includes the entry has expired")
 
 // Landmark is one entry in a landmark sequence.
 type Landmark struct {
@@ -56,6 +86,41 @@ func NewSequence() *Sequence {
 // Latest returns the most recently allocated landmark.
 func (s *Sequence) Latest() Landmark {
 	return s.landmarks[0]
+}
+
+// SubtreeFor returns the landmark and landmark-relative subtree which cover
+// the given index. It returns ErrNotAllocated if there is no covering landmar
+// yet, or ErrExpired if it has fallen off the bottom of the sequence.
+func (s *Sequence) SubtreeFor(index int64) (Landmark, subtree.Subtree, error) {
+	if index < 0 {
+		return Landmark{}, subtree.Subtree{}, fmt.Errorf("entry index %d is negative", index)
+	}
+	if index >= s.Latest().TreeSize {
+		return Landmark{}, subtree.Subtree{}, ErrNotAllocated
+	}
+
+	// Tree sizes decrease along the slice, so the landmark we want is the last
+	// one whose tree size is greater than index.
+	older := slices.IndexFunc(s.landmarks, func(l Landmark) bool {
+		return l.TreeSize <= index
+	})
+	if older == -1 {
+		return Landmark{}, subtree.Subtree{}, ErrExpired
+	}
+	l := s.landmarks[older-1]
+
+	covering, err := subtree.FindCoveringSubtrees(s.landmarks[older].TreeSize, l.TreeSize)
+	if err != nil {
+		return Landmark{}, subtree.Subtree{}, fmt.Errorf("finding the subtrees of landmark %d: %w", l.Number, err)
+	}
+	for _, st := range covering {
+		if st.Start <= index && index < st.End {
+			return l, st, nil
+		}
+	}
+	// This should never happen. The two subtrees cover every entry between the
+	// two landmarks' tree sizes.
+	return Landmark{}, subtree.Subtree{}, fmt.Errorf("neither subtree of landmark %d contains entry %d", l.Number, index)
 }
 
 // Append adds a new landmark of the given tree size and expiry to the sequence.

@@ -1,10 +1,13 @@
 package landmark
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/letsencrypt/boulder/trees/subtree"
 )
 
 // publishTime is the time the mtc-tlog examples were published at.
@@ -237,5 +240,104 @@ func TestMarshal(t *testing.T) {
 	_, err = s.Marshal(time.Unix(1700018000, 0))
 	if err == nil || !strings.Contains(err.Error(), "no landmark has expired") {
 		t.Errorf("Marshal with no expired landmark = %s, want error containing %q", err, "no landmark has expired")
+	}
+}
+
+func TestPeriod(t *testing.T) {
+	testCases := []struct {
+		name        string
+		maxValidity time.Duration
+		expect      time.Duration
+	}{
+		{"Validity of 6 days", 160 * time.Hour, time.Hour},
+		{"Validity of 7 days", 7 * 24 * time.Hour, time.Hour},
+		{"Validity just over 7 days", 7*24*time.Hour + time.Second, 4 * time.Hour},
+		{"Validity of 47 days", 47 * 24 * time.Hour, 4 * time.Hour},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Period(tc.maxValidity)
+			if got != tc.expect {
+				t.Errorf("Period(%s) = %s, want %s", tc.maxValidity, got, tc.expect)
+			}
+		})
+	}
+}
+
+// TestSubtree checks that Subtree picks the lowest numbered landmark which
+// includes an entry, and the one of its two subtrees which contains the entry.
+func TestSubtree(t *testing.T) {
+	// Landmark 2 is the newest expired landmark, so the file leaves out
+	// landmarks 1 and 0.
+	s, err := Unmarshal([]byte("5\n14 1700021600\n13 1700018000\n5 1700014400\n4 1699999000\n"), publishTime)
+	if err != nil {
+		t.Fatalf("Unmarshal: %s", err)
+	}
+
+	testCases := []struct {
+		name          string
+		index         int64
+		expectNumber  int64
+		expectSubtree subtree.Subtree
+		expectErr     error
+	}{
+		{name: "Before the oldest landmark in the file", index: 0, expectErr: ErrExpired},
+		{name: "Last entry of the oldest landmark in the file", index: 3, expectErr: ErrExpired},
+		// Landmark 3 covers [4, 5) with [4, 5) and the empty [5, 5).
+		{name: "Only entry of landmark 3", index: 4, expectNumber: 3, expectSubtree: subtree.Subtree{Start: 4, End: 5}},
+		// Landmark 4 covers [5, 13) with [4, 8) and [8, 13). Its left subtree
+		// starts before the previous landmark's tree size.
+		{name: "First entry of landmark 4", index: 5, expectNumber: 4, expectSubtree: subtree.Subtree{Start: 4, End: 8}},
+		{name: "End of the left subtree of landmark 4", index: 7, expectNumber: 4, expectSubtree: subtree.Subtree{Start: 4, End: 8}},
+		{name: "Start of the right subtree of landmark 4", index: 8, expectNumber: 4, expectSubtree: subtree.Subtree{Start: 8, End: 13}},
+		{name: "Last entry of landmark 4", index: 12, expectNumber: 4, expectSubtree: subtree.Subtree{Start: 8, End: 13}},
+		{name: "Only entry of landmark 5", index: 13, expectNumber: 5, expectSubtree: subtree.Subtree{Start: 13, End: 14}},
+		{name: "Tree size of the latest landmark", index: 14, expectErr: ErrNotAllocated},
+		{name: "Past the latest landmark", index: 1000, expectErr: ErrNotAllocated},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, st, err := s.SubtreeFor(tc.index)
+			if tc.expectErr != nil {
+				if !errors.Is(err, tc.expectErr) {
+					t.Fatalf("Subtree(%d) = %v, want error %q", tc.index, err, tc.expectErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Subtree(%d): %s", tc.index, err)
+			}
+			if l.Number != tc.expectNumber {
+				t.Errorf("Subtree(%d) landmark = %d, want %d", tc.index, l.Number, tc.expectNumber)
+			}
+			if st != tc.expectSubtree {
+				t.Errorf("Subtree(%d) subtree = [%d, %d), want [%d, %d)", tc.index, st.Start, st.End, tc.expectSubtree.Start, tc.expectSubtree.End)
+			}
+		})
+	}
+
+	_, _, err = s.SubtreeFor(-1)
+	if err == nil || !strings.Contains(err.Error(), "negative") {
+		t.Errorf("Subtree(-1) = %v, want error containing %q", err, "negative")
+	}
+
+	// A log with no landmarks has only landmark zero, which includes nothing.
+	_, _, err = NewSequence().SubtreeFor(0)
+	if !errors.Is(err, ErrNotAllocated) {
+		t.Errorf("Subtree(0) on a new sequence = %v, want error %q", err, ErrNotAllocated)
+	}
+
+	// The first landmark's subtrees start at landmark zero's tree size of zero.
+	first := NewSequence()
+	err = first.Append(3, time.Unix(1700009800, 0))
+	if err != nil {
+		t.Fatalf("Append: %s", err)
+	}
+	l, st, err := first.SubtreeFor(2)
+	if err != nil {
+		t.Fatalf("Subtree(2): %s", err)
+	}
+	if l.Number != 1 || st != (subtree.Subtree{Start: 2, End: 3}) {
+		t.Errorf("Subtree(2) = landmark %d, [%d, %d), want landmark 1, [2, 3)", l.Number, st.Start, st.End)
 	}
 }
