@@ -54,6 +54,80 @@ func MTCAID(rdn pkix.Name) (*reloid.RelativeOID, error) {
 		rdn, idRDNATrustAnchorID)
 }
 
+// evaluateProof parses the given certificate as an MTC from the given issuer,
+// and evaluates its inclusion proof. It returns the issuance log the
+// certificate is in, the certificate's MTCProof, and the hash which that proof
+// gives for its subtree. The caller must check that the subtree hash is
+// trusted.
+func evaluateProof(certDER []byte, issuer *x509.Certificate) (*issuancelog.ID, *proof.MTCProof, tlog.Hash, error) {
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return nil, nil, tlog.Hash{}, fmt.Errorf("x509.ParseCertificate: %s", err)
+	}
+
+	if !bytes.Equal(cert.RawIssuer, issuer.RawSubject) {
+		return nil, nil, tlog.Hash{}, fmt.Errorf("end-entity issuer %q does not match issuer's subject %q",
+			cert.Issuer, issuer.Subject)
+	}
+
+	mtcaID, err := MTCAID(cert.Issuer)
+	if err != nil {
+		return nil, nil, tlog.Hash{}, err
+	}
+
+	if !cert.SerialNumber.IsUint64() {
+		return nil, nil, tlog.Hash{}, fmt.Errorf("serial number %x is not representable as a uint64", cert.SerialNumber)
+	}
+	logNumber, entryIndex, err := core.DecodeMTCSerial(cert.SerialNumber.Uint64())
+	if err != nil {
+		return nil, nil, tlog.Hash{}, err
+	}
+
+	if !bytes.Equal(cert.RawSignatureAlgorithm, proof.SigAlgEncoded()) {
+		return nil, nil, tlog.Hash{}, fmt.Errorf("cert.RawSignatureAlgorithm: %x, want %x", cert.RawSignatureAlgorithm, proof.SigAlgEncoded())
+	}
+	mtcProof, err := proof.UnmarshalMTCProof(cert.Signature)
+	if err != nil {
+		return nil, nil, tlog.Hash{}, fmt.Errorf("unmarshaling MTCProof: %s", err)
+	}
+
+	if len(mtcProof.Extensions) > 0 {
+		return nil, nil, tlog.Hash{}, fmt.Errorf("MTCProof extensions are not supported")
+	}
+
+	// Transform into an MTCLogEntry containing a TBSCertificateLogEntry.
+	mtcle, err := entry.FromX509(certDER, crypto.SHA256)
+	if err != nil {
+		return nil, nil, tlog.Hash{}, err
+	}
+
+	mtcleMarshaled, err := mtcle.Marshal()
+	if err != nil {
+		return nil, nil, tlog.Hash{}, err
+	}
+
+	subtreeHash, err := subtree.HashFromProof(
+		tlog.RecordHash(mtcleMarshaled),
+		mtcProof.InclusionProof,
+		entryIndex,
+		mtcProof.Start,
+		mtcProof.End,
+	)
+	if err != nil {
+		return nil, nil, tlog.Hash{}, fmt.Errorf("evaluating subtree inclusion proof: %s", err)
+	}
+
+	logID, err := issuancelog.Config{
+		CAID:      mtcaID.String(),
+		LogNumber: logNumber,
+	}.Load()
+	if err != nil {
+		return nil, nil, tlog.Hash{}, err
+	}
+
+	return logID, mtcProof, subtreeHash, nil
+}
+
 // VerifyStandalone verifies the given certificate as a standalone MTC against solely
 // the given issuer.
 //
@@ -61,17 +135,7 @@ func MTCAID(rdn pkix.Name) (*reloid.RelativeOID, error) {
 // of acceptable mirror cosigners, and enforce the minimum policy we want across
 // root programs.
 func VerifyStandalone(certDER []byte, issuer *x509.Certificate) error {
-	cert, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		return fmt.Errorf("x509.ParseCertificate: %s", err)
-	}
-
-	if !bytes.Equal(cert.RawIssuer, issuer.RawSubject) {
-		return fmt.Errorf("end-entity issuer %q does not match issuer's subject %q",
-			cert.Issuer, issuer.Subject)
-	}
-
-	mtcaID, err := MTCAID(cert.Issuer)
+	logID, mtcProof, expectedSubtreeHash, err := evaluateProof(certDER, issuer)
 	if err != nil {
 		return err
 	}
@@ -81,58 +145,8 @@ func VerifyStandalone(certDER []byte, issuer *x509.Certificate) error {
 		return fmt.Errorf("unsupported pubkey type %T", issuer.PublicKey)
 	}
 
-	if !cert.SerialNumber.IsUint64() {
-		return fmt.Errorf("serial number %x is not representable as a uint64", cert.SerialNumber)
-	}
-	logNumber, entryIndex, err := core.DecodeMTCSerial(cert.SerialNumber.Uint64())
-	if err != nil {
-		return err
-	}
-
-	if !bytes.Equal(cert.RawSignatureAlgorithm, proof.SigAlgEncoded()) {
-		return fmt.Errorf("cert.RawSignatureAlgorithm: %x, want %x", cert.RawSignatureAlgorithm, proof.SigAlgEncoded())
-	}
-	mtcProof, err := proof.UnmarshalMTCProof(cert.Signature)
-	if err != nil {
-		return fmt.Errorf("unmarshaling MTCProof: %s", err)
-	}
-
 	if len(mtcProof.Signatures) == 0 {
 		return fmt.Errorf("no signatures in MTCProof when verifying standalone MTC")
-	}
-
-	if len(mtcProof.Extensions) > 0 {
-		return fmt.Errorf("MTCProof extensions are not supported")
-	}
-
-	// Transform into an MTCLogEntry containing a TBSCertificateLogEntry.
-	mtcle, err := entry.FromX509(certDER, crypto.SHA256)
-	if err != nil {
-		return err
-	}
-
-	mtcleMarshaled, err := mtcle.Marshal()
-	if err != nil {
-		return err
-	}
-
-	expectedSubtreeHash, err := subtree.HashFromProof(
-		tlog.RecordHash(mtcleMarshaled),
-		mtcProof.InclusionProof,
-		entryIndex,
-		mtcProof.Start,
-		mtcProof.End,
-	)
-	if err != nil {
-		return fmt.Errorf("evaluating subtree inclusion proof: %s", err)
-	}
-
-	logID, err := issuancelog.Config{
-		CAID:      mtcaID.String(),
-		LogNumber: logNumber,
-	}.Load()
-	if err != nil {
-		return err
 	}
 
 	cosignedMessage, err := (&cosigned.Subtree{
@@ -147,6 +161,7 @@ func VerifyStandalone(certDER []byte, issuer *x509.Certificate) error {
 		return fmt.Errorf("marshaling CosignedMessage: %s", err)
 	}
 
+	mtcaID := logID.CAID()
 	for _, sig := range mtcProof.Signatures {
 		// Ignore all signatures except the one for the CA we are verifying against.
 		// TODO(#9085) also check mirror signatures for mirrors we recognize.
@@ -161,4 +176,28 @@ func VerifyStandalone(certDER []byte, issuer *x509.Certificate) error {
 	}
 
 	return fmt.Errorf("of %d signatures, none were by CA %q", len(mtcProof.Signatures), logID.CAID())
+}
+
+// VerifyLandmarkRelative verifies the given certificate as a landmark-relative
+// MTC from the given issuer, against a single trusted landmark subtree and its
+// hash. Any cosignatures in the certificate are ignored.
+//
+// https://www.ietf.org/archive/id/draft-ietf-plants-merkle-tree-certs-07.html#name-trusted-subtrees
+func VerifyLandmarkRelative(certDER []byte, issuer *x509.Certificate, trusted subtree.Subtree, trustedHash tlog.Hash) error {
+	_, mtcProof, subtreeHash, err := evaluateProof(certDER, issuer)
+	if err != nil {
+		return err
+	}
+
+	if mtcProof.Start != trusted.Start || mtcProof.End != trusted.End {
+		return fmt.Errorf("MTCProof is for subtree [%d, %d), want trusted subtree [%d, %d)",
+			mtcProof.Start, mtcProof.End, trusted.Start, trusted.End)
+	}
+
+	if subtreeHash != trustedHash {
+		return fmt.Errorf("inclusion proof gives subtree hash %x, want trusted subtree hash %x",
+			subtreeHash[:], trustedHash[:])
+	}
+
+	return nil
 }
