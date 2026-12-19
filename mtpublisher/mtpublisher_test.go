@@ -24,11 +24,14 @@ import (
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/mod/sumdb/tlog"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/letsencrypt/boulder/blog"
 	"github.com/letsencrypt/boulder/bs3/bs3test"
 	"github.com/letsencrypt/boulder/core/reloid"
 	"github.com/letsencrypt/boulder/mtpublisher/mtpublishertest"
 	"github.com/letsencrypt/boulder/must"
+	"github.com/letsencrypt/boulder/test"
 	"github.com/letsencrypt/boulder/trees/checkpoint"
 	"github.com/letsencrypt/boulder/trees/cosignature"
 	"github.com/letsencrypt/boulder/trees/cosigned"
@@ -121,11 +124,17 @@ func (f *fakeCheckpointDB) AddSubtreeMirrorSignature(_ context.Context, id int64
 	return fmt.Errorf("adding mirror signature: subtree %d for %s not found", id, mtcLogID)
 }
 
+// testMetrics returns a fresh *MTPubMetrics on a clean registry
+func testMetrics(t *testing.T) *MTPubMetrics {
+	t.Helper()
+	return NewMTPubMetrics(prometheus.NewRegistry())
+}
+
 // testPublisher returns a publisher over checkpoints whose mirror cosigns with
 // key.
 func testPublisher(t *testing.T, key *mldsa.PrivateKey, checkpoints *fakeCheckpointDB) *mtpublisher {
 	t.Helper()
-	p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key)}, nil, blog.NewMock())
+	p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key)}, nil, testMetrics(t), blog.NewMock())
 	if err != nil {
 		t.Fatalf("New: %s", err)
 	}
@@ -330,7 +339,7 @@ func TestPublishMultipleMirrors(t *testing.T) {
 		latest, subtree := testCheckpoint(t)
 		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
 		second := testMirrorWithID(t, "32473.10", key)
-		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), second}, nil, blog.NewMock())
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), second}, nil, testMetrics(t), blog.NewMock())
 		if err != nil {
 			t.Fatalf("New: %s", err)
 		}
@@ -401,7 +410,7 @@ func TestSendToEveryMirror(t *testing.T) {
 		key := testKey(t)
 		latest, subtree := testCheckpoint(t)
 		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
-		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), testMirrorWithID(t, "32473.10", key)}, []Mirror{testMirrorWithID(t, "32473.11", key)}, blog.NewMock())
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key), testMirrorWithID(t, "32473.10", key)}, []Mirror{testMirrorWithID(t, "32473.11", key)}, testMetrics(t), blog.NewMock())
 		if err != nil {
 			t.Fatalf("New: %s", err)
 		}
@@ -503,7 +512,7 @@ func TestBusyMirrorSignsSubtreeOnce(t *testing.T) {
 		latest, subtree := testCheckpoint(t)
 		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
 		mirror := &blockingSubtreeMirror{TestMirror: testMirror(t, testKey(t)), release: make(chan struct{})}
-		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, blog.NewMock())
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, testMetrics(t), blog.NewMock())
 		if err != nil {
 			t.Fatalf("New: %s", err)
 		}
@@ -551,7 +560,7 @@ func TestBusyMirrorTakesLatestCheckpoint(t *testing.T) {
 		latest, _ := testCheckpoint(t)
 		checkpoints := &fakeCheckpointDB{latest: latest}
 		mirror := &blockingMirror{TestMirror: testMirrorWithID(t, "32473.10", key), release: make(chan struct{})}
-		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key)}, []Mirror{mirror}, blog.NewMock())
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{testMirror(t, key)}, []Mirror{mirror}, testMetrics(t), blog.NewMock())
 		if err != nil {
 			t.Fatalf("New: %s", err)
 		}
@@ -625,7 +634,7 @@ func TestStart(t *testing.T) {
 		cosigner := &failOnceMirror{TestMirror: testMirror(t, key)}
 		submitOnly := testMirrorWithID(t, "32473.11", key)
 		log := blog.NewMock()
-		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{cosigner}, []Mirror{submitOnly}, log)
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{cosigner}, []Mirror{submitOnly}, testMetrics(t), log)
 		if err != nil {
 			t.Fatalf("New: %s", err)
 		}
@@ -709,7 +718,7 @@ func TestPublishAlreadyCosigned(t *testing.T) {
 		latest, subtree := testCheckpoint(t)
 		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
 		mirror := &racingMirror{testMirror(t, key), checkpoints}
-		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, blog.NewMock())
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{mirror}, nil, testMetrics(t), blog.NewMock())
 		if err != nil {
 			t.Fatalf("New: %s", err)
 		}
@@ -721,6 +730,7 @@ func TestPublishAlreadyCosigned(t *testing.T) {
 		if *latest.MirrorID != "32473.10" || string(latest.MirrorSignature) != "other mirror's cosignature" {
 			t.Errorf("stored cosignature is by %s, want the other mirror's kept", *latest.MirrorID)
 		}
+		test.AssertMetricWithLabelsEquals(t, p.metrics.mirrorSubmitTreeSize, prometheus.Labels{"mirror": p.mirrors[0].ID()}, float64(latest.TreeSize))
 		_, _, err = mirror.LatestCheckpoint(t.Context(), testLogID.Origin())
 		if err != nil {
 			t.Errorf("mirror did not receive the checkpoint: %s", err)
@@ -733,6 +743,8 @@ func TestPublishAlreadyCosigned(t *testing.T) {
 		if *subtree.MirrorID != "32473.10" || string(subtree.MirrorSignature) != "other mirror's signature" {
 			t.Errorf("stored subtree signature is by %s, want the other mirror's kept", *subtree.MirrorID)
 		}
+		test.AssertMetricWithLabelsEquals(t, p.metrics.operationsTotal, prometheus.Labels{"mirror": p.mirrors[0].ID(), "operation": "submit_checkpoint", "result": "already_cosigned"}, 1)
+		test.AssertMetricWithLabelsEquals(t, p.metrics.operationsTotal, prometheus.Labels{"mirror": p.mirrors[0].ID(), "operation": "sign_subtree", "result": "already_cosigned"}, 1)
 	})
 }
 
@@ -744,7 +756,7 @@ func TestPublishSubmitOnly(t *testing.T) {
 		latest, subtree := testCheckpoint(t)
 		checkpoints := &fakeCheckpointDB{latest: latest, subtrees: []*treedb.SubtreeModel{subtree}}
 		submitOnly := testMirrorWithID(t, "32473.10", key)
-		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{refusingMirror(t, key)}, []Mirror{submitOnly}, blog.NewMock())
+		p, err := New(checkpoints, time.Second, testLogID, testCAVerifier(t), []Mirror{refusingMirror(t, key)}, []Mirror{submitOnly}, testMetrics(t), blog.NewMock())
 		if err != nil {
 			t.Fatalf("New: %s", err)
 		}
@@ -842,6 +854,15 @@ func TestPublish(t *testing.T) {
 		if !verifier.VerifySubtreeSignature(testLogID.Origin(), 0, 512, tlog.Hash(subtree.SubtreeHash), subtree.MirrorSignature) {
 			t.Error("stored subtree signature does not verify")
 		}
+		test.AssertMetricWithLabelsEquals(t, p.metrics.operationsTotal, prometheus.Labels{"mirror": mirrorID, "operation": "submit_checkpoint", "result": "success"}, 1)
+		test.AssertMetricWithLabelsEquals(t, p.metrics.operationsTotal, prometheus.Labels{"mirror": mirrorID, "operation": "fetch_checkpoint", "result": "success"}, 1)
+		test.AssertMetricWithLabelsEquals(t, p.metrics.operationsTotal, prometheus.Labels{"mirror": mirrorID, "operation": "sign_subtree", "result": "success"}, 1)
+		test.AssertMetricWithLabelsEquals(t, p.metrics.mirrorSubmitTreeSize, prometheus.Labels{"mirror": mirrorID}, 512)
+		test.AssertMetricWithLabelsEquals(t, p.metrics.mirrorServedTreeSize, prometheus.Labels{"mirror": mirrorID}, 512)
+		test.AssertMetricWithLabelsEquals(t, p.metrics.unsignedSubtrees, prometheus.Labels{}, 1)
+		test.AssertMetricWithLabelsGreaterThan(t, p.metrics.lastCheckpointCosigned, prometheus.Labels{"mirror": mirrorID}, 0)
+		test.AssertMetricWithLabelsGreaterThan(t, p.metrics.lastSubtreeSigned, prometheus.Labels{"mirror": mirrorID}, 0)
+		test.AssertMetricWithLabelsEquals(t, p.metrics.submitDurations, prometheus.Labels{"mirror": mirrorID, "result": "success"}, 1)
 	})
 }
 
@@ -1000,6 +1021,9 @@ func TestPublishRetriesStore(t *testing.T) {
 	if !latest.Mirrored() {
 		t.Error("cosignature was not stored on the pass after the store failed")
 	}
+
+	test.AssertMetricWithLabelsEquals(t, p.metrics.operationsTotal, prometheus.Labels{"mirror": mirrorID, "operation": "submit_checkpoint", "result": "store_failed"}, 1)
+	test.AssertMetricWithLabelsEquals(t, p.metrics.operationsTotal, prometheus.Labels{"mirror": mirrorID, "operation": "submit_checkpoint", "result": "success"}, 1)
 }
 
 // TestPublishAfterRestart checks that a new publisher, which does not know what
@@ -1253,7 +1277,7 @@ func TestMirrorCosignPartialSubtree(t *testing.T) {
 	srv := source.signSubtreeServer(t, 256, 384, partialHash, partialSignature)
 	defer srv.Close()
 
-	m, err := NewMirrorClient(srv.URL, srv.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err := NewMirrorClient(srv.URL, srv.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1450,7 +1474,7 @@ func TestMirrorCosign(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m, err := NewMirrorClient(srv.URL, srv.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err := NewMirrorClient(srv.URL, srv.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1475,6 +1499,20 @@ func TestMirrorCosign(t *testing.T) {
 	if addCheckpointCalls != 2 || addEntriesCalls != 2 || signSubtreeCalls != 1 {
 		t.Errorf("mirror saw %d add-checkpoint, %d add-entries, and %d sign-subtree calls, want 2, 2, and 1", addCheckpointCalls, addEntriesCalls, signSubtreeCalls)
 	}
+	for _, want := range []struct {
+		endpoint, code string
+	}{
+		{"add-checkpoint", "409"},
+		{"add-checkpoint", "200"},
+		{"add-entries", "202"},
+		{"add-entries", "200"},
+		{"checkpoint", "200"},
+		{"sign-subtree", "200"},
+	} {
+		test.AssertMetricWithLabelsEquals(t, m.metrics.httpResponses, prometheus.Labels{"mirror": mirrorID, "endpoint": want.endpoint, "code": want.code}, 1)
+	}
+	test.AssertMetricWithLabelsEquals(t, m.metrics.entriesUploaded, prometheus.Labels{"mirror": mirrorID}, 700)
+	test.AssertMetricWithLabelsEquals(t, m.metrics.requestDurations, prometheus.Labels{"mirror": mirrorID, "endpoint": "add-entries"}, 2)
 }
 
 // TestMirrorCosignAlreadyMirrored covers a publisher starting over against a
@@ -1519,7 +1557,7 @@ func TestMirrorCosignAlreadyMirrored(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	m, err := NewMirrorClient(srv.URL, srv.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err := NewMirrorClient(srv.URL, srv.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1533,17 +1571,18 @@ func TestMirrorCosignAlreadyMirrored(t *testing.T) {
 	if addEntriesCalls != 2 {
 		t.Errorf("mirror saw %d add-entries calls, want 2", addEntriesCalls)
 	}
+	test.AssertMetricWithLabelsEquals(t, m.metrics.entriesUploaded, prometheus.Labels{"mirror": mirrorID}, float64(source.newer.N))
 }
 
 // TestMirrorCosignErrors covers the client's failure paths, with a mirror that
 // refuses the checkpoint, a mirror demanding an upload_end the checkpoint
 // cannot satisfy, and an unreachable mirror.
 func TestMirrorCosignErrors(t *testing.T) {
-	_, err := NewMirrorClient("", "http://mirror.example", NewSource(nil, testTilePrefix), mirrorID, testKey(t).PublicKey(), 10*time.Second)
+	_, err := NewMirrorClient("", "http://mirror.example", NewSource(nil, testTilePrefix), mirrorID, testKey(t).PublicKey(), 10*time.Second, testMetrics(t))
 	if err == nil {
 		t.Error("NewMirrorClient with an empty base URL = nil error, want error")
 	}
-	_, err = NewMirrorClient("http://mirror.example", "", NewSource(nil, testTilePrefix), mirrorID, testKey(t).PublicKey(), 10*time.Second)
+	_, err = NewMirrorClient("http://mirror.example", "", NewSource(nil, testTilePrefix), mirrorID, testKey(t).PublicKey(), 10*time.Second, testMetrics(t))
 	if err == nil {
 		t.Error("NewMirrorClient with an empty monitoring prefix = nil error, want error")
 	}
@@ -1553,7 +1592,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		http.Error(w, "checkpoint refused", http.StatusForbidden)
 	}))
 	defer refusing.Close()
-	m, err := NewMirrorClient(refusing.URL, refusing.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err := NewMirrorClient(refusing.URL, refusing.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1574,7 +1613,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		fmt.Fprintf(w, "%d\n%d\n\n", source.newer.N, source.newer.N+1)
 	}))
 	defer overshooting.Close()
-	m, err = NewMirrorClient(overshooting.URL, overshooting.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err = NewMirrorClient(overshooting.URL, overshooting.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1595,7 +1634,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		fmt.Fprint(w, "9000\n0\n\n")
 	}))
 	defer mismatched.Close()
-	m, err = NewMirrorClient(mismatched.URL, mismatched.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err = NewMirrorClient(mismatched.URL, mismatched.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1610,7 +1649,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		fmt.Fprintf(w, "%d\n", source.older.N)
 	}))
 	defer conflicting.Close()
-	m, err = NewMirrorClient(conflicting.URL, conflicting.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err = NewMirrorClient(conflicting.URL, conflicting.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1631,7 +1670,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		fmt.Fprintf(w, "%d\n%d\n\n", source.newer.N, uploadStart)
 	}))
 	defer stalled.Close()
-	m, err = NewMirrorClient(stalled.URL, stalled.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err = NewMirrorClient(stalled.URL, stalled.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1644,7 +1683,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 	// back log, not something to submit.
 	accepting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer accepting.Close()
-	m, err = NewMirrorClient(accepting.URL, accepting.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err = NewMirrorClient(accepting.URL, accepting.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1658,7 +1697,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		t.Errorf("SubmitCheckpoint for a tree smaller than the mirror's size = %s, want an error", err)
 	}
 
-	unreachable, err := NewMirrorClient("http://127.0.0.1:1", "http://127.0.0.1:1", NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	unreachable, err := NewMirrorClient("http://127.0.0.1:1", "http://127.0.0.1:1", NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1666,6 +1705,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 	if err == nil {
 		t.Error("SubmitCheckpoint against an unreachable mirror = nil error, want error")
 	}
+	test.AssertMetricWithLabelsEquals(t, unreachable.metrics.httpResponses, prometheus.Labels{"mirror": mirrorID, "endpoint": "add-checkpoint", "code": "request_failed"}, 1)
 
 	// A mirror that cosigns the checkpoint with a zero timestamp.
 	undated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1675,7 +1715,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		w.Write(source.subtreeCosignatureLine)
 	}))
 	defer undated.Close()
-	m, err = NewMirrorClient(undated.URL, undated.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err = NewMirrorClient(undated.URL, undated.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
@@ -1692,7 +1732,7 @@ func TestMirrorCosignErrors(t *testing.T) {
 		w.Write(append(slices.Clone(source.checkpointCosignatureLine), greaseLine...))
 	}))
 	defer greased.Close()
-	m, err = NewMirrorClient(greased.URL, greased.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second)
+	m, err = NewMirrorClient(greased.URL, greased.URL, NewSource(source.fs3, testTilePrefix), mirrorID, source.mirrorKey.PublicKey(), 10*time.Second, testMetrics(t))
 	if err != nil {
 		t.Fatalf("NewMirrorClient: %s", err)
 	}
