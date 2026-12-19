@@ -3,6 +3,8 @@ syntax = "proto3";
 package mtcb;
 option go_package = "github.com/letsencrypt/boulder/mtcb/proto";
 
+import "google/protobuf/duration.proto";
+
 // MTCB constructs already-issued MTCs from database and log data.
 service MTCB {
   // StandaloneReady returns whether a given TBSCertificateLogEntry has sufficient signatures
@@ -10,6 +12,9 @@ service MTCB {
   rpc StandaloneReady(StandaloneReadyRequest) returns (StandaloneReadyResponse) {}
   // GetStandalone returns a standalone certificate.
   rpc GetStandalone(StandaloneRequest) returns (StandaloneResponse) {}
+  // LandmarkReady returns true if a landmark is available for the given cert,
+  // or a Retry-After estimate of when it will be if not.
+  rpc LandmarkReady(LandmarkReadyRequest) returns (LandmarkReadyResponse) {}
   // GetLandmarkRelative returns a landmark-relative certificate.
   rpc GetLandmarkRelative(LandmarkRelativeRequest) returns (LandmarkRelativeResponse) {}
   // GetMetadata returns metadata about a given certificate.
@@ -36,14 +41,27 @@ message StandaloneRequest {
 }
 
 message StandaloneResponse {
-  // Next unused field number: 2
+  // Next unused field number: 3
   bytes certDER = 1;
+  bytes certPropList = 2;
+}
+
+message LandmarkReadyRequest {
+  // Next unused field number: 3
+  string mtcLogID = 1;
+  uint64 mtcSerialNumber = 2;
+}
+
+message LandmarkReadyResponse {
+  // Next unused field number: 3
+  bool ready = 1;
+  google.protobuf.Duration retryAfter = 2;
 }
 
 message LandmarkRelativeRequest {
   // Next unused field number: 3
   string mtcLogID = 1;
-  uint64 serial = 2;
+  uint64 mtcSerialNumber = 2;
 }
 
 message LandmarkRelativeResponse {

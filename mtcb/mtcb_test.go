@@ -275,8 +275,16 @@ func (l *testLog) addSubtree(t *testing.T, start, end int64) *treedb.SubtreeMode
 	return st
 }
 
-// testMTCB returns an mtcb over subtrees and the checkpoint and tiles in fs3.
+// testMTCB returns an mtcb over subtrees and the checkpoint and tiles in fs3,
+// whose issuer has short-lived certificates and so a landmark every hour.
 func testMTCB(t *testing.T, fs3 *bs3test.FakeS3, subtrees []*treedb.SubtreeModel) *mtcb {
+	t.Helper()
+	return testMTCBWithMaxValidity(t, fs3, subtrees, 7*24*time.Hour)
+}
+
+// testMTCBWithMaxValidity is like testMTCB, for an issuer whose longest
+// certificate validity is maxValidity.
+func testMTCBWithMaxValidity(t *testing.T, fs3 simpleS3, subtrees []*treedb.SubtreeModel, maxValidity time.Duration) *mtcb {
 	t.Helper()
 	issuer, err := issuance.NewCertificate(testCA.Cert)
 	if err != nil {
@@ -285,7 +293,15 @@ func testMTCB(t *testing.T, fs3 *bs3test.FakeS3, subtrees []*treedb.SubtreeModel
 	fakeDB := &fakeCheckpointDB{
 		subtrees: subtrees,
 	}
-	m, err := New([]IssuerData{{issuer, fakeDB, fs3}}, blog.NewMock(), clock.NewFake())
+	// A time at which the test log's certificates are valid.
+	fc := clock.NewFake()
+	fc.Set(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+	m, err := New([]IssuerData{{
+		Cert:        issuer,
+		DBConn:      fakeDB,
+		TileStorage: fs3,
+		MaxValidity: maxValidity,
+	}}, blog.NewMock(), fc)
 	if err != nil {
 		t.Fatalf("New: %s", err)
 	}
@@ -391,6 +407,30 @@ func verifyStandalone(t *testing.T, certDER []byte, issuer *x509.Certificate, ex
 		t.Fatalf("verifymtc.Standalone: %s", err)
 	}
 
+	mtcProof := checkIssued(t, certDER, expected)
+	if len(mtcProof.Signatures) != 2 {
+		t.Fatalf("got %d cosignatures, want 2", len(mtcProof.Signatures))
+	}
+	sigsByID := map[string][]byte{}
+	for _, sig := range mtcProof.Signatures {
+		// sig.CosignerID is a DER-encoded relative OID, so stringifying it doesn't
+		// result in anything recognizable, but it still works for use as a map key.
+		sigsByID[string(sig.CosignerID)] = sig.Signature
+	}
+	testLogSig := sigsByID[string(testLogID.CAID().Bytes())]
+	if !bytes.Equal(testLogSig, dbSubtree.MTCASignature) {
+		t.Errorf("MTCA cosignature = %x, want %x", testLogSig, dbSubtree.MTCASignature)
+	}
+	mirrorSig := sigsByID[string(mirrorOID.Bytes())]
+	if !bytes.Equal(mirrorSig, dbSubtree.MirrorSignature) {
+		t.Errorf("mirror cosignature = %x, want %x", mirrorSig, dbSubtree.MirrorSignature)
+	}
+}
+
+// checkIssued checks that certDER is a certificate for expected, and returns
+// its MTCProof.
+func checkIssued(t *testing.T, certDER []byte, expected issued) *proof.MTCProof {
+	t.Helper()
 	cert, err := x509.ParseCertificate(certDER)
 	if err != nil {
 		t.Fatalf("x509.ParseCertificate: %s", err)
@@ -412,23 +452,7 @@ func verifyStandalone(t *testing.T, certDER []byte, issuer *x509.Certificate, ex
 	if err != nil {
 		t.Fatalf("UnmarshalMTCProof: %s", err)
 	}
-	if len(mtcProof.Signatures) != 2 {
-		t.Fatalf("got %d cosignatures, want 2", len(mtcProof.Signatures))
-	}
-	sigsByID := map[string][]byte{}
-	for _, sig := range mtcProof.Signatures {
-		// sig.CosignerID is a DER-encoded relative OID, so stringifying it doesn't
-		// result in anything recognizable, but it still works for use as a map key.
-		sigsByID[string(sig.CosignerID)] = sig.Signature
-	}
-	testLogSig := sigsByID[string(testLogID.CAID().Bytes())]
-	if !bytes.Equal(testLogSig, dbSubtree.MTCASignature) {
-		t.Errorf("MTCA cosignature = %x, want %x", testLogSig, dbSubtree.MTCASignature)
-	}
-	mirrorSig := sigsByID[string(mirrorOID.Bytes())]
-	if !bytes.Equal(mirrorSig, dbSubtree.MirrorSignature) {
-		t.Errorf("mirror cosignature = %x, want %x", mirrorSig, dbSubtree.MirrorSignature)
-	}
+	return mtcProof
 }
 
 // TestGetStandalone checks that every certificate in the log is built from its
@@ -481,6 +505,14 @@ func TestGetStandalone(t *testing.T) {
 					t.Fatalf("GetStandalone for serial %016x: %s", expected.serial, err)
 				}
 				verifyStandalone(t, resp.CertDER, l.issuer, expected, tc.subtree)
+
+				expectProps, err := StandaloneCertProps(testLogID.CAID())
+				if err != nil {
+					t.Fatalf("StandaloneCertProps: %s", err)
+				}
+				if !bytes.Equal(resp.CertPropList, expectProps) {
+					t.Errorf("CertPropList = %x, want %x", resp.CertPropList, expectProps)
+				}
 			})
 		}
 	}
