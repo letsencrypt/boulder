@@ -390,12 +390,8 @@ func (m *mtca) Issue(ctx context.Context, req *mtcapb.IssueRequest) (*mtcapb.Iss
 		return nil, fmt.Errorf("converting identifiers: %s", err)
 	}
 
-	// Placeholder serial; will be omitted from the TBSCertificateLogEntry.
-	serial := [18]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}
-
 	lintCertBytes, _, err := m.issuer.Prepare(profile, &issuance.IssuanceRequest{
 		PublicKey:   issuance.MarshalablePublicKey{PublicKey: key},
-		Serial:      issuance.HexMarshalableBytes(serial[:]),
 		NotBefore:   notBefore,
 		NotAfter:    notAfter,
 		DNSNames:    dnsNames,

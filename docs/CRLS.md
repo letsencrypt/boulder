@@ -30,6 +30,8 @@ Certificates are assigned to shards explicitly at issuance time, with the
 selected shard baked into the certificate as part of its CRLDistributionPoints
 extension. The shard is selected based on taking the (random) low bytes of the
 serial number modulo the number of shards produced by that certificate's issuer.
+For Merkle Tree Certificates, whose serial isn't known yet at that point, the
+shard is selected at random instead.
 
 ## Safety checks
 
