@@ -261,6 +261,38 @@ func TestRequestValid(t *testing.T) {
 			expectedError: "serial must be between 9 and 19 bytes",
 		},
 		{
+			name: "empty serial",
+			issuer: &Issuer{
+				profiles: []string{"modern"},
+			},
+			profile: &Profile{
+				maxValidity: time.Hour * 2,
+			},
+			request: &IssuanceRequest{
+				PublicKey:    MarshalablePublicKey{&ecdsa.PublicKey{}},
+				SubjectKeyId: goodSKID,
+				NotBefore:    fc.Now(),
+				NotAfter:     fc.Now().Add(time.Hour),
+			},
+			expectedError: "serial must be between 9 and 19 bytes",
+		},
+		{
+			name: "empty serial with mtc",
+			issuer: &Issuer{
+				profiles: []string{"modern"},
+			},
+			profile: &Profile{
+				maxValidity: time.Hour * 2,
+				mtc:         true,
+			},
+			request: &IssuanceRequest{
+				PublicKey:    MarshalablePublicKey{&ecdsa.PublicKey{}},
+				SubjectKeyId: goodSKID,
+				NotBefore:    fc.Now(),
+				NotAfter:     fc.Now().Add(time.Hour),
+			},
+		},
+		{
 			name: "good with poison",
 			issuer: &Issuer{
 				profiles: []string{"modern"},
@@ -709,6 +741,71 @@ func TestPrepareMTC(t *testing.T) {
 	})
 	if err == nil {
 		t.Errorf("Prepare() of req with sctList: got nil err, want error")
+	}
+}
+
+func TestPrepareMTCCRLShard(t *testing.T) {
+	fc := clock.NewFake()
+	fc.Set(time.Now())
+
+	pc := defaultProfileConfig()
+	pc.MTC = true
+	pc.IgnoredLints = []string{
+		"n_ct_sct_policy_count_unsatisfied",
+		"w_ext_subject_key_identifier_missing_sub_cert",
+		"e_subscriber_server_certificate_matches_cps_profile",
+	}
+	prof, err := NewProfile(pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	issuerConfig := defaultIssuerConfig()
+	issuerConfig.CRLShards = 3
+	signer, err := newIssuer(issuerConfig, issuerCert, issuerSigner, fc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pk, err := ecdsa.GenerateKey(elliptic.P256(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		serial []byte
+	}{
+		{"empty serial", nil},
+		{"fixed serial", []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := make(map[string]bool)
+			for range 100 {
+				lintCertBytes, _, err := signer.Prepare(prof, &IssuanceRequest{
+					PublicKey: MarshalablePublicKey{pk.Public()},
+					Serial:    tc.serial,
+					DNSNames:  []string{"example.com"},
+					NotBefore: fc.Now(),
+					NotAfter:  fc.Now().Add(time.Hour - time.Second),
+				})
+				if err != nil {
+					t.Fatalf("Prepare(): %s", err)
+				}
+				cert, err := x509.ParseCertificate(lintCertBytes)
+				if err != nil {
+					t.Fatalf("parsing linting certificate: %s", err)
+				}
+				if len(cert.CRLDistributionPoints) != 1 {
+					t.Fatalf("CRLDP=%+v, want one URL", cert.CRLDistributionPoints)
+				}
+				got[cert.CRLDistributionPoints[0]] = true
+			}
+			want := map[string]bool{signer.crlURL(1): true, signer.crlURL(2): true, signer.crlURL(3): true}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("CRL URLs: got %v, want %v", got, want)
+			}
+		})
 	}
 }
 

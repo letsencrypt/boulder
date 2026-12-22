@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -104,7 +105,7 @@ func newTestIssuer(t *testing.T, clk clock.Clock) (*issuance.Issuer, error) {
 		Profiles:   []string{"some profile"},
 		IssuerURL:  "http://ignored.letsencrypt.org",
 		CRLURLBase: "http://ignored.letsencrypt.org/",
-		CRLShards:  1,
+		CRLShards:  128,
 		Location: issuance.IssuerLoc{
 			File:     keyFile,
 			CertFile: certFile,
@@ -1602,6 +1603,39 @@ func TestSequenceSingleEntry(t *testing.T) {
 	verifyCheckpoint(t, m, latest)
 	validateStoredEntries(t, fs3, m.logID.TilePrefix(), latest.TreeSize, got)
 	validateSerialMetadata(t, m, fs3, latest.TreeSize, got)
+}
+
+func TestIssueSpreadsCRLShards(t *testing.T) {
+	m, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	mirrorCosign(t, m)
+
+	const n = 20
+	results := issueMany(t, m, n)
+	err = m.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequencing: %s", err)
+	}
+	collectResults(t, results, n)
+
+	latest := verifyStores(t, m, fs3)
+	crlURL := regexp.MustCompile(`http://ignored\.letsencrypt\.org/\d+\.crl`)
+	urls := make(map[string]int)
+	for _, e := range readStoredEntries(t, fs3, m.logID.TilePrefix(), latest.TreeSize) {
+		if e.TBS() == nil {
+			continue
+		}
+		found := crlURL.FindAll(e.TBS(), -1)
+		if len(found) != 1 {
+			t.Fatalf("got %d CRL URLs in log entry, want 1", len(found))
+		}
+		urls[string(found[0])]++
+	}
+	if len(urls) < 2 {
+		t.Errorf("CRL URLs of %d entries: got %v, want more than one shard", n, urls)
+	}
 }
 
 // TestSequenceAcrossTileBoundary checks batches that start partway through an

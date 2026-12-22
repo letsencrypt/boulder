@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	mrand "math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -174,6 +175,10 @@ func (i *Issuer) requestValid(clk clock.Clock, prof *Profile, req *IssuanceReque
 		return errors.New("NotBefore is in the future")
 	}
 
+	if len(req.Serial) == 0 && prof.mtc {
+		return nil
+	}
+
 	// We use 19 here because a 20-byte serial could produce >20 octets when
 	// encoded in ASN.1. That happens when the first byte is >0x80. See
 	// https://letsencrypt.org/docs/a-warm-welcome-to-asn1-and-der/#integer-encoding
@@ -324,7 +329,12 @@ func (i *Issuer) Prepare(prof *Profile, req *IssuanceRequest) ([]byte, *issuance
 
 	// populate template from the issuance request
 	template.NotBefore, template.NotAfter = req.NotBefore, req.NotAfter
-	template.SerialNumber = big.NewInt(0).SetBytes(req.Serial)
+	serial := req.Serial
+	if len(serial) == 0 && prof.mtc {
+		// Placeholder serial; will be omitted from the TBSCertificateLogEntry.
+		serial = HexMarshalableBytes{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}
+	}
+	template.SerialNumber = big.NewInt(0).SetBytes(serial)
 	if req.CommonName != "" && !prof.omitCommonName {
 		template.Subject.CommonName = req.CommonName
 	}
@@ -376,9 +386,15 @@ func (i *Issuer) Prepare(prof *Profile, req *IssuanceRequest) ([]byte, *issuance
 
 	// Pick a CRL shard based on the serial number modulo the number of shards.
 	// This gives us random distribution that is nonetheless consistent between
-	// precert and cert.
-	shardZeroBased := big.NewInt(0).Mod(template.SerialNumber, big.NewInt(int64(i.crlShards)))
-	shard := int(shardZeroBased.Int64()) + 1
+	// precert and cert. MTCs have no precert and their serial is not known yet,
+	// so pick their shard at random.
+	var shard int
+	if prof.mtc {
+		shard = mrand.IntN(i.crlShards) + 1
+	} else {
+		shardZeroBased := big.NewInt(0).Mod(template.SerialNumber, big.NewInt(int64(i.crlShards)))
+		shard = int(shardZeroBased.Int64()) + 1
+	}
 	template.CRLDistributionPoints = []string{i.crlURL(shard)}
 
 	// check that the tbsCertificate is properly formed by signing it
