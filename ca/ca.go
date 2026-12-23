@@ -12,8 +12,6 @@ import (
 	mrand "math/rand/v2"
 	"slices"
 
-	ct "github.com/google/certificate-transparency-go"
-	cttls "github.com/google/certificate-transparency-go/tls"
 	"github.com/jmhodges/clock"
 	"github.com/miekg/pkcs11"
 	"github.com/prometheus/client_golang/prometheus"
@@ -28,6 +26,7 @@ import (
 	capb "github.com/letsencrypt/boulder/ca/proto"
 	"github.com/letsencrypt/boulder/core"
 	csrlib "github.com/letsencrypt/boulder/csr"
+	"github.com/letsencrypt/boulder/ct"
 	berrors "github.com/letsencrypt/boulder/errors"
 	"github.com/letsencrypt/boulder/goodkey"
 	"github.com/letsencrypt/boulder/identifier"
@@ -379,10 +378,9 @@ func (ca *certificateAuthorityImpl) IssueCertificate(ctx context.Context, req *c
 
 	var scts []ct.SignedCertificateTimestamp
 	for _, singleSCTBytes := range sctResp.SctDER {
-		var sct ct.SignedCertificateTimestamp
-		_, err = cttls.Unmarshal(singleSCTBytes, &sct)
+		sct, err := ct.ParseSCT(singleSCTBytes)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("parsing SCT: %w", err)
 		}
 		scts = append(scts, sct)
 	}

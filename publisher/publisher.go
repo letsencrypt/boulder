@@ -7,37 +7,37 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	ct "github.com/google/certificate-transparency-go"
-	ctClient "github.com/google/certificate-transparency-go/client"
-	"github.com/google/certificate-transparency-go/jsonclient"
-	cttls "github.com/google/certificate-transparency-go/tls"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"github.com/letsencrypt/boulder/core"
+	"github.com/letsencrypt/boulder/ct"
 	"github.com/letsencrypt/boulder/issuance"
 	blog "github.com/letsencrypt/boulder/log"
 	"github.com/letsencrypt/boulder/metrics"
 	pubpb "github.com/letsencrypt/boulder/publisher/proto"
 )
 
-// Log contains the CT client for a particular CT log
+// Log contains everything needed to submit to a particular CT log
 type Log struct {
-	logID  string
-	uri    string
-	client *ctClient.LogClient
+	// logID is the base64 encoding of the log's DER-encoded public key.
+	logID string
+	// uri is the log's base URL, with no trailing slash.
+	uri string
+	// verifier checks that SCTs really were issued by this log.
+	verifier   *ct.Verifier
+	userAgent  string
+	httpClient *http.Client
 }
 
 // cacheKey is a comparable type for use as a key within a logCache. It holds
@@ -56,9 +56,9 @@ type logCache struct {
 	logs map[cacheKey]*Log
 }
 
-// AddLog adds a *Log to the cache by constructing the statName, client and
-// verifier for the given uri & base64 public key.
-func (c *logCache) AddLog(uri, b64PK, userAgent string, logger blog.Logger) (*Log, error) {
+// AddLog adds a *Log to the cache by constructing the client and verifier for
+// the given uri & base64 public key.
+func (c *logCache) AddLog(uri, b64PK, userAgent string) (*Log, error) {
 	// Lock the mutex for reading to check the cache
 	c.RLock()
 	log, present := c.logs[cacheKey{uri, b64PK}]
@@ -74,7 +74,7 @@ func (c *logCache) AddLog(uri, b64PK, userAgent string, logger blog.Logger) (*Lo
 	defer c.Unlock()
 
 	// Construct a Log, add it to the cache, and return it to the caller
-	log, err := NewLog(uri, b64PK, userAgent, logger)
+	log, err := NewLog(uri, b64PK, userAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -89,39 +89,31 @@ func (c *logCache) Len() int {
 	return len(c.logs)
 }
 
-type logAdaptor struct {
-	blog.Logger
-}
-
-func (la logAdaptor) Printf(s string, args ...any) {
-	// Do nothing. `jsonclient`'s logs are all variations of "backing off", and add lots of noise
-	// when a CT log is unavailable.
-}
-
 // NewLog returns an initialized Log struct
-func NewLog(uri, b64PK, userAgent string, logger blog.Logger) (*Log, error) {
+func NewLog(uri, b64PK, userAgent string) (*Log, error) {
 	url, err := url.Parse(uri)
 	if err != nil {
 		return nil, err
 	}
-	url.Path = strings.TrimSuffix(url.Path, "/")
+	url.Path = strings.TrimRight(url.Path, "/")
 
 	derPK, err := base64.StdEncoding.DecodeString(b64PK)
 	if err != nil {
 		return nil, err
 	}
 
-	opts := jsonclient.Options{
-		Logger:       logAdaptor{logger},
-		PublicKeyDER: derPK,
-		UserAgent:    userAgent,
+	verifier, err := ct.NewVerifier(derPK)
+	if err != nil {
+		return nil, fmt.Errorf("making CT log signature verifier: %w", err)
 	}
+
 	httpClient := &http.Client{
 		// We set the HTTP client timeout to about half of what we expect
 		// the gRPC timeout to be set to. This allows us to retry the
 		// request at least twice in the case where the server we are
 		// talking to is simply hanging indefinitely.
-		Timeout: time.Minute*2 + time.Second*30,
+		Timeout:       time.Minute*2 + time.Second*30,
+		CheckRedirect: checkRedirect,
 		// We provide a new Transport for each Client so that different logs don't
 		// share a connection pool. This shouldn't matter, but we occasionally see a
 		// strange bug where submission to all logs hangs for about fifteen minutes.
@@ -150,20 +142,14 @@ func NewLog(uri, b64PK, userAgent string, logger blog.Logger) (*Log, error) {
 			TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
 		},
 	}
-	client, err := ctClient.New(url.String(), httpClient, opts)
-	if err != nil {
-		return nil, fmt.Errorf("making CT client: %s", err)
-	}
 
 	return &Log{
-		logID:  b64PK,
-		uri:    url.String(),
-		client: client,
+		logID:      b64PK,
+		uri:        url.String(),
+		verifier:   verifier,
+		userAgent:  userAgent,
+		httpClient: httpClient,
 	}, nil
-}
-
-type ctSubmissionRequest struct {
-	Chain []string `json:"chain"`
 }
 
 type pubMetrics struct {
@@ -196,9 +182,12 @@ func initMetrics(stats prometheus.Registerer) *pubMetrics {
 // Impl defines a Publisher
 type Impl struct {
 	pubpb.UnsafePublisherServer
-	log           blog.Logger
-	userAgent     string
-	issuerBundles map[issuance.NameID][]ct.ASN1Cert
+	log       blog.Logger
+	userAgent string
+	// issuerBundles maps each issuer to the DER encodings of the certificates
+	// which should be submitted to logs alongside anything it issues: the
+	// issuer itself, followed by the rest of its chain.
+	issuerBundles map[issuance.NameID][][]byte
 	ctLogsCache   logCache
 	metrics       *pubMetrics
 }
@@ -208,7 +197,7 @@ var _ pubpb.PublisherServer = (*Impl)(nil)
 // New creates a Publisher that will submit certificates
 // to requested CT logs
 func New(
-	bundles map[issuance.NameID][]ct.ASN1Cert,
+	bundles map[issuance.NameID][][]byte,
 	userAgent string,
 	logger blog.Logger,
 	stats prometheus.Registerer,
@@ -237,7 +226,7 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 		return nil, err
 	}
 
-	chain := []ct.ASN1Cert{{Data: req.Der}}
+	chain := [][]byte{req.Der}
 	id := issuance.IssuerNameID(cert)
 	issuerBundle, ok := pub.issuerBundles[id]
 	if !ok {
@@ -248,7 +237,7 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 	// Add a log URL/pubkey to the cache, if already present the
 	// existing *Log will be returned, otherwise one will be constructed, added
 	// and returned.
-	ctLog, err := pub.ctLogsCache.AddLog(req.LogURL, req.LogPublicKey, pub.userAgent, pub.log)
+	ctLog, err := pub.ctLogsCache.AddLog(req.LogURL, req.LogPublicKey, pub.userAgent)
 	if err != nil {
 		return nil, fmt.Errorf("adding CT log to internal cache: %s", err)
 	}
@@ -259,9 +248,9 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 			return nil, err
 		}
 		var body string
-		rspErr, ok := errors.AsType[jsonclient.RspError](err)
-		if ok && rspErr.StatusCode < 500 {
-			body = string(rspErr.Body)
+		rspErr, ok := errors.AsType[responseError](err)
+		if ok && rspErr.statusCode < 500 {
+			body = string(rspErr.body)
 		}
 		pub.log.InfoObject("Failed to submit certificate to CT log", struct {
 			LogURL string
@@ -275,7 +264,7 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 		return nil, err
 	}
 
-	sctBytes, err := cttls.Marshal(*sct)
+	sctBytes, err := sct.Marshal()
 	if err != nil {
 		return nil, err
 	}
@@ -284,17 +273,14 @@ func (pub *Impl) SubmitToSingleCTWithResult(ctx context.Context, req *pubpb.Requ
 
 func (pub *Impl) singleLogSubmit(
 	ctx context.Context,
-	chain []ct.ASN1Cert,
+	chain [][]byte,
 	kind pubpb.SubmissionType,
 	ctLog *Log,
 ) (*ct.SignedCertificateTimestamp, error) {
-	submissionMethod := ctLog.client.AddChain
-	if kind == pubpb.SubmissionType_sct || kind == pubpb.SubmissionType_info {
-		submissionMethod = ctLog.client.AddPreChain
-	}
+	precert := kind == pubpb.SubmissionType_sct || kind == pubpb.SubmissionType_info
 
 	start := time.Now()
-	sct, err := submissionMethod(ctx, chain)
+	sct, err := ctLog.submit(ctx, chain, precert)
 	took := time.Since(start).Seconds()
 	if err != nil {
 		status := "error"
@@ -302,9 +288,9 @@ func (pub *Impl) singleLogSubmit(
 			status = "canceled"
 		}
 		httpStatus := ""
-		rspError, ok := errors.AsType[ctClient.RspError](err)
-		if ok && rspError.StatusCode != 0 {
-			httpStatus = fmt.Sprintf("%d", rspError.StatusCode)
+		rspError, ok := errors.AsType[responseError](err)
+		if ok && rspError.statusCode != 0 {
+			httpStatus = fmt.Sprintf("%d", rspError.statusCode)
 		}
 		pub.metrics.submissionLatency.With(prometheus.Labels{
 			"log":         ctLog.uri,
@@ -343,74 +329,74 @@ func (pub *Impl) singleLogSubmit(
 // CreateTestingSignedSCT is used by both the publisher tests and ct-test-serv, which is
 // why it is exported. It creates a signed SCT based on the provided chain.
 func CreateTestingSignedSCT(req []string, k *ecdsa.PrivateKey, precert bool, timestamp time.Time) []byte {
-	chain := make([]ct.ASN1Cert, len(req))
+	chain := make([][]byte, len(req))
 	for i, str := range req {
 		b, err := base64.StdEncoding.DecodeString(str)
 		if err != nil {
 			panic("cannot decode chain")
 		}
-		chain[i] = ct.ASN1Cert{Data: b}
+		chain[i] = b
+	}
+	if len(chain) == 0 {
+		panic("chain is empty")
 	}
 
-	// Generate the internal leaf entry for the SCT
-	etype := ct.X509LogEntryType
-	if precert {
-		etype = ct.PrecertLogEntryType
-	}
-	leaf, err := ct.MerkleTreeLeafFromRawChain(chain, etype, 0)
-	if err != nil {
-		panic(fmt.Sprintf("failed to create leaf: %s", err))
-	}
-
-	// Sign the SCT
 	rawKey, _ := x509.MarshalPKIXPublicKey(&k.PublicKey)
 	logID := sha256.Sum256(rawKey)
 	timestampMillis := uint64(timestamp.UnixMilli())
-	serialized, _ := ct.SerializeSCTSignatureInput(ct.SignedCertificateTimestamp{
-		SCTVersion: ct.V1,
-		LogID:      ct.LogID{KeyID: logID},
-		Timestamp:  timestampMillis,
-	}, ct.LogEntry{Leaf: *leaf})
-	hashed := sha256.Sum256(serialized)
-	var ecdsaSig struct {
-		R, S *big.Int
+	sct := ct.SignedCertificateTimestamp{
+		LogID:     logID,
+		Timestamp: timestampMillis,
 	}
-	ecdsaSig.R, ecdsaSig.S, _ = ecdsa.Sign(rand.Reader, k, hashed[:])
-	sig, _ := asn1.Marshal(ecdsaSig)
 
-	// The ct.SignedCertificateTimestamp object doesn't have the needed
-	// `json` tags to properly marshal so we need to transform in into
-	// a struct that does before we can send it off
-	var jsonSCTObj struct {
-		SCTVersion ct.Version `json:"sct_version"`
-		ID         string     `json:"id"`
-		Timestamp  uint64     `json:"timestamp"`
-		Extensions string     `json:"extensions"`
-		Signature  string     `json:"signature"`
+	// Compute the data which the SCT's signature covers.
+	var serialized []byte
+	var err error
+	if precert {
+		if len(chain) < 2 {
+			panic("no issuer cert available for precert")
+		}
+		serialized, err = sct.SignatureInputForPrecertificate(chain[0], chain[1])
+	} else {
+		serialized, err = sct.SignatureInputForCertificate(chain[0])
 	}
-	jsonSCTObj.SCTVersion = ct.V1
+	if err != nil {
+		panic(fmt.Sprintf("failed to create signature input: %s", err))
+	}
+
+	// Sign the SCT
+	hashed := sha256.Sum256(serialized)
+	sig, _ := ecdsa.SignASN1(rand.Reader, k, hashed[:])
+
+	// Build the JSON form of the SCT, as returned by a log's add-chain and
+	// add-pre-chain endpoints.
+	var jsonSCTObj struct {
+		SCTVersion uint8  `json:"sct_version"`
+		ID         string `json:"id"`
+		Timestamp  uint64 `json:"timestamp"`
+		Extensions string `json:"extensions"`
+		Signature  string `json:"signature"`
+	}
+	jsonSCTObj.SCTVersion = 0
 	jsonSCTObj.ID = base64.StdEncoding.EncodeToString(logID[:])
 	jsonSCTObj.Timestamp = timestampMillis
-	ds := ct.DigitallySigned{
-		Algorithm: cttls.SignatureAndHashAlgorithm{
-			Hash:      cttls.SHA256,
-			Signature: cttls.ECDSA,
-		},
-		Signature: sig,
-	}
-	jsonSCTObj.Signature, _ = ds.Base64String()
+	ds, _ := ct.DigitallySigned{
+		HashAlgorithm:      ct.SHA256,
+		SignatureAlgorithm: ct.ECDSA,
+		Signature:          sig,
+	}.Marshal()
+	jsonSCTObj.Signature = base64.StdEncoding.EncodeToString(ds)
 
 	jsonSCT, _ := json.Marshal(jsonSCTObj)
 	return jsonSCT
 }
 
-// GetCTBundleForChain takes a slice of *issuance.Certificate(s)
-// representing a certificate chain and returns a slice of
-// ct.ASN1Cert(s) in the same order
-func GetCTBundleForChain(chain []*issuance.Certificate) []ct.ASN1Cert {
-	var ctBundle []ct.ASN1Cert
+// GetCTBundleForChain takes a slice of *issuance.Certificate(s) representing a
+// certificate chain and returns the DER encoding of each, in the same order.
+func GetCTBundleForChain(chain []*issuance.Certificate) [][]byte {
+	var ctBundle [][]byte
 	for _, cert := range chain {
-		ctBundle = append(ctBundle, ct.ASN1Cert{Data: cert.Raw})
+		ctBundle = append(ctBundle, cert.Raw)
 	}
 	return ctBundle
 }
