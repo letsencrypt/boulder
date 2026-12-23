@@ -109,8 +109,9 @@ from the pool.
 In addition to running as a singleton, the MTCA has a last-ditch protection
 against forking: the lock-and-check on the `latestCheckpoint` row. This happens
 before anything is committed to the database or signed. We also will error if
-the checkpoint signed note fails a compare-and-swap, but at that point the fork
-has been signed already.
+the checkpoint signed note fails a compare-and-swap and the note in tile storage
+is not the one we were writing, but at that point the fork has been signed
+already.
 
 ## MTCB behavior
 
