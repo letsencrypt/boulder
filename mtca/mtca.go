@@ -953,8 +953,9 @@ func (m *mtca) checkpointNote(tree tlog.Tree, mtcaCosignatureLine []byte) ([]byt
 	return signedNote, nil
 }
 
-// readCheckpoint returns the checkpoint signed note from tile storage and its ETag.
-func (m *mtca) readCheckpoint(ctx context.Context) (*checkpoint.Checkpoint, string, error) {
+// readCheckpointBytes returns the bytes of the checkpoint signed note from tile
+// storage and their ETag, without validating them.
+func (m *mtca) readCheckpointBytes(ctx context.Context) ([]byte, string, error) {
 	bucket := m.s3c.Bucket()
 	path := m.logID.CheckpointPath()
 	out, err := m.s3c.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &path})
@@ -971,6 +972,17 @@ func (m *mtca) readCheckpoint(ctx context.Context) (*checkpoint.Checkpoint, stri
 		// This should never happen. Every read returns the ETag.
 		return nil, "", fmt.Errorf("reading s3://%s/%s: no ETag", bucket, path)
 	}
+	return served, *out.ETag, nil
+}
+
+// readCheckpoint returns the checkpoint signed note from tile storage and its ETag.
+func (m *mtca) readCheckpoint(ctx context.Context) (*checkpoint.Checkpoint, string, error) {
+	served, etag, err := m.readCheckpointBytes(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	bucket := m.s3c.Bucket()
+	path := m.logID.CheckpointPath()
 	cp, _, err := checkpoint.Open(served, m.verifier)
 	if err != nil {
 		return nil, "", fmt.Errorf("validating checkpoint from s3://%s/%s: %s", bucket, path, err)
@@ -979,7 +991,7 @@ func (m *mtca) readCheckpoint(ctx context.Context) (*checkpoint.Checkpoint, stri
 		return nil, "", fmt.Errorf("validating checkpoint from s3://%s/%s: got origin %q, want %q",
 			bucket, path, cp.Origin, m.logID.Origin())
 	}
-	return cp, *out.ETag, nil
+	return cp, etag, nil
 }
 
 // writeCheckpoint stores signedNote as the served checkpoint.
@@ -989,6 +1001,11 @@ func (m *mtca) readCheckpoint(ctx context.Context) (*checkpoint.Checkpoint, stri
 // ErrCheckpointChanged when a checkpoint is already served but prevETag is
 // empty, or when the served checkpoint's ETag is not prevETag, including when
 // none is served.
+//
+// The exception is a refused write whose signedNote is already served: if a
+// checkpoint is served and reading it back gives exactly the bytes of
+// signedNote, writeCheckpoint returns nil. This happens when the S3 client
+// retries a write that landed but whose response was late.
 func (m *mtca) writeCheckpoint(ctx context.Context, signedNote []byte, prevETag string) (err error) {
 	start := m.clk.Now()
 	defer func() {
@@ -1021,6 +1038,18 @@ func (m *mtca) writeCheckpoint(ctx context.Context, signedNote []byte, prevETag 
 	out, err := m.s3c.PutObject(ctx, input)
 	if err != nil {
 		respErr, ok := errors.AsType[*awshttp.ResponseError](err)
+		if ok && respErr.HTTPStatusCode() == http.StatusPreconditionFailed {
+			// The S3 client also gets this answer when it retries a write that
+			// landed but whose response was late. If signedNote is what is
+			// served now, the write succeeded.
+			served, _, readErr := m.readCheckpointBytes(ctx)
+			if readErr != nil {
+				return fmt.Errorf("writing s3://%s/%s: %w; %s", bucket, path, ErrCheckpointChanged, readErr)
+			}
+			if bytes.Equal(served, signedNote) {
+				return nil
+			}
+		}
 		if ok && (respErr.HTTPStatusCode() == http.StatusPreconditionFailed || respErr.HTTPStatusCode() == http.StatusNotFound) {
 			// The served checkpoint is not the one prevETag describes, or none
 			// is served.

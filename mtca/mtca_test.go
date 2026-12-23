@@ -536,10 +536,44 @@ func issueMany(t *testing.T, m *mtca, n int) <-chan issueResult {
 	return ch
 }
 
+// retryS3 wraps a bs3test.FakeS3. A PutObject to key that succeeds is sent a
+// second time and the second answer is returned, like an S3 client that
+// retries a write which landed but whose response was late. While failGet is
+// set, GetObject fails with errInjected.
+type retryS3 struct {
+	*bs3test.FakeS3
+	key     string
+	failGet bool
+}
+
+func (r *retryS3) PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	if *params.Key != r.key {
+		return r.FakeS3.PutObject(ctx, params, optFns...)
+	}
+	_, err := r.FakeS3.PutObject(ctx, params, optFns...)
+	if err != nil {
+		return nil, err
+	}
+	_, err = params.Body.(io.Seeker).Seek(0, io.SeekStart)
+	if err != nil {
+		return nil, err
+	}
+	return r.FakeS3.PutObject(ctx, params, optFns...)
+}
+
+func (r *retryS3) GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if r.failGet {
+		return nil, errInjected
+	}
+	return r.FakeS3.GetObject(ctx, params, optFns...)
+}
+
 // TestWriteCheckpoint checks that writeCheckpoint creates the checkpoint only
 // when given no ETag, replaces only the checkpoint whose ETag is prevETag, and
 // otherwise returns ErrCheckpointChanged without writing. ETags come from
-// readCheckpoint, as they do in promote().
+// readCheckpoint, as they do in promote(). It also checks that a write which
+// lands, and whose retry is then refused, succeeds unless the served checkpoint
+// can't be read.
 func TestWriteCheckpoint(t *testing.T) {
 	m, fs3, err := setup(t)
 	if err != nil {
@@ -613,6 +647,18 @@ func TestWriteCheckpoint(t *testing.T) {
 		t.Errorf("stored checkpoint = %q, want the other writer's %q", fs3.Objects[key].Data, "foreign note\n")
 	}
 
+	// Another signature of the tree being written is another checkpoint: the
+	// bytes are compared, not the trees.
+	ours, theirs := signedNote(4), signedNote(4)
+	if bytes.Equal(ours, theirs) {
+		t.Fatal("two signatures of one tree have the same bytes")
+	}
+	fs3.Objects[key] = bs3test.StoredObject{Data: theirs, ETag: "\"theirs\""}
+	err = m.writeCheckpoint(t.Context(), ours, second)
+	if !errors.Is(err, ErrCheckpointChanged) || !bytes.Equal(fs3.Objects[key].Data, theirs) {
+		t.Errorf("writeCheckpoint over another signature of the same tree = %v, want ErrCheckpointChanged and the served checkpoint kept", err)
+	}
+
 	delete(fs3.Objects, key)
 	err = m.writeCheckpoint(t.Context(), signedNote(5), second)
 	if !errors.Is(err, ErrCheckpointChanged) {
@@ -622,6 +668,54 @@ func TestWriteCheckpoint(t *testing.T) {
 	if ok {
 		t.Error("writeCheckpoint with an ETag created a checkpoint where none was served")
 	}
+
+	// From here on each write lands, and the S3 client's retry of it is
+	// refused because the served checkpoint is already the new one.
+	rs3 := &retryS3{FakeS3: fs3, key: key}
+	m.s3c = rs3
+	err = m.writeCheckpoint(t.Context(), signedNote(6), "")
+	if err != nil {
+		t.Fatalf("writing the first checkpoint with a retry: %s", err)
+	}
+	sixth := readETag(6)
+
+	err = m.writeCheckpoint(t.Context(), signedNote(7), sixth)
+	if err != nil {
+		t.Fatalf("replacing the checkpoint with a retry: %s", err)
+	}
+	seventh := readETag(7)
+
+	// Without reading the served checkpoint, the refusal stands.
+	rs3.failGet = true
+	err = m.writeCheckpoint(t.Context(), signedNote(8), seventh)
+	if !errors.Is(err, ErrCheckpointChanged) || !strings.Contains(err.Error(), errInjected.Error()) {
+		t.Errorf("writeCheckpoint with a retry and a failing read = %v, want ErrCheckpointChanged and the injected fault", err)
+	}
+}
+
+// TestSequenceRetriedCheckpointWrite checks that a batch is issued when the
+// write of its checkpoint lands and the S3 client's retry of it is refused.
+func TestSequenceRetriedCheckpointWrite(t *testing.T) {
+	m, fs3, err := setup(t)
+	if err != nil {
+		t.Fatalf("setup: %s", err)
+	}
+	m.s3c = &retryS3{FakeS3: fs3, key: m.logID.CheckpointPath()}
+	mirrorCosign(t, m)
+
+	m.pool.maxSize = 2
+	results := issueMany(t, m, 2)
+	err = m.sequence(t.Context())
+	if err != nil {
+		t.Fatalf("sequence with a retried checkpoint write: %s", err)
+	}
+	got := collectResults(t, results, 2)
+	checkSubtreesCoverResults(t, m, got)
+	latest := verifyStores(t, m, fs3)
+	if latest.TreeSize != 3 {
+		t.Errorf("latest checkpoint: got tree size %d, want 3", latest.TreeSize)
+	}
+	verifyCheckpoint(t, m, latest)
 }
 
 // TestInitLogRefusesServedCheckpoint checks that InitLog fails when a
