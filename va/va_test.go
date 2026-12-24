@@ -638,6 +638,8 @@ func TestMultiVA(t *testing.T) {
 		PrimaryUA           string
 		ExpectedProbType    string
 		ExpectedLogContains string
+		// ExpectedDetailSuffix is the expected ending of the problem detail.
+		ExpectedDetailSuffix string
 	}{
 		{
 			// With local and all remote VAs working there should be no problem.
@@ -730,9 +732,10 @@ func TestMultiVA(t *testing.T) {
 				{ua: pass, rir: lacnic, dns: &ipFakeDNS{}},
 				{ua: fail, rir: afrinic, dns: &ipFakeDNS{}},
 			},
-			PrimaryUA:           pass,
-			ExpectedProbType:    string(probs.UnauthorizedProblem),
-			ExpectedLogContains: "During secondary validation: The key authorization file from the server",
+			PrimaryUA:            pass,
+			ExpectedProbType:     string(probs.UnauthorizedProblem),
+			ExpectedLogContains:  "During secondary validation: The key authorization file from the server",
+			ExpectedDetailSuffix: "(2/5 perspectives corroborated)",
 		},
 		{
 			// If one remote VA cancels, it should succeed
@@ -796,6 +799,10 @@ func TestMultiVA(t *testing.T) {
 			} else if res.Problem != nil && tc.ExpectedProbType != "" {
 				// That result should match expected.
 				test.AssertEquals(t, res.Problem.ProblemType, tc.ExpectedProbType)
+			}
+
+			if tc.ExpectedDetailSuffix != "" && (res.Problem == nil || !strings.HasSuffix(res.Problem.Detail, tc.ExpectedDetailSuffix)) {
+				t.Errorf("expected problem detail ending in %q, got %v", tc.ExpectedDetailSuffix, res.Problem)
 			}
 
 			if tc.ExpectedLogContains != "" {

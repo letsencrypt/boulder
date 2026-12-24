@@ -712,8 +712,9 @@ func (va *ValidationAuthorityImpl) doRemoteOperation(ctx context.Context, op rem
 		return summarizeMPIC(passed, failed, passedRIRs), probs.ServerInternal(
 			"During secondary validation: validation failed but the problem is unavailable")
 	}
-	firstProb.Detail = fmt.Sprintf("During secondary validation: %s", firstProb.Detail)
-	return summarizeMPIC(passed, failed, passedRIRs), firstProb
+	summary := summarizeMPIC(passed, failed, passedRIRs)
+	firstProb.Detail = fmt.Sprintf("During secondary validation: %s (%s perspectives corroborated)", firstProb.Detail, summary.QuorumResult)
+	return summary, firstProb
 }
 
 // validationLogEvent is a struct that contains the information needed to log
