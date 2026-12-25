@@ -5,22 +5,35 @@ at https://github.com/letsencrypt/validator.
 
 ## Usage
 
-By default Boulder validates config files for all components with a registered
-validator. Validating a config file for a given component is as simple as
-running the component directly:
-
-```shell
-$ ./bin/boulder-observer -config test/config-next/observer.yml
-Error validating config file "test/config-next/observer.yml": Key: 'ObsConf.MonConfs[1].Kind' Error:Field validation for 'Kind' failed on the 'oneof' tag
-```
-
-or by running the `boulder` binary and passing the component name as a
-subcommand:
+By default Boulder validates the config file passed with `-config` each time it
+starts a component with a registered validator. If the config file is not valid,
+the component is not started:
 
 ```shell
 $ ./bin/boulder boulder-observer -config test/config-next/observer.yml
-Error validating config file "test/config-next/observer.yml": Key: 'ObsConf.MonConfs[1].Kind' Error:Field validation for 'Kind' failed on the 'oneof' tag
+Error validating config file "test/config-next/observer.yml" for command "boulder-observer": Key: 'ObsConf.MonConfs[1].Kind' Error:Field validation for 'Kind' failed on the 'oneof' tag
 ```
+
+To validate a config file without starting the component, for instance as a
+pre-deploy check, add the `-checkConfig` flag:
+
+```shell
+$ ./bin/boulder boulder-observer -checkConfig -config test/config-next/observer.yml
+Error checking config: validating config file "test/config-next/observer.yml" for command "boulder-observer": Key: 'ObsConf.MonConfs[1].Kind' Error:Field validation for 'Kind' failed on the 'oneof' tag
+```
+
+If the config file is valid, this prints nothing and exits with status 0.
+Otherwise it prints an error to stderr and exits with a non-zero status. It also
+fails if the subcommand is unknown, if no `-config` flag is provided, or if the
+component has no registered validator (e.g. `crl-checker` and
+`reversed-hostname-checker`).
+
+`-checkConfig` performs the same validation as is done by default before a
+component starts: it strictly parses the file, rejecting unknown fields, and
+enforces the `validate` struct tags. It does not perform any checks which a
+component makes later in its startup, such as loading the other files named in
+its config or connecting to its database and gRPC backends. A config file which
+passes may still fail to start the component.
 
 ## Struct Tag Tips
 

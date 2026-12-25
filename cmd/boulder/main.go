@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"strings"
 
 	_ "github.com/letsencrypt/boulder/cmd/bad-key-revoker"
@@ -73,11 +76,75 @@ func getConfigPath() string {
 	return ""
 }
 
+// checkConfigRequested returns true if the -checkConfig flag was provided on the
+// command line.
+func checkConfigRequested() bool {
+	return slices.Contains(os.Args, "--checkConfig") || slices.Contains(os.Args, "-checkConfig")
+}
+
+// checkConfig validates the config file for the given command. Unlike
+// readAndValidateConfigFile, it returns an error if there is nothing to validate
+// or no ConfigValidator to validate it with, so that a nil error always means
+// that the file was actually checked.
+func checkConfig(command, config string) error {
+	if cmd.LookupConfigValidator(command) == nil {
+		return fmt.Errorf("command %q does not have a config validator", command)
+	}
+	if config == "" {
+		return errors.New("-checkConfig requires a config file, provided with -config")
+	}
+	err := readAndValidateConfigFile(command, config)
+	if err != nil {
+		return fmt.Errorf("validating config file %q for command %q: %w", config, command, err)
+	}
+	return nil
+}
+
+// runCommand validates the config file named in os.Args, if there is one and the
+// command has a registered ConfigValidator, and then calls commandFunc, the
+// function registered for the given command. If the -checkConfig flag is present
+// in os.Args, it returns after validation, without calling commandFunc. Errors
+// are written to stderr. It returns the status code that the process should exit
+// with.
+func runCommand(command string, commandFunc func(), stderr io.Writer) int {
+	if commandFunc == nil {
+		fmt.Fprintf(stderr, "Unknown subcommand %q.\n", command)
+		return 1
+	}
+
+	config := getConfigPath()
+
+	if checkConfigRequested() {
+		// The components don't know about this flag, so it must be handled before
+		// commandFunc parses the command line.
+		err := checkConfig(command, config)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error checking config: %s\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if config != "" {
+		// Config flag passed.
+		err := readAndValidateConfigFile(command, config)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error validating config file %q for command %q: %s\n", config, command, err)
+			return 1
+		}
+	}
+
+	commandFunc()
+	return 0
+}
+
 var boulderUsage = fmt.Sprintf(`Usage: %s <subcommand> [flags]
 
   Each boulder component has its own subcommand. Use --list to see
   a list of the available components. Use <subcommand> --help to
-  see the usage for a specific component.
+  see the usage for a specific component. Use <subcommand>
+  -checkConfig -config <file> to validate a component's config
+  file without starting the component.
 `,
 	core.Command())
 
@@ -110,20 +177,11 @@ func main() {
 	command := os.Args[1]
 	os.Args = os.Args[1:]
 
-	config := getConfigPath()
-	if config != "" {
-		// Config flag passed.
-		err := readAndValidateConfigFile(command, config)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error validating config file %q for command %q: %s\n", config, command, err)
-			os.Exit(1)
-		}
+	code := runCommand(command, cmd.LookupCommand(command), os.Stderr)
+	if code != 0 || checkConfigRequested() {
+		// When checking a config, exit directly even on success. Returning would
+		// run AuditPanic, which writes to syslog and panics if it isn't available,
+		// as may be the case on a host which doesn't run Boulder.
+		os.Exit(code)
 	}
-
-	commandFunc := cmd.LookupCommand(command)
-	if commandFunc == nil {
-		fmt.Fprintf(os.Stderr, "Unknown subcommand %q.\n", command)
-		os.Exit(1)
-	}
-	commandFunc()
 }
