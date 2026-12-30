@@ -20,7 +20,7 @@ const (
 	// Version identifies the current library version.
 	// This is a pro forma convention given that Go dependencies
 	// tends to be fetched directly from the repo.
-	Version = "0.50.4"
+	Version = "1.0.0"
 
 	// NormalType represents a normal rule such as "com"
 	NormalType = 1
@@ -533,7 +533,12 @@ type cookiejarList struct {
 // PublicSuffix implements cookiejar.PublicSuffixList.
 func (l cookiejarList) PublicSuffix(domain string) string {
 	rule := l.List.Find(domain, nil)
-	return rule.Decompose(domain)[1]
+	suffix := rule.Decompose(domain)[1]
+	// Decompose returns no suffix when the domain is itself a public suffix or ends with a dot.
+	if suffix == "" && !strings.HasSuffix(domain, ".") {
+		return domain
+	}
+	return suffix
 }
 
 // PublicSuffix implements cookiejar.String.
