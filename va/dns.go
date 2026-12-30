@@ -21,6 +21,34 @@ import (
 	"github.com/letsencrypt/boulder/identifier"
 )
 
+// usableAddrs returns the addresses, out of those found in hostname's records of
+// the given type, which are not in a reserved address block. If there are none,
+// it returns an error. If that's because every address was reserved, the error
+// says which block the first of them belongs to, so that subscribers whose
+// records point at e.g. a private address can tell what's wrong with them.
+func (va *ValidationAuthorityImpl) usableAddrs(hostname string, rrType string, addrs []netip.Addr) ([]netip.Addr, error) {
+	var usable []netip.Addr
+	var firstReserved error
+	for _, addr := range addrs {
+		err := iana.IsReservedAddr(addr)
+		if err != nil && !va.allowRestrictedAddrs {
+			if firstReserved == nil {
+				firstReserved = fmt.Errorf("%s: %w", addr, err)
+			}
+			continue
+		}
+		usable = append(usable, addr)
+	}
+
+	if len(usable) > 0 {
+		return usable, nil
+	}
+	if firstReserved != nil {
+		return nil, fmt.Errorf("no valid %s records found for %s: %w", rrType, hostname, firstReserved)
+	}
+	return nil, fmt.Errorf("no valid %s records found for %s", rrType, hostname)
+}
+
 // getAddr queries for all A/AAAA records associated with hostname, and returns
 // all valid addresses resolved and the addresses of all resolvers used. If
 // there is an error resolving the hostname, or if no usable IP addresses are
@@ -56,27 +84,17 @@ func (va *ValidationAuthorityImpl) getAddrs(ctx context.Context, hostname string
 	var addrsA []netip.Addr
 	if errA == nil {
 		for _, rr := range resA.Final {
-			addr := netip.AddrFrom4([4]byte(rr.A.To4()))
-			if addr.IsValid() && (iana.IsReservedAddr(addr) == nil || va.allowRestrictedAddrs) {
-				addrsA = append(addrsA, addr)
-			}
+			addrsA = append(addrsA, netip.AddrFrom4([4]byte(rr.A.To4())))
 		}
-		if len(addrsA) == 0 {
-			errA = fmt.Errorf("no valid A records found for %s", hostname)
-		}
+		addrsA, errA = va.usableAddrs(hostname, "A", addrsA)
 	}
 
 	var addrsAAAA []netip.Addr
 	if errAAAA == nil {
 		for _, rr := range resAAAA.Final {
-			addr := netip.AddrFrom16([16]byte(rr.AAAA.To16()))
-			if addr.IsValid() && (iana.IsReservedAddr(addr) == nil || va.allowRestrictedAddrs) {
-				addrsAAAA = append(addrsAAAA, addr)
-			}
+			addrsAAAA = append(addrsAAAA, netip.AddrFrom16([16]byte(rr.AAAA.To16())))
 		}
-		if len(addrsAAAA) == 0 {
-			errAAAA = fmt.Errorf("no valid AAAA records found for %s", hostname)
-		}
+		addrsAAAA, errAAAA = va.usableAddrs(hostname, "AAAA", addrsAAAA)
 	}
 
 	if errA != nil && errAAAA != nil {

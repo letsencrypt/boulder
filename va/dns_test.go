@@ -2,7 +2,9 @@ package va
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/letsencrypt/boulder/bdns"
+	berrors "github.com/letsencrypt/boulder/errors"
 	"github.com/letsencrypt/boulder/identifier"
 	"github.com/letsencrypt/boulder/metrics"
 	"github.com/letsencrypt/boulder/probs"
@@ -207,6 +210,139 @@ func TestDNS01ValidationNoAuthorityOK(t *testing.T) {
 	_, prob := va.validateDNS01(ctx, identifier.NewDNS("no-authority-dns01.com"), expectedKeyAuthorization)
 
 	test.Assert(t, prob == nil, "Should be valid.")
+}
+
+// addrsFakeDNS returns the same addresses for every hostname.
+type addrsFakeDNS struct {
+	bdns.Client
+	v4   []net.IP
+	v6   []net.IP
+	errA error
+}
+
+func (c *addrsFakeDNS) LookupA(_ context.Context, _ string) (*bdns.Result[*dns.A], string, error) {
+	if c.errA != nil {
+		return nil, "addrsFakeDNS", c.errA
+	}
+	res := &bdns.Result[*dns.A]{}
+	for _, ip := range c.v4 {
+		res.Final = append(res.Final, &dns.A{A: ip})
+	}
+	return res, "addrsFakeDNS", nil
+}
+
+func (c *addrsFakeDNS) LookupAAAA(_ context.Context, _ string) (*bdns.Result[*dns.AAAA], string, error) {
+	res := &bdns.Result[*dns.AAAA]{}
+	for _, ip := range c.v6 {
+		res.Final = append(res.Final, &dns.AAAA{AAAA: ip})
+	}
+	return res, "addrsFakeDNS", nil
+}
+
+func TestGetAddrsReserved(t *testing.T) {
+	private4 := net.IPv4(192, 168, 1, 10)
+	loopback4 := net.IPv4(127, 0, 0, 1)
+	public4 := net.IPv4(64, 112, 117, 1)
+	private6 := net.ParseIP("fd00::1")
+	mapped6 := net.ParseIP("::ffff:64.112.117.1")
+	public6 := net.ParseIP("2602:80a:6000:abad:cafe::1")
+
+	testCases := []struct {
+		name            string
+		dns             *addrsFakeDNS
+		allowRestricted bool
+		expect          []string
+		expectErr       string
+	}{
+		{
+			name:      "no records",
+			dns:       &addrsFakeDNS{},
+			expectErr: "no valid A records found for example.com; no valid AAAA records found for example.com",
+		},
+		{
+			name: "only a private IPv4 address",
+			dns:  &addrsFakeDNS{v4: []net.IP{private4}},
+			expectErr: "no valid A records found for example.com: 192.168.1.10: IP address is in a reserved address block: [RFC 1918]: Private-Use; " +
+				"no valid AAAA records found for example.com",
+		},
+		{
+			name: "only a private IPv6 address",
+			dns:  &addrsFakeDNS{v6: []net.IP{private6}},
+			expectErr: "no valid A records found for example.com; " +
+				"no valid AAAA records found for example.com: fd00::1: IP address is in a reserved address block: [RFC 4193]; [RFC 8190]: Unique-Local",
+		},
+		{
+			name: "only an IPv4-mapped IPv6 address",
+			dns:  &addrsFakeDNS{v6: []net.IP{mapped6}},
+			expectErr: "no valid A records found for example.com; " +
+				"no valid AAAA records found for example.com: ::ffff:64.112.117.1: IP address is in a reserved address block: [RFC 4291]: IPv4-mapped Address",
+		},
+		{
+			name: "several reserved addresses, only the first is named",
+			dns:  &addrsFakeDNS{v4: []net.IP{private4, loopback4}, v6: []net.IP{private6}},
+			expectErr: "no valid A records found for example.com: 192.168.1.10: IP address is in a reserved address block: [RFC 1918]: Private-Use; " +
+				"no valid AAAA records found for example.com: fd00::1: IP address is in a reserved address block: [RFC 4193]; [RFC 8190]: Unique-Local",
+		},
+		{
+			name: "private IPv6 address and failed A lookup",
+			dns:  &addrsFakeDNS{errA: errors.New("SERVFAIL"), v6: []net.IP{private6}},
+			expectErr: "SERVFAIL; " +
+				"no valid AAAA records found for example.com: fd00::1: IP address is in a reserved address block: [RFC 4193]; [RFC 8190]: Unique-Local",
+		},
+		{
+			name:   "reserved addresses are skipped when there's a public one",
+			dns:    &addrsFakeDNS{v4: []net.IP{private4, public4}, v6: []net.IP{private6}},
+			expect: []string{"64.112.117.1"},
+		},
+		{
+			name:   "public addresses of both types",
+			dns:    &addrsFakeDNS{v4: []net.IP{public4}, v6: []net.IP{public6}},
+			expect: []string{"2602:80a:6000:abad:cafe::1", "64.112.117.1"},
+		},
+		{
+			name:            "reserved addresses are allowed",
+			dns:             &addrsFakeDNS{v4: []net.IP{private4}, v6: []net.IP{private6}},
+			allowRestricted: true,
+			expect:          []string{"fd00::1", "192.168.1.10"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			va, _ := setup(nil, "", nil, tc.dns)
+			va.allowRestrictedAddrs = tc.allowRestricted
+
+			addrs, _, err := va.getAddrs(ctx, "example.com")
+			if tc.expectErr != "" {
+				test.AssertError(t, err, "getAddrs should have failed")
+				test.AssertErrorIs(t, err, berrors.DNS)
+				test.AssertEquals(t, err.Error(), tc.expectErr)
+				return
+			}
+			test.AssertNotError(t, err, "getAddrs failed")
+			var got []string
+			for _, addr := range addrs {
+				got = append(got, addr.String())
+			}
+			test.AssertDeepEquals(t, got, tc.expect)
+		})
+	}
+}
+
+// TestReservedAddrProblem tests that the detail which subscribers see when their
+// domain resolves to a private address says so, for both of the challenge types
+// which connect to that address.
+func TestReservedAddrProblem(t *testing.T) {
+	va, _ := setup(nil, "", nil, &addrsFakeDNS{v4: []net.IP{net.IPv4(192, 168, 1, 10)}})
+	va.allowRestrictedAddrs = false
+
+	_, httpErr := va.validateHTTP01(ctx, identifier.NewDNS("example.com"), expectedToken, expectedKeyAuthorization)
+	_, tlsErr := va.validateTLSALPN01(ctx, identifier.NewDNS("example.com"), expectedKeyAuthorization)
+	for _, err := range []error{httpErr, tlsErr} {
+		prob := detailedError(err)
+		test.AssertEquals(t, prob.Type, probs.DNSProblem)
+		test.AssertContains(t, prob.Detail, "192.168.1.10: IP address is in a reserved address block: [RFC 1918]: Private-Use")
+	}
 }
 
 func TestAvailableAddresses(t *testing.T) {
